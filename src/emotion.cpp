@@ -99,7 +99,8 @@ EmotionPrediction EmotionClassifier::predict_roi_rgb(const uint8_t* rgb, int fra
 
     const float* raw = out;
     float max_logit = raw[0];
-    for (int i = 1; i < kNumEmotions; ++i) {
+    for (int i = 0; i < kNumEmotions; ++i) {
+        pred.logits[i] = raw[i];
         max_logit = std::max(max_logit, raw[i]);
     }
     float sum = 0.0f;

@@ -35,6 +35,7 @@ struct NormalizedBox {
 
 struct OverlayState {
     bool visible = false;
+    bool calibrating = false;
     int emotion_index = 5; // Neutral
     std::string emotion = "Neutral";
     std::string emoji = "😐";
@@ -45,6 +46,35 @@ struct OverlayState {
     NormalizedBox face_box{};
     int64_t timestamp_ms = 0;
     uint64_t seq = 0;
+};
+
+class NeutralCalibrator {
+public:
+    explicit NeutralCalibrator(int64_t duration_ms = 2500, float neutral_bias = 2.5f);
+
+    void start(int64_t now_ms);
+    void reset();
+
+    bool is_calibrating() const { return calibrating_; }
+    bool is_calibrated() const { return calibrated_; }
+    int sample_count() const { return samples_; }
+    const std::array<float, kNumEmotions>& baseline() const { return baseline_; }
+
+    // Accumulate a resting-face sample while calibrating; returns true on the exact frame calibration finishes.
+    bool feed_sample(const EmotionPrediction& pred, int64_t now_ms);
+
+    // Return a copy of pred with resting logit bias subtracted and neutral prior re-centered.
+    EmotionPrediction apply(const EmotionPrediction& pred) const;
+
+private:
+    int64_t duration_ms_ = 2500;
+    float neutral_bias_ = 2.5f;
+    bool calibrating_ = false;
+    bool calibrated_ = false;
+    int64_t start_ms_ = 0;
+    int samples_ = 0;
+    std::array<double, kNumEmotions> sum_{};
+    std::array<float, kNumEmotions> baseline_{};
 };
 
 class EmotionTrigger {

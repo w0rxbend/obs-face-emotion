@@ -71,10 +71,9 @@ OverlayState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
         hold_until_ms_ = now_ms + cfg_.hold_ms;
     } else if (state_.visible) {
         // Stay visible if still above release threshold for current emotion, or within hold window.
-        const float cur_prob = (state_.emotion_index >= 0 && state_.emotion_index < kNumEmotions)
-                                   ? ema_probs_[state_.emotion_index]
-                                   : 0.0f;
-        if (cfg_.enabled[state_.emotion_index] && cur_prob >= release_thres) {
+        const bool cur_valid = (state_.emotion_index >= 0 && state_.emotion_index < kNumEmotions);
+        const float cur_prob = cur_valid ? ema_probs_[state_.emotion_index] : 0.0f;
+        if (cur_valid && cfg_.enabled[state_.emotion_index] && cur_prob >= release_thres) {
             state_.confidence = cur_prob;
             hold_until_ms_ = std::max(hold_until_ms_, now_ms + cfg_.hold_ms / 2);
         } else if (now_ms < hold_until_ms_) {
@@ -107,11 +106,80 @@ OverlayState EmotionTrigger::update_no_face(int64_t now_ms) {
     return state_;
 }
 
+NeutralCalibrator::NeutralCalibrator(int64_t duration_ms, float neutral_bias)
+    : duration_ms_(std::max<int64_t>(200, duration_ms)),
+      neutral_bias_(std::clamp(neutral_bias, 0.0f, 6.0f)) {}
+
+void NeutralCalibrator::start(int64_t now_ms) {
+    calibrating_ = true;
+    start_ms_ = now_ms;
+    samples_ = 0;
+    sum_.fill(0.0);
+}
+
+void NeutralCalibrator::reset() {
+    calibrating_ = false;
+    calibrated_ = false;
+    samples_ = 0;
+    sum_.fill(0.0);
+    baseline_.fill(0.0f);
+}
+
+bool NeutralCalibrator::feed_sample(const EmotionPrediction& pred, int64_t now_ms) {
+    if (!calibrating_) return false;
+    for (int i = 0; i < kNumEmotions; ++i) {
+        sum_[i] += static_cast<double>(pred.logits[i]);
+    }
+    ++samples_;
+    if (now_ms - start_ms_ >= duration_ms_ && samples_ >= 5) {
+        for (int i = 0; i < kNumEmotions; ++i) {
+            baseline_[i] = static_cast<float>(sum_[i] / static_cast<double>(samples_));
+        }
+        calibrating_ = false;
+        calibrated_ = true;
+        return true;
+    }
+    return false;
+}
+
+EmotionPrediction NeutralCalibrator::apply(const EmotionPrediction& pred) const {
+    if (!calibrated_) return pred;
+
+    EmotionPrediction out = pred;
+    float max_l = -1e30f;
+    for (int i = 0; i < kNumEmotions; ++i) {
+        float adj = pred.logits[i] - baseline_[i];
+        if (i == 5) { // Neutral class prior
+            adj += neutral_bias_;
+        }
+        out.logits[i] = adj;
+        max_l = std::max(max_l, adj);
+    }
+
+    float sum = 0.0f;
+    for (int i = 0; i < kNumEmotions; ++i) {
+        out.probs[i] = std::exp(out.logits[i] - max_l);
+        sum += out.probs[i];
+    }
+
+    int best = 0;
+    for (int i = 0; i < kNumEmotions; ++i) {
+        out.probs[i] /= std::max(1e-9f, sum);
+        if (out.probs[i] > out.probs[best]) {
+            best = i;
+        }
+    }
+    out.top_index = best;
+    out.top_confidence = out.probs[best];
+    return out;
+}
+
 std::string overlay_state_to_json(const OverlayState& st) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(4);
     os << "{"
        << "\"visible\":" << (st.visible ? "true" : "false") << ","
+       << "\"calibrating\":" << (st.calibrating ? "true" : "false") << ","
        << "\"emotion\":\"" << st.emotion << "\","
        << "\"emoji\":\"" << st.emoji << "\","
        << "\"confidence\":" << st.confidence << ","

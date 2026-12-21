@@ -17,9 +17,9 @@ cd obs-face-emotion-linux-amd64
 # 2. Interactive camera picker (prompts to choose a camera)
 ./obs-face-emotion --threshold 0.65
 
-# 3. Headless start with a defined camera (by index or /dev/video* path)
-./obs-face-emotion --device 0 --threshold 0.65 --quiet
-./obs-face-emotion --device /dev/video1 --threshold 0.65 --emotions Happiness,Surprise,Anger --hold-ms 1500
+# 3. Headless start with a defined camera (+ neutral face calibration for high-mounted webcams)
+./obs-face-emotion --device 0 --threshold 0.65 --calibrate --quiet
+./obs-face-emotion --device /dev/video1 --threshold 0.65 --calibrate --emotions Happiness,Surprise,Anger --hold-ms 1500
 ```
 
 ## OBS Studio Setup (15 seconds)
@@ -50,7 +50,10 @@ cd obs-face-emotion-linux-amd64
 | `--smooth <0..0.95>` | `0.45` | EMA smoothing factor |
 | `--emotions <csv>` | non-Neutral | Trigger subset (`Anger,Contempt,Disgust,Fear,Happiness,Neutral,Sadness,Surprise,all`) |
 | `--include-neutral` | off | Also trigger on `Neutral` |
-| `--host` / `-p, --port` | `127.0.0.1` / `8787` | OBS Browser Source HTTP/SSE bind address |
+| `--calibrate` | off | Record resting neutral face at startup (`2.5s`) and subtract baseline logit bias (fixes high-camera Anger bias) |
+| `--calibrate-ms <ms>` | `2500` | Duration of neutral calibration window (implies `--calibrate`) |
+| `--neutral-bias <f>` | `2.5` | Neutral logit prior after calibration (higher = calmer at rest) |
+| `--host` / `-p, --port` | `127.0.0.1` / `8787` | OBS Browser Source HTTP/SSE bind address (`POST /api/calibrate` recalibrates live) |
 | `--out-svg <path>` | — | Optional atomic SVG file output for OBS Image Source |
 | `--cpu` / `--threads <n>` | Vulkan GPU | Force CPU inference (Vulkan auto-falls back to CPU if unavailable) |
 | `--image <file.jpg>` | — | Run once on a JPEG image for offline verification |

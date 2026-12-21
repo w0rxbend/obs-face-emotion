@@ -32,6 +32,7 @@ inline constexpr std::array<const char*, kNumEmotions> kEmotionEmojis = {
 };
 
 struct EmotionPrediction {
+    std::array<float, kNumEmotions> logits{};
     std::array<float, kNumEmotions> probs{};
     int top_index = 5; // Neutral
     float top_confidence = 0.0f;

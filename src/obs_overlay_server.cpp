@@ -116,6 +116,14 @@ void ObsOverlayServer::stop() {
     sse_clients_.clear();
 }
 
+bool ObsOverlayServer::take_calibrate_request() {
+    return calibrate_req_.exchange(false);
+}
+
+bool ObsOverlayServer::take_calibrate_reset_request() {
+    return calibrate_reset_req_.exchange(false);
+}
+
 std::string ObsOverlayServer::url() const {
     return "http://" + host_ + ":" + std::to_string(port_) + "/";
 }
@@ -176,6 +184,18 @@ void ObsOverlayServer::handle_client(int client_fd) {
     }
     if (target == "/health") {
         send_http_response(client_fd, "200 OK", "application/json", "{\"ok\":true}");
+        ::close(client_fd);
+        return;
+    }
+    if (target == "/api/calibrate") {
+        calibrate_req_.store(true);
+        send_http_response(client_fd, "200 OK", "application/json", "{\"ok\":true,\"action\":\"calibrate\"}");
+        ::close(client_fd);
+        return;
+    }
+    if (target == "/api/calibrate/reset") {
+        calibrate_reset_req_.store(true);
+        send_http_response(client_fd, "200 OK", "application/json", "{\"ok\":true,\"action\":\"reset\"}");
         ::close(client_fd);
         return;
     }

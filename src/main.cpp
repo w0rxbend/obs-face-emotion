@@ -41,6 +41,9 @@ struct Options {
     float face_conf = 0.45f;
     std::string emotions_csv;
     bool include_neutral = false;
+    bool calibrate = false;
+    int64_t calibrate_ms = 2500;
+    float neutral_bias = 2.5f;
     std::string host = "127.0.0.1";
     int port = 8787;
     std::string out_svg;
@@ -75,6 +78,9 @@ void print_help(const char* argv0) {
               << "      --emotions <csv>        Comma-separated trigger emotions (default: all non-Neutral)\n"
               << "                              Names: Anger,Contempt,Disgust,Fear,Happiness,Neutral,Sadness,Surprise,all\n"
               << "      --include-neutral       Also allow Neutral to trigger an emoji\n"
+              << "      --calibrate             Calibrate resting neutral face at startup (fixes high-camera Anger bias)\n"
+              << "      --calibrate-ms <ms>     Neutral calibration duration in ms (default: 2500)\n"
+              << "      --neutral-bias <f>      Neutral logit prior after calibration (default: 2.5)\n"
               << "      --face-conf <0..1>      RetinaFace confidence threshold (default: 0.45)\n\n"
               << "OBS Output:\n"
               << "      --host <ip>             Overlay HTTP/SSE bind IP (default: 127.0.0.1)\n"
@@ -230,6 +236,13 @@ int main(int argc, char** argv) {
             opt.emotions_csv = need_val(a);
         } else if (a == "--include-neutral") {
             opt.include_neutral = true;
+        } else if (a == "--calibrate") {
+            opt.calibrate = true;
+        } else if (a == "--calibrate-ms") {
+            opt.calibrate_ms = std::stoll(need_val(a));
+            opt.calibrate = true;
+        } else if (a == "--neutral-bias") {
+            opt.neutral_bias = std::stof(need_val(a));
         } else if (a == "--face-conf") {
             opt.face_conf = std::stof(need_val(a));
         } else if (a == "--host") {
@@ -380,9 +393,14 @@ int main(int argc, char** argv) {
               << "  Fixed overlay  : " << server.url() << "\n"
               << "  Face-tracked   : " << server.url() << "?track=1&mirror=1\n"
               << "  With label     : " << server.url() << "?label=1\n"
-              << "  Debug preview  : " << server.url() << "?debug=1&label=1\n";
+              << "  Debug preview  : " << server.url() << "?debug=1&label=1\n"
+              << "Recalibrate live: curl -X POST " << server.url() << "api/calibrate\n";
     if (!opt.out_svg.empty()) {
         std::cout << "OBS Image SVG : " << opt.out_svg << "\n";
+    }
+    if (opt.calibrate) {
+        std::cout << "Calibration   : starting neutral calibration (" << opt.calibrate_ms
+                  << "ms) — look relaxed at your screen...\n";
     }
     std::cout << "Press Ctrl+C to stop.\n";
 
@@ -390,6 +408,10 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, signal_handler);
 
     ofe::EmotionTrigger trigger(tcfg);
+    ofe::NeutralCalibrator calibrator(opt.calibrate_ms, opt.neutral_bias);
+    if (opt.calibrate) {
+        calibrator.start(steady_now_ms());
+    }
     ofe::FrameRGB frame;
     int frame_count = 0;
     double det_ms_ema = 0.0;
@@ -397,6 +419,21 @@ int main(int argc, char** argv) {
     int64_t last_print_ms = 0;
 
     while (!g_stop.load()) {
+        const int64_t poll_ms = steady_now_ms();
+        if (server.take_calibrate_request()) {
+            calibrator.start(poll_ms);
+            if (!opt.quiet) {
+                std::cout << "\nRecalibrating neutral baseline (" << opt.calibrate_ms
+                          << "ms) — look relaxed at your screen...\n";
+            }
+        }
+        if (server.take_calibrate_reset_request()) {
+            calibrator.reset();
+            if (!opt.quiet) {
+                std::cout << "\nNeutral calibration reset.\n";
+            }
+        }
+
         std::string gerr;
         if (!camera.grab_rgb(frame, 500, gerr)) {
             continue;
@@ -410,7 +447,7 @@ int main(int argc, char** argv) {
         const int64_t now_ms = steady_now_ms();
         if (!faces.empty()) {
             const auto& f = faces.front();
-            const auto pred = classifier.predict_roi_rgb(
+            auto pred = classifier.predict_roi_rgb(
                 frame.data.data(), frame.width, frame.height,
                 static_cast<int>(f.x1), static_cast<int>(f.y1),
                 static_cast<int>(f.x2), static_cast<int>(f.y2));
@@ -423,9 +460,33 @@ int main(int argc, char** argv) {
             box.y = ((f.y1 + f.y2) * 0.5f) / static_cast<float>(frame.height);
             box.w = (f.x2 - f.x1) / static_cast<float>(frame.width);
             box.h = (f.y2 - f.y1) / static_cast<float>(frame.height);
-            st = trigger.update(pred, box, now_ms);
+
+            if (calibrator.is_calibrating()) {
+                const bool finished = calibrator.feed_sample(pred, now_ms);
+                st = trigger.update_no_face(now_ms);
+                st.calibrating = !finished;
+                st.face_box = box;
+                if (finished && !opt.quiet) {
+                    const auto& b = calibrator.baseline();
+                    int max_idx = 0;
+                    for (int i = 1; i < ofe::kNumEmotions; ++i) {
+                        if (b[i] > b[max_idx]) max_idx = i;
+                    }
+                    std::cout << "\nCalibration complete (" << calibrator.sample_count()
+                              << " samples, removed " << ofe::kEmotionNames[max_idx]
+                              << " resting bias " << std::fixed << std::setprecision(2)
+                              << b[max_idx] << ")\n";
+                }
+            } else {
+                if (calibrator.is_calibrated()) {
+                    pred = calibrator.apply(pred);
+                }
+                st = trigger.update(pred, box, now_ms);
+                st.calibrating = false;
+            }
         } else {
             st = trigger.update_no_face(now_ms);
+            st.calibrating = calibrator.is_calibrating();
         }
 
         const double det_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -438,11 +499,15 @@ int main(int argc, char** argv) {
         if (!opt.quiet && (now_ms - last_print_ms >= 200)) {
             last_print_ms = now_ms;
             const double total_ms = std::max(0.01, det_ms_ema + emo_ms_ema);
-            std::printf("\r[frame %5d] det=%.1fms emo=%.1fms (%.0f model FPS) | OBS: %-18s   ",
+            std::string status_txt = "hidden";
+            if (st.calibrating) {
+                status_txt = "CALIBRATING (" + std::to_string(calibrator.sample_count()) + ")";
+            } else if (st.visible) {
+                status_txt = st.emotion + " " + st.emoji + " " + std::to_string(static_cast<int>(st.confidence * 100)) + "%";
+            }
+            std::printf("\r[frame %5d] det=%.1fms emo=%.1fms (%.0f model FPS) | OBS: %-22s",
                         frame_count, det_ms_ema, emo_ms_ema, 1000.0 / total_ms,
-                        st.visible
-                            ? (st.emotion + " " + st.emoji + " " + std::to_string(static_cast<int>(st.confidence * 100)) + "%").c_str()
-                            : "hidden");
+                        status_txt.c_str());
             std::fflush(stdout);
         }
 

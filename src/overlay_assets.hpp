@@ -160,7 +160,7 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
   if (unicodeMode) emojiWrap.classList.add("unicode");
   if (debugMode) {
     debugBar.classList.add("show");
-    debugBar.textContent = "DEBUG: keys 1-8 preview emoji, 0 hide | connecting...";
+    debugBar.textContent = "DEBUG: keys 1-8 preview, 0 hide, c calibrate | connecting...";
   }
 
   const EMOTIONS = [
@@ -206,9 +206,13 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
   function applyState(st) {
     if (!st || typeof st !== "object") return;
     if (debugMode) {
-      debugBar.textContent =
-        `[seq ${st.seq ?? 0}] visible=${st.visible} ${st.emotion || "-"} (${Math.round((st.confidence || 0) * 100)}%)` +
-        (st.has_va ? ` V=${(st.valence ?? 0).toFixed(2)} A=${(st.arousal ?? 0).toFixed(2)}` : "");
+      if (st.calibrating) {
+        debugBar.textContent = `[seq ${st.seq ?? 0}] CALIBRATING NEUTRAL BASELINE — look relaxed at screen...`;
+      } else {
+        debugBar.textContent =
+          `[seq ${st.seq ?? 0}] visible=${st.visible} ${st.emotion || "-"} (${Math.round((st.confidence || 0) * 100)}%)` +
+          (st.has_va ? ` V=${(st.valence ?? 0).toFixed(2)} A=${(st.arousal ?? 0).toFixed(2)}` : "");
+      }
     }
     if (!st.visible) {
       badge.classList.remove("visible");
@@ -298,7 +302,9 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
 
   if (debugMode) {
     window.addEventListener("keydown", (e) => {
-      if (e.key === "0") {
+      if (e.key === "c" || e.key === "C") {
+        fetch("/api/calibrate", { method: "POST" }).catch(() => {});
+      } else if (e.key === "0") {
         applyState({ visible: false, emotion: currentEmotion, confidence: 0, seq: 0 });
       } else if (e.key >= "1" && e.key <= "8") {
         const emo = EMOTIONS[Number(e.key) - 1];

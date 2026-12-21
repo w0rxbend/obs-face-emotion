@@ -24,6 +24,10 @@ public:
     // Publish updated state to all connected OBS Browser Source SSE clients (+ optional --out-svg).
     void publish(const OverlayState& state);
 
+    // Poll calibration commands triggered via /api/calibrate or /api/calibrate/reset.
+    bool take_calibrate_request();
+    bool take_calibrate_reset_request();
+
     std::string url() const;
 
 private:
@@ -38,6 +42,8 @@ private:
 
     int listen_fd_ = -1;
     std::atomic<bool> running_{false};
+    std::atomic<bool> calibrate_req_{false};
+    std::atomic<bool> calibrate_reset_req_{false};
     std::thread accept_thread_;
 
     std::mutex mu_;
