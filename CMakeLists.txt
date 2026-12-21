@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
-project(obs-face-emotion VERSION 0.1.0 LANGUAGES C CXX)
+project(obs-face-emotion VERSION 0.1.1 LANGUAGES C CXX)
 
 set(OFE_VERSION "${PROJECT_VERSION}" CACHE STRING "Application version string")
 

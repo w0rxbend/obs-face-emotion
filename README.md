@@ -74,4 +74,5 @@ ctest --test-dir build --output-on-failure
 
 - Face detection model: [RetinaFace](https://github.com/biubug6/Pytorch_Retinaface) via [airockchip/rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo)
 - Facial emotion recognition models: [EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib) (`enet_b0_8_best_vgaf`, `mbf_va_mtl`)
+- Emoji graphics: Native Unicode emojis (`😄 😠 😲 😢 😨 🤢 😒 😐`) by default, with optional [Twemoji](https://github.com/jdecked/twemoji) SVG fallback (`?style=svg`, CC-BY 4.0)
 - Inference runtime: [Tencent/ncnn](https://github.com/Tencent/ncnn) (Vulkan + x86 SIMD)

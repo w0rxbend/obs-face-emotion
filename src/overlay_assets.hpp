@@ -4,106 +4,35 @@
 
 namespace ofe {
 
-// Self-contained vector SVG emojis (zero external fonts or CDN dependencies,
-// guaranteed crisp full-color rendering in Linux Flatpak OBS Studio CEF).
+// Authentic Twemoji vector SVGs (CC-BY 4.0, https://github.com/jdecked/twemoji)
+// bundled inline for zero network/font dependencies in OBS Studio CEF.
 inline std::string_view emotion_svg(std::string_view emotion) {
     if (emotion == "Happiness") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="38%" cy="30%" r="70%"><stop offset="0%" stop-color="#FFE866"/><stop offset="70%" stop-color="#FFC629"/><stop offset="100%" stop-color="#F29F05"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#C97A00" stroke-width="4"/>
-  <ellipse cx="32" cy="70" rx="10" ry="6" fill="#FF7B7B" opacity="0.55"/>
-  <ellipse cx="96" cy="70" rx="10" ry="6" fill="#FF7B7B" opacity="0.55"/>
-  <path d="M34 52 Q44 38 54 52" fill="none" stroke="#3B2314" stroke-width="7" stroke-linecap="round"/>
-  <path d="M74 52 Q84 38 94 52" fill="none" stroke="#3B2314" stroke-width="7" stroke-linecap="round"/>
-  <path d="M32 72 Q64 114 96 72 Z" fill="#592014"/>
-  <path d="M36 74 Q64 82 92 74 L90 83 Q64 90 38 83 Z" fill="#FFFFFF"/>
-  <path d="M46 92 Q64 108 82 92 Q64 86 46 92 Z" fill="#FF5A79"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><path fill="#664500" d="M28.457 17.797c-.06-.135-1.499-3.297-4.457-3.297-2.957 0-4.397 3.162-4.457 3.297-.092.207-.032.449.145.591.175.142.426.147.61.014.012-.009 1.262-.902 3.702-.902 2.426 0 3.674.881 3.702.901.088.066.194.099.298.099.11 0 .221-.037.312-.109.177-.142.238-.386.145-.594zm-12 0c-.06-.135-1.499-3.297-4.457-3.297-2.957 0-4.397 3.162-4.457 3.297-.092.207-.032.449.144.591.176.142.427.147.61.014.013-.009 1.262-.902 3.703-.902 2.426 0 3.674.881 3.702.901.088.066.194.099.298.099.11 0 .221-.037.312-.109.178-.142.237-.386.145-.594zM18 22c-3.623 0-6.027-.422-9-1-.679-.131-2 0-2 2 0 4 4.595 9 11 9 6.404 0 11-5 11-9 0-2-1.321-2.132-2-2-2.973.578-5.377 1-9 1z"/><path fill="#FFF" d="M9 23s3 1 9 1 9-1 9-1-2 4-9 4-9-4-9-4z"/></svg>)SVG";
     }
     if (emotion == "Surprise") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="38%" cy="30%" r="70%"><stop offset="0%" stop-color="#FFE866"/><stop offset="70%" stop-color="#FFC629"/><stop offset="100%" stop-color="#F29F05"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#C97A00" stroke-width="4"/>
-  <path d="M30 38 Q42 26 54 36" fill="none" stroke="#3B2314" stroke-width="6" stroke-linecap="round"/>
-  <path d="M74 36 Q86 26 98 38" fill="none" stroke="#3B2314" stroke-width="6" stroke-linecap="round"/>
-  <ellipse cx="44" cy="54" rx="10" ry="12" fill="#FFFFFF" stroke="#3B2314" stroke-width="3"/>
-  <ellipse cx="84" cy="54" rx="10" ry="12" fill="#FFFFFF" stroke="#3B2314" stroke-width="3"/>
-  <circle cx="44" cy="54" r="5" fill="#22150D"/>
-  <circle cx="84" cy="54" r="5" fill="#22150D"/>
-  <ellipse cx="64" cy="90" rx="16" ry="20" fill="#592014" stroke="#3B2314" stroke-width="4"/>
-  <ellipse cx="64" cy="99" rx="9" ry="7" fill="#FF5A79"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><ellipse fill="#664500" cx="18" cy="27" rx="5" ry="6"/><path fill="#664500" d="M5.999 11c-.208 0-.419-.065-.599-.2-.442-.331-.531-.958-.2-1.4C8.462 5.05 12.816 5 13 5c.552 0 1 .448 1 1 0 .551-.445.998-.996 1-.155.002-3.568.086-6.204 3.6-.196.262-.497.4-.801.4zm24.002 0c-.305 0-.604-.138-.801-.4-2.64-3.521-6.061-3.598-6.206-3.6-.55-.006-.994-.456-.991-1.005C22.006 5.444 22.45 5 23 5c.184 0 4.537.05 7.8 4.4.332.442.242 1.069-.2 1.4-.18.135-.39.2-.599.2z"/><path fill="#F5F8FA" d="M18 23c-1.657 0-3 1.79-3 4h6c0-2.21-1.343-4-3-4z"/><ellipse fill="#664500" cx="12" cy="14.5" rx="2.5" ry="3.5"/><ellipse fill="#664500" cx="24" cy="14.5" rx="2.5" ry="3.5"/></svg>)SVG";
     }
     if (emotion == "Anger") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="40%" cy="28%" r="72%"><stop offset="0%" stop-color="#FF785A"/><stop offset="65%" stop-color="#EB3B2D"/><stop offset="100%" stop-color="#AD1717"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#7A0B0B" stroke-width="4"/>
-  <path d="M28 40 L56 52" fill="none" stroke="#2B0B0B" stroke-width="8" stroke-linecap="round"/>
-  <path d="M100 40 L72 52" fill="none" stroke="#2B0B0B" stroke-width="8" stroke-linecap="round"/>
-  <circle cx="44" cy="60" r="8" fill="#2B0B0B"/>
-  <circle cx="84" cy="60" r="8" fill="#2B0B0B"/>
-  <circle cx="42" cy="57" r="2.5" fill="#FFFFFF"/>
-  <circle cx="82" cy="57" r="2.5" fill="#FFFFFF"/>
-  <path d="M36 96 Q64 74 92 96" fill="none" stroke="#2B0B0B" stroke-width="8" stroke-linecap="round"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><path fill="#664500" d="M25.485 29.879C25.44 29.7 24.317 25.5 18 25.5c-6.318 0-7.44 4.2-7.485 4.379-.055.217.043.442.237.554.195.109.439.079.6-.077.019-.019 1.954-1.856 6.648-1.856s6.63 1.837 6.648 1.855c.096.095.224.145.352.145.084 0 .169-.021.246-.064.196-.112.294-.339.239-.557zm-9.778-12.586C12.452 14.038 7.221 14 7 14c-.552 0-.999.447-.999.998-.001.552.446 1 .998 1.002.029 0 1.925.022 3.983.737-.593.64-.982 1.634-.982 2.763 0 1.934 1.119 3.5 2.5 3.5s2.5-1.566 2.5-3.5c0-.174-.019-.34-.037-.507.013 0 .025.007.037.007.256 0 .512-.098.707-.293.391-.391.391-1.023 0-1.414zM29 14c-.221 0-5.451.038-8.707 3.293-.391.391-.391 1.023 0 1.414.195.195.451.293.707.293.013 0 .024-.007.036-.007-.016.167-.036.333-.036.507 0 1.934 1.119 3.5 2.5 3.5s2.5-1.566 2.5-3.5c0-1.129-.389-2.123-.982-2.763 2.058-.715 3.954-.737 3.984-.737.551-.002.998-.45.997-1.002-.001-.551-.447-.998-.999-.998z"/></svg>)SVG";
     }
     if (emotion == "Sadness") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="38%" cy="30%" r="70%"><stop offset="0%" stop-color="#FFE680"/><stop offset="70%" stop-color="#F2B84B"/><stop offset="100%" stop-color="#C98A28"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#9E6A16" stroke-width="4"/>
-  <path d="M28 48 Q40 44 52 36" fill="none" stroke="#3B2314" stroke-width="6" stroke-linecap="round"/>
-  <path d="M100 48 Q88 44 76 36" fill="none" stroke="#3B2314" stroke-width="6" stroke-linecap="round"/>
-  <circle cx="44" cy="58" r="8" fill="#3B2314"/>
-  <circle cx="84" cy="58" r="8" fill="#3B2314"/>
-  <path d="M90 68 C97 80 100 88 94 94 C88 100 80 96 82 88 C84 80 86 74 90 68 Z" fill="#46B8FF" stroke="#1E7FC2" stroke-width="2.5"/>
-  <path d="M40 96 Q64 78 88 96" fill="none" stroke="#3B2314" stroke-width="7" stroke-linecap="round"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><ellipse fill="#664500" cx="11.5" cy="17" rx="2.5" ry="3.5"/><ellipse fill="#664500" cx="24.5" cy="17" rx="2.5" ry="3.5"/><path fill="#664500" d="M5.999 13.5c-.208 0-.419-.065-.599-.2-.442-.331-.531-.958-.2-1.4 3.262-4.35 7.616-4.4 7.8-4.4.552 0 1 .448 1 1 0 .551-.445.998-.996 1-.155.002-3.568.086-6.204 3.6-.196.262-.497.4-.801.4zm24.002 0c-.305 0-.604-.138-.801-.4-2.641-3.521-6.061-3.599-6.206-3.6-.55-.006-.994-.456-.991-1.005.003-.551.447-.995.997-.995.184 0 4.537.05 7.8 4.4.332.442.242 1.069-.2 1.4-.18.135-.39.2-.599.2zm-6.516 14.879C23.474 28.335 22.34 24 18 24s-5.474 4.335-5.485 4.379c-.053.213.044.431.232.544.188.112.433.086.596-.06C13.352 28.855 14.356 28 18 28c3.59 0 4.617.83 4.656.863.095.09.219.137.344.137.084 0 .169-.021.246-.064.196-.112.294-.339.239-.557z"/><path fill="#5DADEC" d="M16 31c0 2.762-2.238 5-5 5s-5-2.238-5-5 4-10 5-10 5 7.238 5 10z"/></svg>)SVG";
     }
     if (emotion == "Fear") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#5AA9FF"/><stop offset="48%" stop-color="#A6C8E8"/><stop offset="100%" stop-color="#FFCA47"/></linearGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#3D6B99" stroke-width="4"/>
-  <ellipse cx="43" cy="54" rx="11" ry="13" fill="#FFFFFF" stroke="#22313F" stroke-width="3"/>
-  <ellipse cx="85" cy="54" rx="11" ry="13" fill="#FFFFFF" stroke="#22313F" stroke-width="3"/>
-  <circle cx="43" cy="54" r="4" fill="#1A2530"/>
-  <circle cx="85" cy="54" r="4" fill="#1A2530"/>
-  <path d="M38 98 C40 78 88 78 90 98 C76 92 52 92 38 98 Z" fill="#2A3B4C" stroke="#1A2530" stroke-width="3"/>
-  <path d="M100 28 C108 42 110 52 103 56 C96 60 90 54 92 46 C94 38 97 34 100 28 Z" fill="#4FD1FF"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><path fill="#BDDDF4" d="M18 11c8.749 0 16.033 4.509 17.656 10.484.222-1.128.344-2.292.344-3.484 0-9.94-8.059-18-18-18C8.06 0 0 8.06 0 18c0 1.192.123 2.356.344 3.484C1.967 15.509 9.252 11 18 11z"/><ellipse fill="#664500" cx="11.5" cy="16.5" rx="2.5" ry="3.5"/><ellipse fill="#664500" cx="24.5" cy="16.5" rx="2.5" ry="3.5"/><path fill="#664500" d="M5.999 12c-.208 0-.419-.065-.599-.2-.442-.331-.531-.958-.2-1.4C8.462 6.05 12.816 6 13 6c.552 0 1 .448 1 1 0 .551-.445.998-.996 1-.155.002-3.568.086-6.204 3.6-.196.262-.497.4-.801.4zm24.002 0c-.305 0-.604-.138-.801-.4-2.64-3.521-6.061-3.598-6.206-3.6-.55-.006-.994-.456-.991-1.005C22.006 6.444 22.45 6 23 6c.184 0 4.537.05 7.8 4.4.332.442.242 1.069-.2 1.4-.18.135-.39.2-.599.2zm-6.516 15.879C23.474 27.835 22.34 23.5 18 23.5s-5.474 4.335-5.485 4.379c-.053.213.043.431.231.544.187.112.433.086.596-.06.011-.008 1.015-.863 4.658-.863 3.589 0 4.617.83 4.656.863.095.09.219.137.344.137.084 0 .169-.021.246-.064.196-.112.294-.339.239-.557z"/></svg>)SVG";
     }
     if (emotion == "Disgust") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="38%" cy="30%" r="70%"><stop offset="0%" stop-color="#C6F065"/><stop offset="68%" stop-color="#84CC33"/><stop offset="100%" stop-color="#4B8F1E"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#346612" stroke-width="4"/>
-  <path d="M30 48 L52 56 L30 64" fill="none" stroke="#233B10" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M98 48 L76 56 L98 64" fill="none" stroke="#233B10" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M38 92 Q48 80 58 90 T78 90 T92 84" fill="none" stroke="#233B10" stroke-width="7" stroke-linecap="round"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#77B255" d="M35.99 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18 0-9.94 8.06-18 18-18s18 8.06 18 18"/><path fill="#292F33" d="M15.364 26.122l-1.515-2.295c1.154-.762 2.606-1.182 4.089-1.182 1.49 0 2.895.402 4.062 1.162l-1.502 2.305c-1.425-.928-3.721-.924-5.134.01zm12.664-13.086c-.244-.3-6.771-1.502-6.826-1.502-.118 0-.251.089-.275.205-.218 1.027-.052 2.071.466 2.941.521.876 1.337 1.47 2.296 1.673.232.049.471.074.707.074 1.746 0 3.296-1.336 3.686-3.177.014-.075-.006-.156-.054-.214zm-13.272-1.502c-.056 0-6.583 1.202-6.827 1.502-.048.059-.068.14-.052.213.389 1.84 1.939 3.176 3.686 3.176.236 0 .474-.025.707-.074 1.972-.417 3.211-2.486 2.762-4.613-.024-.115-.157-.204-.276-.204z"/><path fill="#3E721D" d="M11.647 29.647c-.444 0-.857-.28-1.005-.724-.185-.555.115-1.155.669-1.339.095-.033 2.453-.877 2.453-3.231s-2.358-3.198-2.458-3.232c-.55-.191-.846-.791-.659-1.342.187-.552.78-.852 1.334-.665.159.053 3.9 1.344 3.9 5.239s-3.741 5.187-3.9 5.239c-.11.037-.223.055-.334.055zm12.705 0c-.111 0-.223-.018-.334-.055-.159-.053-3.9-1.344-3.9-5.239s3.741-5.187 3.9-5.239c.559-.187 1.154.115 1.339.669.185.553-.113 1.151-.664 1.338-.1.034-2.458.878-2.458 3.232s2.358 3.198 2.458 3.232c.551.191.847.791.66 1.342-.15.442-.561.72-1.001.72z"/></svg>)SVG";
     }
     if (emotion == "Contempt") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="38%" cy="30%" r="70%"><stop offset="0%" stop-color="#FFE866"/><stop offset="70%" stop-color="#FFC629"/><stop offset="100%" stop-color="#F29F05"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#C97A00" stroke-width="4"/>
-  <path d="M30 44 L54 44" fill="none" stroke="#3B2314" stroke-width="6" stroke-linecap="round"/>
-  <path d="M74 38 Q86 30 98 38" fill="none" stroke="#3B2314" stroke-width="6" stroke-linecap="round"/>
-  <ellipse cx="44" cy="56" rx="10" ry="8" fill="#FFFFFF" stroke="#3B2314" stroke-width="3"/>
-  <ellipse cx="84" cy="56" rx="10" ry="8" fill="#FFFFFF" stroke="#3B2314" stroke-width="3"/>
-  <circle cx="49" cy="56" r="4.5" fill="#22150D"/>
-  <circle cx="89" cy="56" r="4.5" fill="#22150D"/>
-  <path d="M44 90 Q70 92 92 78" fill="none" stroke="#3B2314" stroke-width="7" stroke-linecap="round"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><path fill="#664500" d="M25.485 27.879C25.44 27.7 24.317 23.5 18 23.5c-6.318 0-7.44 4.2-7.485 4.379-.055.217.043.442.237.554.195.111.439.078.6-.077.019-.019 1.954-1.856 6.648-1.856s6.63 1.837 6.648 1.855c.096.095.224.145.352.145.084 0 .169-.021.246-.064.196-.112.294-.339.239-.557zM29.001 14c-.305 0-.604-.138-.801-.4-2.432-3.244-6.514-.846-6.686-.743-.475.285-1.089.13-1.372-.343-.284-.474-.131-1.088.343-1.372 1.998-1.199 6.514-2.477 9.314 1.257.332.442.242 1.069-.2 1.4-.179.136-.389.201-.598.201zM6.999 14c-.208 0-.419-.065-.599-.2-.442-.331-.531-.958-.2-1.4 2.801-3.734 7.317-2.456 9.314-1.257.474.284.627.898.343 1.372-.284.473-.896.628-1.37.344-.179-.106-4.274-2.475-6.688.742-.195.261-.496.399-.8.399zM29 16c0-.552-.447-1-1-1h-7c-.553 0-1 .448-1 1s.447 1 1 1h5.092c.207.581.756 1 1.408 1 .828 0 1.5-.671 1.5-1.5 0-.11-.014-.217-.036-.321.012-.06.036-.116.036-.179zm-13 0c0-.552-.448-1-1-1H8c-.552 0-1 .448-1 1s.448 1 1 1h5.092c.207.581.756 1 1.408 1 .828 0 1.5-.671 1.5-1.5 0-.11-.014-.217-.036-.321.011-.06.036-.116.036-.179z"/></svg>)SVG";
     }
     if (emotion == "Neutral") {
-        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><radialGradient id="g" cx="38%" cy="30%" r="70%"><stop offset="0%" stop-color="#FFE866"/><stop offset="70%" stop-color="#FFC629"/><stop offset="100%" stop-color="#F29F05"/></radialGradient></defs>
-  <circle cx="64" cy="64" r="58" fill="url(#g)" stroke="#C97A00" stroke-width="4"/>
-  <circle cx="44" cy="54" r="8" fill="#3B2314"/>
-  <circle cx="84" cy="54" r="8" fill="#3B2314"/>
-  <line x1="42" y1="88" x2="86" y2="88" stroke="#3B2314" stroke-width="8" stroke-linecap="round"/>
-</svg>)SVG";
+        return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><path fill="#FFCC4D" d="M36 18c0 9.941-8.059 18-18 18-9.94 0-18-8.059-18-18C0 8.06 8.06 0 18 0c9.941 0 18 8.06 18 18"/><ellipse fill="#664500" cx="11.5" cy="16.5" rx="2.5" ry="3.5"/><ellipse fill="#664500" cx="24.5" cy="16.5" rx="2.5" ry="3.5"/><path fill="#664500" d="M25 26H11c-.552 0-1-.447-1-1s.448-1 1-1h14c.553 0 1 .447 1 1s-.447 1-1 1z"/></svg>)SVG";
     }
     // Transparent empty SVG when hidden
-    return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"></svg>)SVG";
+    return R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"></svg>)SVG";
 }
 
 inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
@@ -153,7 +82,9 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
   #emoji-wrap {
     width: min(68vmin, 260px);
     height: min(68vmin, 260px);
-    animation: idle-float 2.2s ease-in-out infinite;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
   #badge.tracked #emoji-wrap {
     width: clamp(88px, 14vw, 180px);
@@ -164,12 +95,16 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
     height: 100%;
     display: block;
   }
-  @keyframes idle-float {
-    0%, 100% { transform: translateY(0px) rotate(-2deg); }
-    50%      { transform: translateY(-10px) rotate(2deg); }
+  #emoji-wrap.unicode {
+    font-size: min(56vmin, 220px);
+    line-height: 1;
+    font-family: "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif;
+  }
+  #badge.tracked #emoji-wrap.unicode {
+    font-size: clamp(72px, 12vw, 150px);
   }
   #caption {
-    margin-top: 8px;
+    margin-top: 10px;
     padding: 5px 14px;
     border-radius: 999px;
     background: rgba(15, 18, 26, 0.78);
@@ -212,6 +147,8 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
   const mirrorMode = params.get("mirror") === "1";
   const showLabel = params.get("label") === "1";
   const debugMode = params.get("debug") === "1";
+  const svgMode = params.get("style") === "svg";
+  const unicodeMode = !svgMode;
 
   const badge = document.getElementById("badge");
   const emojiWrap = document.getElementById("emoji-wrap");
@@ -220,15 +157,27 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
 
   if (trackMode) badge.classList.add("tracked");
   if (showLabel) caption.classList.add("show");
+  if (unicodeMode) emojiWrap.classList.add("unicode");
   if (debugMode) {
     debugBar.classList.add("show");
-    debugBar.textContent = "DEBUG: keys 1-8 preview emotion, 0 hide | connecting...";
+    debugBar.textContent = "DEBUG: keys 1-8 preview emoji, 0 hide | connecting...";
   }
 
   const EMOTIONS = [
     "Anger", "Contempt", "Disgust", "Fear",
     "Happiness", "Neutral", "Sadness", "Surprise"
   ];
+  const UNICODE_EMOJI = {
+    Anger: "😠",
+    Contempt: "😒",
+    Disgust: "🤢",
+    Fear: "😨",
+    Happiness: "😄",
+    Neutral: "😐",
+    Sadness: "😢",
+    Surprise: "😲"
+  };
+
   const svgCache = new Map();
   let currentEmotion = "";
   let es = null;
@@ -240,7 +189,7 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
   async function ensureSvg(name) {
     if (svgCache.has(name)) return svgCache.get(name);
     try {
-      const resp = await fetch("/emoji/" + encodeURIComponent(name) + ".svg", { cache: "force-cache" });
+      const resp = await fetch("/emoji/" + encodeURIComponent(name) + ".svg?v=twemoji", { cache: "no-cache" });
       if (!resp.ok) return "";
       const txt = await resp.text();
       svgCache.set(name, txt);
@@ -250,8 +199,9 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
     }
   }
 
-  // Preload all 8 crisp vector SVGs once so transitions are 0ms
-  EMOTIONS.forEach((e) => { ensureSvg(e); });
+  if (!unicodeMode) {
+    EMOTIONS.forEach((e) => { ensureSvg(e); });
+  }
 
   function applyState(st) {
     if (!st || typeof st !== "object") return;
@@ -267,13 +217,17 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
     const emo = st.emotion || "Neutral";
     if (emo !== currentEmotion) {
       currentEmotion = emo;
-      const cached = svgCache.get(emo);
-      if (cached) {
-        emojiWrap.innerHTML = cached;
+      if (unicodeMode) {
+        emojiWrap.textContent = UNICODE_EMOJI[emo] || st.emoji || "😐";
       } else {
-        ensureSvg(emo).then((svg) => {
-          if (currentEmotion === emo && svg) emojiWrap.innerHTML = svg;
-        });
+        const cached = svgCache.get(emo);
+        if (cached) {
+          emojiWrap.innerHTML = cached;
+        } else {
+          ensureSvg(emo).then((svg) => {
+            if (currentEmotion === emo && svg) emojiWrap.innerHTML = svg;
+          });
+        }
       }
     }
     if (showLabel) {
@@ -351,6 +305,7 @@ inline constexpr std::string_view kOverlayHtml = R"HTML(<!doctype html>
         applyState({
           visible: true,
           emotion: emo,
+          emoji: UNICODE_EMOJI[emo],
           confidence: 0.95,
           has_va: false,
           box: { valid: true, x: 0.5, y: 0.5, w: 0.25, h: 0.35 },
