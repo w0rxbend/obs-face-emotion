@@ -1,0 +1,114 @@
+name: Build & Release (Linux amd64)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-amd64:
+    name: Build portable Linux amd64 archive
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libturbojpeg0-dev \
+            unzip \
+            curl
+
+      - name: Cache ncnn source (20261020)
+        id: cache-ncnn
+        uses: actions/cache@v4
+        with:
+          path: third_party/ncnn
+          key: ncnn-full-source-20261020
+
+      - name: Fetch ncnn source if not cached
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p third_party/ncnn
+          curl -fL -o /tmp/ncnn.zip \
+            https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip
+          unzip -q /tmp/ncnn.zip -d third_party/ncnn
+          rm -f /tmp/ncnn.zip
+
+      - name: Build, test, and package portable archive
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            export OFE_VERSION="${REF_NAME#v}"
+          fi
+          ./scripts/package.sh
+
+      - name: Verify extracted portable archive headlessly
+        run: |
+          rm -rf /tmp/verify-pkg
+          mkdir -p /tmp/verify-pkg
+          tar -xzf dist/obs-face-emotion-linux-amd64.tar.gz -C /tmp/verify-pkg
+          BIN="/tmp/verify-pkg/obs-face-emotion-linux-amd64/obs-face-emotion"
+          file "${BIN}"
+          ldd "${BIN}"
+          echo "--- Max GLIBC version ---"
+          readelf --version-info "${BIN}" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --version)
+          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --help | head -n 5)
+          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --list-devices)
+          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --cpu --image "${GITHUB_WORKSPACE}/models/test.jpg")
+          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --cpu --model mbf_va_mtl --image "${GITHUB_WORKSPACE}/models/test.jpg")
+
+      - name: Upload portable archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-face-emotion-linux-amd64
+          path: |
+            dist/obs-face-emotion-linux-amd64.tar.gz
+            dist/obs-face-emotion-linux-amd64.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Portable Headless Linux `amd64` Release
+
+            Built on **Ubuntu 22.04** (`glibc >= 2.35`) with static **ncnn + Vulkan GPU** (automatic CPU fallback), static `libstdc++`/`libgcc`, bundled `libturbojpeg` & `libgomp`, and packed face + emotion models (`RetinaFace_mobile320`, `enet_b0_8_best_vgaf` default, and `mbf_va_mtl`).
+
+            ### Quick Start
+            ```bash
+            tar -xzf obs-face-emotion-linux-amd64.tar.gz
+            cd obs-face-emotion-linux-amd64
+
+            # List available cameras
+            ./obs-face-emotion --list-devices
+
+            # Start interactively (choose camera from list)
+            ./obs-face-emotion --threshold 0.65
+
+            # Start headlessly with a defined camera
+            ./obs-face-emotion --device 0 --threshold 0.65 --quiet
+            ```
+
+            Add **OBS Studio → Sources → `+` → Browser** pointing to `http://127.0.0.1:8787/` (or `?label=1` / `?track=1&mirror=1`).
+          files: |
+            dist/obs-face-emotion-linux-amd64.tar.gz
+            dist/obs-face-emotion-linux-amd64.tar.gz.sha256

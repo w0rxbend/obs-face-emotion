@@ -1,0 +1,6 @@
+build/
+dist/
+third_party/ncnn/
+*.jpg
+*.png
+!models/test.jpg
