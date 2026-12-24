@@ -54,7 +54,7 @@ BAD_DEPS=()
 while IFS= read -r lib; do
     [[ -z "${lib}" ]] && continue
     case "${lib}" in
-        libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1)
+        libc.so.6|libm.so.6|libmvec.so.1|libdl.so.2|libpthread.so.0|librt.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1)
             ;;
         *)
             BAD_DEPS+=("${lib}")
