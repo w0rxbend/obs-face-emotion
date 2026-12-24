@@ -1,6 +1,7 @@
 #pragma once
 
-#include "emotion.hpp"
+#include "features/geometry.hpp"
+#include "vision/emotion.hpp"
 
 #include <array>
 #include <cstdint>
@@ -25,15 +26,8 @@ struct TriggerConfig {
     };
 };
 
-struct NormalizedBox {
-    bool valid = false;
-    float x = 0.5f; // normalized [0, 1] center-x
-    float y = 0.5f; // normalized [0, 1] center-y
-    float w = 0.0f;
-    float h = 0.0f;
-};
-
-struct OverlayState {
+struct EmotionState {
+    bool enabled = true;
     bool visible = false;
     bool calibrating = false;
     int emotion_index = 5; // Neutral
@@ -43,7 +37,8 @@ struct OverlayState {
     bool has_va = false;
     float valence = 0.0f;
     float arousal = 0.0f;
-    NormalizedBox face_box{};
+    NormalizedBox face_box{};   // face box in full camera sensor coordinates [0, 1]
+    NormalizedBox framed_box{}; // face box in auto-framed /camera coordinates [0, 1]
     int64_t timestamp_ms = 0;
     uint64_t seq = 0;
 };
@@ -81,13 +76,13 @@ class EmotionTrigger {
 public:
     explicit EmotionTrigger(const TriggerConfig& cfg);
 
-    // Feed a new prediction at monotonic timestamp now_ms; returns updated OverlayState.
-    OverlayState update(const EmotionPrediction& pred, const NormalizedBox& box, int64_t now_ms);
+    // Feed a new prediction at monotonic timestamp now_ms; returns updated EmotionState.
+    EmotionState update(const EmotionPrediction& pred, const NormalizedBox& box, int64_t now_ms);
 
     // Feed a frame where no face was detected.
-    OverlayState update_no_face(int64_t now_ms);
+    EmotionState update_no_face(int64_t now_ms);
 
-    const OverlayState& state() const { return state_; }
+    const EmotionState& state() const { return state_; }
 
 private:
     TriggerConfig cfg_;
@@ -96,11 +91,11 @@ private:
     float ema_valence_ = 0.0f;
     float ema_arousal_ = 0.0f;
     int64_t hold_until_ms_ = 0;
-    OverlayState state_{};
+    EmotionState state_{};
 };
 
-// Serialize OverlayState to a compact single-line JSON string (safe for SSE data: lines).
-std::string overlay_state_to_json(const OverlayState& st);
+// Serialize EmotionState to a compact single-line JSON string (safe for SSE data: lines).
+std::string emotion_state_to_json(const EmotionState& st);
 
 // Parse comma-separated emotion names (case-insensitive) into an enabled bitmask.
 bool parse_emotion_list(const std::string& csv, std::array<bool, kNumEmotions>& out, std::string& err);

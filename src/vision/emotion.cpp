@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "datareader.h"
 #include "gpu.h"
 #include "net.h"
 
@@ -16,9 +17,7 @@ struct EmotionClassifier::Impl {
 EmotionClassifier::EmotionClassifier() : impl_(std::make_unique<Impl>()) {}
 EmotionClassifier::~EmotionClassifier() = default;
 
-bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_path,
-                             const std::string& bin_path, bool use_vulkan,
-                             int cpu_threads, std::string& err) {
+void EmotionClassifier::configure_net(EmotionModelKind kind, bool use_vulkan, int cpu_threads) {
     kind_ = kind;
     if (kind == EmotionModelKind::MbfVaMtl) {
         input_size_ = 112;
@@ -49,6 +48,8 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
         backend_label_ = model_name_ + " (ncnn CPU " + std::to_string(cpu_threads) + "T)";
     }
 
+    impl_->net.clear();
+    impl_->net.opt = ncnn::Option();
     impl_->net.opt.use_vulkan_compute = vk_active;
     impl_->net.opt.use_fp16_packed = true;
     impl_->net.opt.use_fp16_storage = true;
@@ -56,6 +57,19 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
     impl_->net.opt.use_winograd_convolution = true;
     impl_->net.opt.use_sgemm_convolution = true;
     impl_->net.opt.num_threads = cpu_threads;
+}
+
+void EmotionClassifier::warmup() {
+    std::vector<uint8_t> dummy(static_cast<size_t>(input_size_) * input_size_ * 3, 0);
+    for (int i = 0; i < 3; ++i) {
+        predict_roi_rgb(dummy.data(), input_size_, input_size_, 0, 0, input_size_, input_size_);
+    }
+}
+
+bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_path,
+                             const std::string& bin_path, bool use_vulkan,
+                             int cpu_threads, std::string& err) {
+    configure_net(kind, use_vulkan, cpu_threads);
 
     if (impl_->net.load_param(param_path.c_str()) != 0) {
         err = "Failed to load emotion param: " + param_path;
@@ -66,10 +80,31 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
         return false;
     }
 
-    std::vector<uint8_t> dummy(static_cast<size_t>(input_size_) * input_size_ * 3, 0);
-    for (int i = 0; i < 3; ++i) {
-        predict_roi_rgb(dummy.data(), input_size_, input_size_, 0, 0, input_size_, input_size_);
+    warmup();
+    return true;
+}
+
+bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const char* param_mem,
+                                         const unsigned char* bin_mem, size_t bin_size,
+                                         bool use_vulkan, int cpu_threads, std::string& err) {
+    if (!param_mem || !bin_mem || bin_size == 0) {
+        err = "Invalid embedded emotion model memory buffer";
+        return false;
     }
+    configure_net(kind, use_vulkan, cpu_threads);
+
+    if (impl_->net.load_param_mem(param_mem) != 0) {
+        err = "Failed to load embedded emotion param: " + model_name_;
+        return false;
+    }
+    const unsigned char* cursor = bin_mem;
+    ncnn::DataReaderFromMemory dr(cursor, bin_size);
+    if (impl_->net.load_model(dr) != 0 || cursor == bin_mem) {
+        err = "Failed to load embedded emotion weights: " + model_name_;
+        return false;
+    }
+
+    warmup();
     return true;
 }
 

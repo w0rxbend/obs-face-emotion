@@ -1,81 +1,310 @@
-# obs-face-emotion
+<div align="center">
 
-Portable, headless Linux `amd64` C++20 application that captures your webcam via V4L2, runs **RetinaFace_mobile320** face detection + **EmotiEffLib** emotion recognition (`enet_b0_8_best_vgaf` default / `mbf_va_mtl` optional) on **Vulkan GPU** (via static **ncnn**, with automatic CPU fallback), and renders animated vector emotion emojis in **OBS Studio** whenever a configured probability threshold is crossed.
+# obs-smartcam
 
-## Download & Run (Any Linux `amd64`, glibc >= 2.35)
+**Headless Linux AI Webcam Studio for OBS Studio**  
+*Gimbal-smooth auto-framing · Apple-style hand gesture reactions · Animated 3D SVG emotion overlays · Fluid masks*
 
-Grab the latest portable bundle from **[GitHub Releases](https://github.com/w0rxbend/obs-face-emotion/releases/latest)** — it includes the stripped binary, bundled `libturbojpeg`/`libgomp`, and all models ready to run with zero installation:
+[![Live Site](https://img.shields.io/badge/site-Interactive%20Demo-0ea5e9?style=flat-square)](https://worxbend.github.io/obs-smartcam/)
+[![Release](https://img.shields.io/github/v/release/worxbend/obs-smartcam?style=flat-square&color=38bdf8)](https://github.com/worxbend/obs-smartcam/releases/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/worxbend/obs-smartcam/release.yml?branch=main&style=flat-square&label=CI)](https://github.com/worxbend/obs-smartcam/actions)
+[![License: MIT](https://img.shields.io/badge/license-MIT-4ade80?style=flat-square)](LICENSE)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-6366f1?style=flat-square)](CMakeLists.txt)
+[![Vulkan GPU](https://img.shields.io/badge/ncnn-Vulkan%20GPU%20%2B%20CPU-f43f5e?style=flat-square)](https://github.com/Tencent/ncnn)
+[![Linux amd64 + arm64](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64%20(glibc%20%E2%89%A5%202.35)-f59e0b?style=flat-square)](https://github.com/worxbend/obs-smartcam/releases/latest)
+
+[Live Microsite](https://worxbend.github.io/obs-smartcam/) · [Quick Start](#-quick-start-run--connect-to-obs-in-60-seconds) · [OBS Options](#-obs-browser-source-options) · [Gesture Reactions](#-hand-gesture-reactions) · [Architecture](#-architecture) · [HTTP API](#-live-http--sse-api) · [CLI Reference](#-cli-reference) · [Build](#-build-from-source)
+
+</div>
+
+---
+
+On Linux, opening a V4L2 webcam from an AI tool normally locks OBS Studio out of the camera. **`obs-smartcam`** turns that into a superpower: it opens your webcam **once**, runs local **Vulkan GPU** inference (with automatic CPU fallback) in a single portable C++20 binary, and serves **independent, zero-plugin OBS Browser Sources** over localhost — working identically in native OBS and **OBS Studio Flatpak** with zero cloud calls, zero WebSocket passwords, and zero Python/runtime bloat.
+
+## ✨ Features
+
+| Module | OBS Route | What It Does | Optional Toggle |
+|---|---|---|---|
+| **Gimbal Auto-Framing** | `/camera`, `/video` | **SCRFD_10G_KPS** 5-point landmark face tracking + 1-Euro filter + 2nd-order critically-damped gimbal spring + async TurboJPEG MJPEG streaming. Zero mouth-movement zoom pump, circle/rounded/fluid shapes, mirror mode, debug minimap. | `--camera` / `--no-camera`<br>`--auto-frame` / `--no-auto-frame` |
+| **Apple-Style Gesture Reactions** | `/reactions` | **MediaPipe Hands** (BlazePalm + 21-point 3D landmarks for up to 2 hands) driving **8 cinema-HQ 60 FPS Canvas VFX** (hearts, balloons, confetti cannons, chrysanthemum/willow fireworks, storm rain + lightning, volumetric concert lasers, frosted glass thumbs bubbles). | `--reactions` / `--no-reactions` |
+| **Animated Emotion Overlays** | `/emotion` *(alias `/`)* | **EmotiEffLib** 8-class facial expression classifier with neutral baseline calibration, hysteresis + hold smoothing, and **custom glossy 3D animated vector SVGs** with ambient aura halos and glassmorphic label pills. | `--emotion` / `--no-emotion` |
+| **Fluid Organic Mask** | `/mask` | Smooth multi-harmonic animated organic blob mask for circular/fluid OBS webcam framing, with optional `?reactive=1` emotion reactivity. | Always available |
+
+> Every module is independently toggleable — disabling `--no-emotion` or `--no-reactions` skips loading those neural networks completely.
+
+---
+
+## ⚡ Quick Start: Run & Connect to OBS in 60 Seconds
+
+Every release is a **100% self-contained single Linux binary** (`amd64` & `arm64`) with **zero non-glibc shared libraries**, static **ncnn Vulkan + CPU**, static **libturbojpeg**, built-in pthread OpenMP, and **all 7 AI models embedded directly in demand-paged `.rodata`** (unselected models are never paged into RAM).
+
+### 1. Install
 
 ```bash
-curl -fLO https://github.com/w0rxbend/obs-face-emotion/releases/latest/download/obs-face-emotion-linux-amd64.tar.gz
-tar -xzf obs-face-emotion-linux-amd64.tar.gz
-cd obs-face-emotion-linux-amd64
-
-# 1. List available cameras
-./obs-face-emotion --list-devices
-
-# 2. Interactive camera picker (prompts to choose a camera)
-./obs-face-emotion --threshold 0.65
-
-# 3. Headless start with a defined camera (+ neutral face calibration for high-mounted webcams)
-./obs-face-emotion --device 0 --threshold 0.65 --calibrate --quiet
-./obs-face-emotion --device /dev/video1 --threshold 0.65 --calibrate --emotions Happiness,Surprise,Anger --hold-ms 1500
+curl -fsSL https://worxbend.github.io/obs-smartcam/install.sh | sh
 ```
 
-## OBS Studio Setup (15 seconds)
+<details>
+<summary><strong>Or download standalone binary / <code>.deb</code> / <code>.tar.gz</code> directly</strong></summary>
 
-`obs-face-emotion` embeds a lightweight local **HTTP + Server-Sent Events (SSE)** overlay server on `http://127.0.0.1:8787/` with crisp inline vector SVG emojis (works seamlessly across native OBS and **OBS Studio Flatpak**, with no plugins, no WebSocket passwords, and no Linux emoji-font issues):
+```bash
+# Standalone single executable (x86_64 — swap amd64 -> arm64 for ARM64)
+curl -fLO https://github.com/worxbend/obs-smartcam/releases/latest/download/obs-smartcam-linux-amd64
+chmod +x obs-smartcam-linux-amd64
+./obs-smartcam-linux-amd64 --version
 
-1. Start `./obs-face-emotion`.
-2. In **OBS Studio**, go to **Sources → `+` → Browser**.
-3. Set **URL**:
-   - `http://127.0.0.1:8787/` — fixed centered emoji badge (recommended size: `400×400`)
-   - `http://127.0.0.1:8787/?label=1` — include emotion label & confidence `%`
-   - `http://127.0.0.1:8787/?track=1&mirror=1` — float emoji beside your detected face (set size to match your canvas, e.g. `1280×720`)
-   - `http://127.0.0.1:8787/?debug=1&label=1` — right-click source → *Interact* and press keys `1`–`8` to preview emojis (`0` to hide)
-4. Make an expression above `--threshold` and the emoji pops up in OBS.
+# Debian / Ubuntu .deb package (check Releases for exact version filename)
+# sudo apt install ./obs-smartcam_0.2.0_amd64.deb
 
-*(Alternative file-based mode: pass `--out-svg /tmp/emotion.svg` and point an OBS **Image Source** at that file.)*
+# Verify Sigstore SLSA build provenance
+gh attestation verify obs-smartcam-linux-amd64 --repo worxbend/obs-smartcam
+```
 
-## CLI Options
+</details>
 
+### 2. Run `obs-smartcam`
+
+> **Important:** Make sure no other app or OBS **Video Capture Device (V4L2)** source currently holds your webcam — `obs-smartcam` opens the camera once and feeds OBS over localhost.
+
+```bash
+# List available cameras
+obs-smartcam --list-devices
+
+# Start interactively (prompts to pick a camera)
+obs-smartcam
+
+# Or launch directly on camera 0 (auto-framing + gesture reactions + emotions)
+obs-smartcam --device 0 --quiet
+```
+
+<details>
+<summary><strong>More launch modes (camera-only, 1:1 square, no-emotion, calibration)</strong></summary>
+
+```bash
+# Auto-framing camera ONLY (skip loading emotion & hand models)
+obs-smartcam --device 0 --no-emotion --no-reactions --frame-aspect 1:1
+
+# Auto-framing + Apple gesture reactions (no emotion model)
+obs-smartcam --device 0 --no-emotion
+
+# Emotion overlay ONLY with resting-face calibration
+obs-smartcam --device 0 --no-camera --no-reactions --calibrate --emotions Happiness,Surprise,Anger
+```
+
+</details>
+
+### 3. Connect to OBS Studio
+
+In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **Sources → `+` → Browser** for each layer you want, stacked in this order (top to bottom):
+
+1. **Gesture Reactions** *(top overlay, transparent)*
+   - **URL:** `http://127.0.0.1:8787/reactions?mirror=1`
+   - **Width / Height:** `1280` × `720` *(match your canvas)*
+2. **Emotion Emoji** *(middle overlay, transparent — floats beside your tracked face)*
+   - **URL:** `http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1`
+   - **Width / Height:** `1280` × `720` *(or `400` × `400` without `track=1` for a fixed corner badge)*
+3. **Auto-Framed Webcam** *(bottom camera layer)*
+   - **URL:** `http://127.0.0.1:8787/camera?mirror=1`
+   - **Width / Height:** `1280` × `720` *(or `600` × `600` with `?shape=circle` or `?shape=fluid`)*
+
+> Leave **Custom CSS** empty so OBS preserves full alpha transparency. All pages automatically pause when hidden in OBS and reconnect seamlessly if you restart `obs-smartcam`.
+
+---
+
+## 🎥 OBS Browser Source Options
+
+| Layer | Browser Source URL | Recommended Size | Useful Query Options |
+|---|---|---|---|
+| **Auto-Framed Webcam** | `http://127.0.0.1:8787/camera?mirror=1` | `1280×720` or `600×600` | `?shape=circle` · `?shape=rounded&radius=28` · `?shape=fluid` · `?fit=contain` · `?debug=1` |
+| **Gesture Reactions VFX** | `http://127.0.0.1:8787/reactions?mirror=1` | `1280×720` *(match canvas)* | `?debug=1` *(shows hands, detected poses, hold bar; keys `1`–`8` preview all 8 VFX)* |
+| **Emotion Emoji Overlay** | `http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1` | `1280×720` *(over `/camera`)* or `400×400` *(fixed badge)* | `?label=1` · `?style=unicode` · `?debug=1` *(keys `1`–`8` preview, `0` hide, `c` calibrate)* |
+| **Fluid Circle Mask** | `http://127.0.0.1:8787/mask` | `600×600` | `?speed=1.0` · `?wobble=0.065` · `?feather=4` · `?reactive=1` · `?preview=1` |
+
+**Interactive Controls (OBS Right-Click → *Interact*):**
+- On `/camera`: **`r`** recenter framing · **`m`** toggle mirror
+- On `/reactions?debug=1`: **`1`–`8`** preview all 8 animations live
+- On `/emotion?debug=1`: **`1`–`8`** preview all 8 animated 3D SVGs · **`0`** hide · **`c`** calibrate resting neutral baseline
+
+> **Tip:** For raw MJPEG or single-frame capture, use `/video` or `/snapshot.jpg`. For file-based OBS Image Sources, pass `--out-svg /tmp/emotion.svg`. You can also build custom OBS URLs visually on the **[Interactive Microsite](https://worxbend.github.io/obs-smartcam/#obs-setup)**.
+
+---
+
+## 🙌 Hand Gesture Reactions
+
+Hold any gesture clearly in frame for **~0.75 s** (configurable via `--reaction-hold-ms`) to fire full-screen transparent 60 FPS animations — with automatic 1-hand→2-hand promotion, flicker tolerance, and 4 s cooldown + release debounce to prevent accidental triggers:
+
+| Gesture | Hands | Reaction | Animation Effect |
+|---|---|---|---|
+| 👍 **Thumbs Up** | 1 hand | `thumbs_up` | Apple-style frosted glass 3D bubble with shockwave ripple & vector thumb icon |
+| 👎 **Thumbs Down** | 1 hand | `thumbs_down` | Frosted crimson glass 3D bubble with shockwave ripple & vector thumb icon |
+| ✌️ **Peace / Victory** | 1 hand | `balloons` | Glossy 3D-shaded colorful balloons with Verlet physics-swaying ribbons |
+| ✌️✌️ **Double Peace** | 2 hands | `confetti` | Dual corner cannons + top burst of 3D-tumbling metallic foil & curly streamers |
+| 👍👍 **Double Thumbs Up** | 2 hands | `fireworks` | Rising rockets exploding into chrysanthemum & golden willow bursts + crackle stars |
+| 👎👎 **Double Thumbs Down** | 2 hands | `rain` | Volumetric rolling storm clouds, sheet lightning, 3-depth parallax rain & bolts |
+| 🫶 **Two-Hand Heart** | 2 hands | `hearts` | Multi-depth parallax glossy 3D hearts with specular highlights & glowing sparkles |
+| 🤘🤘 **Double Rock-On** | 2 hands | `lasers` | 4-rig sweeping volumetric concert laser beams, starburst flares & lit dust motes |
+
+---
+
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+    CAM["V4L2 Camera (/dev/video*)"] --> CAP["capture/\nV4L2Camera"]
+    CAP --> FACE["vision/\nFaceDetector (SCRFD / RetinaFace)"]
+    CAP --> HAND["vision/\nHandDetector (BlazePalm + 21-pt)"]
+    FACE --> AF["features/\nAutoFramer\n(1-Euro + Gimbal Spring)"]
+    FACE --> EMO["vision/ + features/\nEmotionClassifier + Trigger"]
+    HAND --> REACT["features/\nReactionTrigger (8 Gestures)"]
+    AF --> WORKER["capture/\nAsyncVideoWorker\n(Bilinear Crop + TurboJPEG)"]
+    WORKER --> SRV["server/\nObsServer (:8787)"]
+    AF --> SRV
+    EMO --> SRV
+    REACT --> SRV
+    SRV --> P1["/camera & /video\n(MJPEG + Framing SSE)"]
+    SRV --> P2["/reactions\n(60 FPS Canvas VFX SSE)"]
+    SRV --> P3["/emotion & /\n(Animated 3D SVG SSE)"]
+    SRV --> P4["/mask\n(Fluid Mask)"]
+```
+
+- `src/capture/` — single V4L2 camera owner (`v4l2_camera`), reusable TurboJPEG compressor (`jpeg_encoder`), and single-slot latest-frame `AsyncVideoWorker` thread so encoding never stalls capture.
+- `src/vision/` — unified `FaceDetector` (`scrfd_10g_kps`, `scrfd_2.5g_kps`, `RetinaFace_mobile320`), `HandDetector` (MediaPipe BlazePalm + upright pure-C++ bilinear affine warp + 21-point landmarks), and optional `EmotionClassifier`.
+- `src/features/` — pure-C++ zero-dependency feature logic (`AutoFramer`, `EmotionTrigger` / `NeutralCalibrator`, `ReactionTrigger`) compiled into `obs_smartcam_core` for fast millisecond unit testing.
+- `src/server/` — `ObsServer` with isolated SSE channels, threaded MJPEG broadcaster (0% encoding overhead when idle), REST control API, and split inline web assets under `src/server/web/`.
+
+---
+
+## 🔌 Live HTTP & SSE API
+
+Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
+
+| Method & Endpoint | Description |
+|---|---|
+| `GET /api/status` *(or `/health`)* | JSON health check + active feature flags (`emotion`, `camera`, `auto_frame`, `reactions`) |
+| `GET /video` *(aliases `/stream`, `/camera.mjpg`)* | Cropped, auto-framed `multipart/x-mixed-replace` MJPEG stream |
+| `GET /snapshot.jpg` | Single live cropped, auto-framed JPEG frame |
+| `GET /api/framing/state` & `GET /api/framing/events` | Current framing JSON snapshot / live SSE stream (crop box, zoom, tracking state) |
+| `POST /api/framing/reset` | Smoothly unlock deadzone and recenter auto-framing |
+| `GET /api/reactions/state` & `GET /api/reactions/events` | Current hand/reaction JSON snapshot / live SSE stream |
+| `POST /api/reactions/trigger?name=<id>` | Manually trigger any reaction (`thumbs_up`, `thumbs_down`, `balloons`, `confetti`, `fireworks`, `rain`, `hearts`, `lasers`) |
+| `GET /api/emotion/state` & `GET /api/emotion/events` | Current emotion JSON snapshot / live SSE stream *(legacy aliases: `/api/state`, `/events`)* |
+| `POST /api/calibrate` & `POST /api/calibrate/reset` | Live neutral-face calibration (fixes high-mounted webcam resting-Anger bias) |
+| `GET /emoji/<Emotion>.svg` | Custom animated 3D vector SVG for any of the 8 emotions |
+
+---
+
+## ⚙ CLI Reference
+
+<details>
+<summary><strong>Click to expand all CLI flags and defaults</strong></summary>
+
+### Feature Modules
+| Flag | Default | Description |
+|---|---|---|
+| `--camera` / `--no-camera` | on | Enable/disable `/camera`, `/video`, and `/snapshot.jpg` streaming |
+| `--auto-frame` / `--no-auto-frame` | on | Enable/disable dynamic face-tracking crop/zoom on `/camera` |
+| `--reactions` / `--no-reactions` | on | Enable/disable MediaPipe hand gesture `/reactions` (`--no-reactions` skips loading hand models) |
+| `--emotion` / `--no-emotion` | on | Enable/disable emotion model & `/emotion` overlay (`--no-emotion` skips loading emotion model) |
+
+### Camera & Face Detection
 | Flag | Default | Description |
 |---|---|---|
 | `-l, --list-devices` | — | List available V4L2 video capture devices and exit |
-| `-d, --device <idx\|/dev/...>` | interactive | Camera index (`0`) or path (`/dev/video1`) |
+| `-d, --device <idx\|/dev/...>` | interactive | Camera index (`0`) or device path (`/dev/video0`) |
+| `--width` / `--height` / `--fps` | `1280` / `720` / `30` | V4L2 capture resolution and frame rate |
+| `--face-model <name>` | `scrfd_10g_kps` | `scrfd_10g_kps` (best accuracy & 5-pt landmarks), `scrfd_2.5g_kps` (fast), or `retinaface_320` |
+| `--face-size <px>` | `480` | SCRFD input long-edge size (`640` for distant faces) |
+| `--face-conf <0..1>` | `0.45` | Face detector confidence threshold |
+| `--image <file.jpg>` | — | Run once on a JPEG image for offline verification |
+
+### Auto-Framing & Camera Stream (`/camera`, `/video`)
+| Flag | Default | Description |
+|---|---|---|
+| `--frame-aspect <w:h>` | `auto` | Target crop aspect ratio (`auto`, `16:9`, `4:3`, `1:1`, `9:16`, or float) |
+| `--frame-size <WxH>` | `auto` | Output stream resolution (e.g. `1280x720`, `720x720`) |
+| `--frame-fill <0.12..0.85>` | `0.34` | Desired face height fraction in framed output |
+| `--frame-headroom <0.18..0.65>` | `0.42` | Vertical face anchor from top of crop |
+| `--frame-min-zoom` / `--frame-max-zoom` | `1.0` / `2.4` | Digital zoom bounds relative to full fitted crop |
+| `--frame-smooth <sec>` | `0.45` | Critically-damped gimbal spring pan time constant (`2.2×` for zoom) |
+| `--frame-deadzone <0..0.35>` | `0.045` | Soft anti-jitter deadzone radius |
+| `--frame-lost-ms <ms>` | `2000` | Hold last crop after face disappears before smoothly zooming out |
+| `--jpeg-quality <30..98>` | `85` | MJPEG stream compression quality |
+
+### Hand Gesture Reactions (`/reactions`)
+| Flag | Default | Description |
+|---|---|---|
+| `--reaction-hold-ms <ms>` | `750` | Steady gesture hold duration before firing |
+| `--reaction-cooldown-ms <ms>` | `4000` | Minimum cooldown between triggers |
+| `--hand-conf <0..1>` | `0.42` | BlazePalm palm detection threshold |
+| `--hand-skip <n>` | `1` | Run hand detection every N frames (`2` halves hand GPU cost) |
+
+### Emotion Overlay (`/emotion`)
+| Flag | Default | Description |
+|---|---|---|
 | `-m, --model <name>` | `enet_b0_8_best_vgaf` | `enet_b0_8_best_vgaf` (best accuracy) or `mbf_va_mtl` (fastest + Valence/Arousal) |
 | `-t, --threshold <0..1>` | `0.65` | Confidence threshold to show emoji |
-| `--hysteresis <0..1>` | `0.10` | Release threshold offset to prevent flicker |
-| `--hold-ms <ms>` | `1500` | Minimum visible duration once triggered |
-| `--smooth <0..0.95>` | `0.45` | EMA smoothing factor |
-| `--emotions <csv>` | non-Neutral | Trigger subset (`Anger,Contempt,Disgust,Fear,Happiness,Neutral,Sadness,Surprise,all`) |
-| `--include-neutral` | off | Also trigger on `Neutral` |
-| `--calibrate` | off | Record resting neutral face at startup (`2.5s`) and subtract baseline logit bias (fixes high-camera Anger bias) |
-| `--calibrate-ms <ms>` | `2500` | Duration of neutral calibration window (implies `--calibrate`) |
-| `--neutral-bias <f>` | `2.5` | Neutral logit prior after calibration (higher = calmer at rest) |
-| `--host` / `-p, --port` | `127.0.0.1` / `8787` | OBS Browser Source HTTP/SSE bind address (`POST /api/calibrate` recalibrates live) |
+| `--hysteresis <0..1>` | `0.10` | Release hysteresis below threshold to prevent flicker |
+| `--hold-ms <ms>` | `1500` | Minimum emoji display duration |
+| `--smooth <0..0.95>` | `0.45` | EMA probability smoothing factor |
+| `--emotions <csv>` | non-Neutral | Subset (`Anger,Contempt,Disgust,Fear,Happiness,Neutral,Sadness,Surprise,all`) |
+| `--include-neutral` | off | Also allow `Neutral` to trigger an emoji |
+| `--calibrate` / `--calibrate-ms` | off / `2500` | Record resting neutral face at startup and subtract baseline logit bias |
+| `--neutral-bias <f>` | `2.5` | Neutral logit prior after calibration |
 | `--out-svg <path>` | — | Optional atomic SVG file output for OBS Image Source |
-| `--cpu` / `--threads <n>` | Vulkan GPU | Force CPU inference (Vulkan auto-falls back to CPU if unavailable) |
-| `--image <file.jpg>` | — | Run once on a JPEG image for offline verification |
-| `-q, --quiet` | off | Suppress terminal status line |
 
-## Build From Source (Linux `amd64`)
+### Server & Runtime
+| Flag | Default | Description |
+|---|---|---|
+| `--host` / `-p, --port` | `127.0.0.1` / `8787` | HTTP / SSE / MJPEG server bind address |
+| `--models-dir <dir>` | auto-detected | Directory containing `.ncnn.param` / `.ncnn.bin` files |
+| `--cpu` / `--threads <n>` | Vulkan GPU / `8` | Force CPU inference (Vulkan auto-falls back if unavailable) |
+| `--max-frames <n>` | `0` (unlimited) | Stop after N frames |
+| `-q, --quiet` | off | Suppress live terminal status line |
+
+</details>
+
+---
+
+## 💡 Linux Webcam Tips
+
+If your webcam continuously hunts autofocus when you raise your hand for gestures, lock focus on your face live using `v4l2-ctl`:
 
 ```bash
-# Ubuntu / Debian deps:
-# sudo apt-get install build-essential cmake ninja-build pkg-config libturbojpeg0-dev
+# Inspect current focus & zoom controls
+v4l2-ctl -d /dev/video0 --list-ctrls
 
+# Lock autofocus at your current value (example: 555)
+v4l2-ctl -d /dev/video0 -c focus_automatic_continuous=0 -c focus_absolute=555
+
+# Optional: reset built-in hardware zoom to 1x for wider auto-framing headroom
+v4l2-ctl -d /dev/video0 -c zoom_absolute=100
+```
+
+---
+
+## 🛠 Build From Source
+
+```bash
+# Ubuntu / Debian build dependencies
+sudo apt-get install build-essential cmake ninja-build pkg-config libturbojpeg0-dev
+
+# Configure, build (Release + Vulkan GPU), and run unit & server integration tests
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 
-# Build portable tarball into dist/obs-face-emotion-linux-amd64.tar.gz
+# Package self-contained binary, .tar.gz, .deb, and SHA256SUMS into dist/
 ./scripts/package.sh
 ```
 
-## Credits
+---
 
-- Face detection model: [RetinaFace](https://github.com/biubug6/Pytorch_Retinaface) via [airockchip/rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo)
-- Facial emotion recognition models: [EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib) (`enet_b0_8_best_vgaf`, `mbf_va_mtl`)
-- Emoji graphics: Native Unicode emojis (`😄 😠 😲 😢 😨 🤢 😒 😐`) by default, with optional [Twemoji](https://github.com/jdecked/twemoji) SVG fallback (`?style=svg`, CC-BY 4.0)
-- Inference runtime: [Tencent/ncnn](https://github.com/Tencent/ncnn) (Vulkan + x86 SIMD)
+## 🙏 Credits & License
+
+- **Face detection:** [InsightFace SCRFD](https://github.com/deepinsight/insightface/tree/master/detection/scrfd) (`scrfd_10g_kps`, `scrfd_2.5g_kps`) via [nihui/ncnn-android-scrfd](https://github.com/nihui/ncnn-android-scrfd), with [RetinaFace](https://github.com/biubug6/Pytorch_Retinaface) fallback
+- **Hand gesture tracking:** [MediaPipe Hands](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (`palm_full`, `hand_full`) via [FeiGeChuanShu/ncnn-Android-mediapipe_hand](https://github.com/FeiGeChuanShu/ncnn-Android-mediapipe_hand)
+- **Emotion recognition:** [EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib) (`enet_b0_8_best_vgaf`, `mbf_va_mtl`)
+- **Inference engine:** [Tencent/ncnn](https://github.com/Tencent/ncnn) (Vulkan GPU + x86 SIMD)
+- **Graphics & VFX:** Custom inline animated 3D vector SVGs & 60 FPS HTML5 Canvas particle engine
+
+Released under the **[MIT License](LICENSE)**.

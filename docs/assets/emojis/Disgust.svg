@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+  <radialGradient id="dis-shadow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#0B4F24" stop-opacity="0.34"/>
+    <stop offset="70%" stop-color="#0B4F24" stop-opacity="0.10"/>
+    <stop offset="100%" stop-color="#0B4F24" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="dis-bg" cx="42%" cy="28%" r="74%" fx="36%" fy="22%">
+    <stop offset="0%" stop-color="#ECFF8C"/>
+    <stop offset="32%" stop-color="#9BE838"/>
+    <stop offset="70%" stop-color="#2FC457"/>
+    <stop offset="93%" stop-color="#0C783C"/>
+    <stop offset="100%" stop-color="#42E37D"/>
+  </radialGradient>
+  <radialGradient id="dis-inner" cx="50%" cy="46%" r="54%">
+    <stop offset="75%" stop-color="#074D24" stop-opacity="0"/>
+    <stop offset="94%" stop-color="#064520" stop-opacity="0.26"/>
+    <stop offset="100%" stop-color="#042E15" stop-opacity="0.46"/>
+  </radialGradient>
+  <linearGradient id="dis-gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+    <stop offset="58%" stop-color="#E5FFCC" stop-opacity="0.20"/>
+    <stop offset="100%" stop-color="#E5FFCC" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="dis-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#C8FF8A" stop-opacity="0"/>
+    <stop offset="100%" stop-color="#BAFF82" stop-opacity="0.48"/>
+  </linearGradient>
+  <radialGradient id="dis-cheek" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#D4FF4D" stop-opacity="0.62"/>
+    <stop offset="100%" stop-color="#70D63A" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="dis-bubble" cx="35%" cy="32%" r="65%">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+    <stop offset="45%" stop-color="#B4FF7A" stop-opacity="0.75"/>
+    <stop offset="100%" stop-color="#23B552" stop-opacity="0.55"/>
+  </radialGradient>
+  <linearGradient id="dis-ink" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#1E4D24"/>
+    <stop offset="100%" stop-color="#0D2612"/>
+  </linearGradient>
+  <filter id="dis-drop" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="2" stdDeviation="1.7" flood-color="#073819" flood-opacity="0.34"/>
+  </filter>
+</defs>
+<style>
+  .dis-body { transform-box: fill-box; transform-origin: center; animation: dis-rock 3.0s ease-in-out infinite; }
+  .dis-mouth { transform-box: fill-box; transform-origin: center; animation: dis-queasy 2.2s ease-in-out infinite; }
+  .dis-bub-a { transform-box: fill-box; transform-origin: center; animation: dis-float 2.6s ease-out infinite; }
+  .dis-bub-b { transform-box: fill-box; transform-origin: center; animation: dis-float 2.6s ease-out 0.9s infinite; }
+  .dis-bub-c { transform-box: fill-box; transform-origin: center; animation: dis-float 2.6s ease-out 1.7s infinite; }
+  @keyframes dis-rock {
+    0%, 100% { transform: rotate(-1.6deg) translateY(0px); }
+    50% { transform: rotate(1.6deg) translateY(-1.5px); }
+  }
+  @keyframes dis-queasy {
+    0%, 100% { transform: scale(1, 1); }
+    50% { transform: scale(1.04, 0.93); }
+  }
+  @keyframes dis-float {
+    0% { transform: translateY(8px) scale(0.5); opacity: 0; }
+    30% { transform: translateY(-2px) scale(1); opacity: 0.9; }
+    100% { transform: translateY(-16px) scale(1.18); opacity: 0; }
+  }
+</style>
+<ellipse cx="64" cy="120" rx="34" ry="5.5" fill="url(#dis-shadow)"/>
+<g class="dis-bub-a">
+  <circle cx="109" cy="30" r="7" fill="url(#dis-bubble)" stroke="#E5FFBA" stroke-width="1"/>
+  <circle cx="107" cy="27.8" r="2" fill="#FFFFFF" opacity="0.88"/>
+</g>
+<g class="dis-bub-b">
+  <circle cx="19" cy="34" r="5.5" fill="url(#dis-bubble)" stroke="#E5FFBA" stroke-width="1"/>
+  <circle cx="17.5" cy="32.2" r="1.5" fill="#FFFFFF" opacity="0.88"/>
+</g>
+<g class="dis-bub-c">
+  <circle cx="116" cy="48" r="4.5" fill="url(#dis-bubble)" stroke="#E5FFBA" stroke-width="0.9"/>
+  <circle cx="114.8" cy="46.6" r="1.2" fill="#FFFFFF" opacity="0.88"/>
+</g>
+<g class="dis-bub-b" fill="none" stroke="#B8FF78" stroke-width="2.6" stroke-linecap="round" opacity="0.72">
+  <path d="M 12 52 Q 8 46 13 40"/>
+  <path d="M 101 16 Q 105 11 101 7"/>
+</g>
+<g class="dis-body">
+  <circle cx="64" cy="66" r="50" fill="url(#dis-bg)"/>
+  <circle cx="64" cy="66" r="50" fill="url(#dis-inner)"/>
+  <path d="M 28 89 A 43 43 0 0 0 100 89 A 46 42 0 0 1 28 89 Z" fill="url(#dis-rim)"/>
+  <ellipse cx="64" cy="34" rx="31" ry="14.5" fill="url(#dis-gloss)"/>
+  <ellipse cx="44" cy="27" rx="10" ry="4" transform="rotate(-20 44 27)" fill="#FFFFFF" opacity="0.48"/>
+  <ellipse cx="32" cy="79" rx="12" ry="9" fill="url(#dis-cheek)"/>
+  <ellipse cx="96" cy="77" rx="11" ry="8.5" fill="url(#dis-cheek)"/>
+  <g filter="url(#dis-drop)" fill="none" stroke="url(#dis-ink)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 32 45 C 40 46, 48 49, 55 53" stroke-width="5.2"/>
+    <path d="M 73 50 C 80 44, 88 43, 96 47" stroke-width="5.2"/>
+    <path d="M 34 57 L 53 63 L 35 69" stroke-width="5.8"/>
+    <path d="M 93 56 C 85 57.5, 76 60.5, 74 63.5 C 77.5 66, 86 67, 94 65.5" stroke-width="5.6"/>
+    <path d="M 60 64 Q 64 61 68 64" stroke-width="2.6" opacity="0.62"/>
+  </g>
+  <g class="dis-mouth" filter="url(#dis-drop)" fill="none" stroke="url(#dis-ink)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 39 91 C 46 82, 53 96, 61 88 C 68 81, 76 96, 84 87 C 87 84, 89.5 85.5, 91 88.5" stroke-width="5.5"/>
+    <path d="M 35 81 C 31.5 86, 31.5 94, 36 99" stroke-width="3.6" opacity="0.72"/>
+    <path d="M 93 79 C 96.5 84, 96.5 92, 92 97" stroke-width="3.6" opacity="0.72"/>
+  </g>
+</g>
+</svg>

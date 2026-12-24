@@ -1,4 +1,4 @@
-name: Build & Release (Linux amd64)
+name: Build & Release (Self-Contained Linux)
 
 on:
   push:
@@ -7,21 +7,37 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional version string for dry-run build (e.g. 0.2.0-rc1)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  build-linux-amd64:
-    name: Build portable Linux amd64 archive
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
+  build:
+    name: Build & Verify (linux-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install build & packaging dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -30,6 +46,9 @@ jobs:
             ninja-build \
             pkg-config \
             libturbojpeg0-dev \
+            ccache \
+            dpkg-dev \
+            file \
             unzip \
             curl
 
@@ -49,66 +68,205 @@ jobs:
           unzip -q /tmp/ncnn.zip -d third_party/ncnn
           rm -f /tmp/ncnn.zip
 
-      - name: Build, test, and package portable archive
+      - name: Cache ccache (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-v1-${{ matrix.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**') }}
+          restore-keys: |
+            ccache-v1-${{ matrix.arch }}-
+
+      - name: Build, test, and package self-contained artifacts
         env:
+          TARGET_ARCH: ${{ matrix.arch }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_MAXSIZE: 1G
         run: |
-          if [[ "${REF_TYPE}" == "tag" ]]; then
-            export OFE_VERSION="${REF_NAME#v}"
+          if [[ -n "${VERSION_OVERRIDE}" ]]; then
+            export SMARTCAM_VERSION="${VERSION_OVERRIDE#v}"
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            export SMARTCAM_VERSION="${REF_NAME#v}"
           fi
-          ./scripts/package.sh
+          bash ./scripts/package.sh
+          ccache -s || true
 
-      - name: Verify extracted portable archive headlessly
+      - name: Verify standalone binary from empty directory (zero external files)
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          rm -rf /tmp/verify-pkg
-          mkdir -p /tmp/verify-pkg
-          tar -xzf dist/obs-face-emotion-linux-amd64.tar.gz -C /tmp/verify-pkg
-          BIN="/tmp/verify-pkg/obs-face-emotion-linux-amd64/obs-face-emotion"
-          file "${BIN}"
-          ldd "${BIN}"
-          echo "--- Max GLIBC version ---"
-          readelf --version-info "${BIN}" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
-          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --version)
-          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --help | head -n 5)
-          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --list-devices)
-          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --cpu --image "${GITHUB_WORKSPACE}/models/test.jpg")
-          (cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY "${BIN}" --cpu --model mbf_va_mtl --image "${GITHUB_WORKSPACE}/models/test.jpg")
+          BIN="${GITHUB_WORKSPACE}/dist/obs-smartcam-linux-${ARCH}"
+          EMPTY_DIR="/tmp/obs-smartcam-isolated-${ARCH}"
+          rm -rf "${EMPTY_DIR}"
+          mkdir -p "${EMPTY_DIR}"
+          cp "${BIN}" "${EMPTY_DIR}/obs-smartcam"
+          chmod 0755 "${EMPTY_DIR}/obs-smartcam"
 
-      - name: Upload portable archive artifact
+          echo "--- Binary metadata ---"
+          file "${EMPTY_DIR}/obs-smartcam"
+          ls -lh "${EMPTY_DIR}/obs-smartcam"
+
+          echo "--- Shared libraries (ldd) ---"
+          ldd "${EMPTY_DIR}/obs-smartcam"
+
+          echo "--- Max GLIBC symbol versions ---"
+          readelf --version-info "${EMPTY_DIR}/obs-smartcam" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+
+          echo "--- Non-executable GNU_STACK hardening check ---"
+          STACK_FLAGS="$(readelf -W -l "${EMPTY_DIR}/obs-smartcam" | awk '/GNU_STACK/ { print $7 }')"
+          echo "GNU_STACK flags: ${STACK_FLAGS}"
+          if [[ "${STACK_FLAGS}" == *E* ]]; then
+            echo "ERROR: Binary has executable stack!" >&2
+            exit 1
+          fi
+
+          echo "--- Headless CLI & embedded model inference tests (isolated CWD) ---"
+          VER_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --version)"
+          echo "${VER_OUT}"
+          [[ "${VER_OUT}" == *"self-contained, 7 embedded models"* ]]
+
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --help | head -n 6)
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --list-devices)
+
+          # Test 1: default embedded scrfd_10g_kps + enet_b0_8_best_vgaf + palm_full + hand_full
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --cpu --image "${GITHUB_WORKSPACE}/models/test.jpg")
+
+          # Test 2: alternate embedded scrfd_2.5g_kps + mbf_va_mtl
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --cpu --face-model scrfd_2.5g_kps --model mbf_va_mtl --no-reactions --image "${GITHUB_WORKSPACE}/models/test.jpg")
+
+          # Test 3: embedded RetinaFace_mobile320
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --cpu --face-model retinaface_320 --no-emotion --no-reactions --image "${GITHUB_WORKSPACE}/models/test.jpg")
+
+          echo "--- Verify .tar.gz and .deb packages ---"
+          tar -tzf "${GITHUB_WORKSPACE}/dist/obs-smartcam-linux-${ARCH}.tar.gz"
+          DEB_FILE="$(ls "${GITHUB_WORKSPACE}"/dist/obs-smartcam_*_"${ARCH}".deb)"
+          dpkg-deb --info "${DEB_FILE}"
+          dpkg-deb --contents "${DEB_FILE}"
+
+          {
+            echo "### Build Summary — \`linux-${ARCH}\`"
+            echo "- **Version**: \`${VER_OUT}\`"
+            echo "- **Binary Size**: \`$(du -h "${BIN}" | awk '{print $1}')\`"
+            echo "- **Archive Size**: \`$(du -h "${GITHUB_WORKSPACE}/dist/obs-smartcam-linux-${ARCH}.tar.gz" | awk '{print $1}')\`"
+            echo "- **Debian Package**: \`$(basename "${DEB_FILE}")\` (\`$(du -h "${DEB_FILE}" | awk '{print $1}')\`)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload build artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: obs-face-emotion-linux-amd64
+          name: dist-linux-${{ matrix.arch }}
           path: |
-            dist/obs-face-emotion-linux-amd64.tar.gz
-            dist/obs-face-emotion-linux-amd64.tar.gz.sha256
+            dist/obs-smartcam-linux-${{ matrix.arch }}
+            dist/obs-smartcam-linux-${{ matrix.arch }}.tar.gz
+            dist/obs-smartcam_*_${{ matrix.arch }}.deb
+            dist/SHA256SUMS-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  release:
+    name: Attest & Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          sha256sum -c SHA256SUMS.txt
+          echo "--- Release assets ---"
+          ls -lh
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
+
+      - name: Generate Sigstore SLSA build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/obs-smartcam-linux-*
+            release-assets/obs-smartcam_*.deb
+            release-assets/SHA256SUMS.txt
+
+      - name: Build release notes body
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          AMD64_BIN_SZ="$(du -h release-assets/obs-smartcam-linux-amd64 | awk '{print $1}')"
+          ARM64_BIN_SZ="$(du -h release-assets/obs-smartcam-linux-arm64 | awk '{print $1}')"
+          AMD64_DEB="obs-smartcam_${VERSION}_amd64.deb"
+          ARM64_DEB="obs-smartcam_${VERSION}_arm64.deb"
+          AMD64_DEB_SZ="$(du -h "release-assets/${AMD64_DEB}" | awk '{print $1}')"
+          ARM64_DEB_SZ="$(du -h "release-assets/${ARM64_DEB}" | awk '{print $1}')"
+
+          IS_PRERELEASE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+          cat > release-body.md <<EOF
+          ## 🎥 obs-smartcam \`${TAG}\` — Self-Contained Linux AI Webcam Studio
+
+          Every binary in this release is a **100% self-contained single executable** — built on **Ubuntu 22.04** (\`glibc >= 2.35\`) with **zero non-glibc shared libraries**, static **ncnn + Vulkan GPU** (automatic CPU fallback), static **libturbojpeg**, built-in pthread OpenMP, and **all 7 AI models embedded directly in demand-paged \`.rodata\`** (\`scrfd_10g_kps\`, \`scrfd_2.5g_kps\`, \`RetinaFace_mobile320\`, MediaPipe \`palm_full\` + \`hand_full\`, \`enet_b0_8_best_vgaf\`, and \`mbf_va_mtl\`).
+
+          ### ⚡ One-Line Install (Auto-detects \`amd64\` / \`arm64\` + Verifies SHA-256)
+          \`\`\`bash
+          curl -fsSL https://worxbend.github.io/obs-smartcam/install.sh | sh
+          \`\`\`
+
+          ### 📦 Downloads
+          | Architecture | Standalone Binary | Debian / Ubuntu \`.deb\` | Portable Archive |
+          |---|---|---|---|
+          | **Linux \`amd64\` (x86_64)** | [\`obs-smartcam-linux-amd64\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/obs-smartcam-linux-amd64) (\`${AMD64_BIN_SZ}\`) | [\`${AMD64_DEB}\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${AMD64_DEB}) (\`${AMD64_DEB_SZ}\`) | [\`obs-smartcam-linux-amd64.tar.gz\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/obs-smartcam-linux-amd64.tar.gz) |
+          | **Linux \`arm64\` (aarch64)** | [\`obs-smartcam-linux-arm64\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/obs-smartcam-linux-arm64) (\`${ARM64_BIN_SZ}\`) | [\`${ARM64_DEB}\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ARM64_DEB}) (\`${ARM64_DEB_SZ}\`) | [\`obs-smartcam-linux-arm64.tar.gz\`](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/obs-smartcam-linux-arm64.tar.gz) |
+
+          ### 🚀 Quick Start
+          \`\`\`bash
+          # Or download the standalone binary directly:
+          curl -fLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/obs-smartcam-linux-amd64
+          chmod +x obs-smartcam-linux-amd64
+          ./obs-smartcam-linux-amd64 --device 0 --quiet
+          \`\`\`
+
+          Add **OBS Studio → Sources → \`+\` → Browser**:
+          - Auto-framed webcam: \`http://127.0.0.1:8787/camera?mirror=1\`
+          - Apple-style gesture reactions: \`http://127.0.0.1:8787/reactions?mirror=1\`
+          - Animated 3D SVG emotions: \`http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1\`
+          - Fluid organic mask: \`http://127.0.0.1:8787/mask\`
+
+          ### 🔐 Verify Integrity & Provenance
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify obs-smartcam-linux-amd64 --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+
+          🌐 **[Interactive Program Overview & OBS URL Builder](https://worxbend.github.io/obs-smartcam/)**
+          EOF
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.notes.outputs.prerelease == 'true' }}
           generate_release_notes: true
-          body: |
-            ## Portable Headless Linux `amd64` Release
-
-            Built on **Ubuntu 22.04** (`glibc >= 2.35`) with static **ncnn + Vulkan GPU** (automatic CPU fallback), static `libstdc++`/`libgcc`, bundled `libturbojpeg` & `libgomp`, and packed face + emotion models (`RetinaFace_mobile320`, `enet_b0_8_best_vgaf` default, and `mbf_va_mtl`).
-
-            ### Quick Start
-            ```bash
-            tar -xzf obs-face-emotion-linux-amd64.tar.gz
-            cd obs-face-emotion-linux-amd64
-
-            # List available cameras
-            ./obs-face-emotion --list-devices
-
-            # Start interactively (choose camera from list)
-            ./obs-face-emotion --threshold 0.65
-
-            # Start headlessly with a defined camera
-            ./obs-face-emotion --device 0 --threshold 0.65 --quiet
-            ```
-
-            Add **OBS Studio → Sources → `+` → Browser** pointing to `http://127.0.0.1:8787/` (or `?label=1` / `?track=1&mirror=1`).
+          body_path: release-body.md
           files: |
-            dist/obs-face-emotion-linux-amd64.tar.gz
-            dist/obs-face-emotion-linux-amd64.tar.gz.sha256
+            release-assets/obs-smartcam-linux-*
+            release-assets/obs-smartcam_*.deb
+            release-assets/SHA256SUMS.txt

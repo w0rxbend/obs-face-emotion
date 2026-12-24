@@ -2,84 +2,162 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="${ROOT_DIR}/build"
-DIST_DIR="${ROOT_DIR}/dist"
-PKG_NAME="obs-face-emotion-linux-amd64"
-STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
-ARCHIVE="${DIST_DIR}/${PKG_NAME}.tar.gz"
+BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build}"
+DIST_DIR="${DIST_DIR:-${ROOT_DIR}/dist}"
+
+detect_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)  echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        *)
+            echo "Unsupported architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+ARCH="${TARGET_ARCH:-$(detect_arch)}"
+VERSION="${SMARTCAM_VERSION:-$(awk -F'VERSION ' '/project\(obs-smartcam VERSION/ { split($2, a, " "); print a[1]; exit }' "${ROOT_DIR}/CMakeLists.txt")}"
+VERSION="${VERSION#v}"
+
+PKG_BASE="obs-smartcam-linux-${ARCH}"
+STANDALONE_BIN="${DIST_DIR}/${PKG_BASE}"
+STAGE_DIR="${DIST_DIR}/${PKG_BASE}-stage"
+ARCHIVE="${DIST_DIR}/${PKG_BASE}.tar.gz"
+DEB_PKG="${DIST_DIR}/obs-smartcam_${VERSION}_${ARCH}.deb"
 
 cd "${ROOT_DIR}"
 
-VERSION_ARG=()
-if [[ -n "${OFE_VERSION:-}" ]]; then
-    VERSION_ARG=("-DOFE_VERSION=${OFE_VERSION}")
-fi
+echo "==> Building obs-smartcam v${VERSION} (${ARCH}, self-contained)"
+cmake -S . -B "${BUILD_DIR}" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DSMARTCAM_VERSION="${VERSION}" \
+    -DSMARTCAM_EMBED_MODELS=ON \
+    -DSMARTCAM_STATIC_TURBOJPEG=ON
 
-cmake -S . -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release "${VERSION_ARG[@]}"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
-rm -rf "${STAGE_DIR}" "${ARCHIVE}" "${ARCHIVE}.sha256"
-mkdir -p "${STAGE_DIR}/lib" "${STAGE_DIR}/models"
+mkdir -p "${DIST_DIR}"
+rm -rf "${STAGE_DIR}" "${STANDALONE_BIN}" "${ARCHIVE}" "${DEB_PKG}" "${DIST_DIR}/${PKG_BASE}.sha256"
 
-cp "${BUILD_DIR}/obs-face-emotion" "${STAGE_DIR}/obs-face-emotion"
-strip --strip-unneeded "${STAGE_DIR}/obs-face-emotion"
-chmod +x "${STAGE_DIR}/obs-face-emotion"
+# 1. Standalone single-file binary (zero external libs/models needed)
+cp "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
+strip --strip-unneeded "${STANDALONE_BIN}"
+chmod 0755 "${STANDALONE_BIN}"
 
-# Bundle non-base runtime shared libraries resolved via $ORIGIN/lib RPATH.
-for soname in libturbojpeg.so.0 libgomp.so.1; do
-    lib_path="$(ldd "${BUILD_DIR}/obs-face-emotion" | awk -v lib="${soname}" '$1 == lib { print $3; exit }')"
-    if [[ -n "${lib_path}" && -f "${lib_path}" ]]; then
-        cp -L "${lib_path}" "${STAGE_DIR}/lib/${soname}"
-        strip --strip-unneeded "${STAGE_DIR}/lib/${soname}" 2>/dev/null || true
-    fi
-done
+# 2. Strict DT_NEEDED audit: only core glibc libraries are allowed
+echo "==> Auditing ELF DT_NEEDED dependencies (${STANDALONE_BIN})"
+NEEDED="$(readelf -d "${STANDALONE_BIN}" | awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $5); print $5 }')"
+echo "${NEEDED}"
+BAD_DEPS=()
+while IFS= read -r lib; do
+    [[ -z "${lib}" ]] && continue
+    case "${lib}" in
+        libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1)
+            ;;
+        *)
+            BAD_DEPS+=("${lib}")
+            ;;
+    esac
+done <<< "${NEEDED}"
 
-# Pack face detector + best real-world emotion model (EfficientNet-B0 VGAF) + fast MobileFaceNet V/A model.
-cp "${ROOT_DIR}/models/RetinaFace_mobile320.ncnn.param" "${STAGE_DIR}/models/"
-cp "${ROOT_DIR}/models/RetinaFace_mobile320.ncnn.bin"   "${STAGE_DIR}/models/"
-cp "${ROOT_DIR}/models/enet_b0_8_best_vgaf.ncnn.param"  "${STAGE_DIR}/models/"
-cp "${ROOT_DIR}/models/enet_b0_8_best_vgaf.ncnn.bin"    "${STAGE_DIR}/models/"
-if [[ -f "${ROOT_DIR}/models/mbf_va_mtl.ncnn.param" && -f "${ROOT_DIR}/models/mbf_va_mtl.ncnn.bin" ]]; then
-    cp "${ROOT_DIR}/models/mbf_va_mtl.ncnn.param" "${STAGE_DIR}/models/"
-    cp "${ROOT_DIR}/models/mbf_va_mtl.ncnn.bin"   "${STAGE_DIR}/models/"
+if (( ${#BAD_DEPS[@]} > 0 )); then
+    echo "ERROR: Non-base shared library dependencies found in self-contained binary:" >&2
+    printf '  - %s\n' "${BAD_DEPS[@]}" >&2
+    exit 1
+fi
+echo "==> Dependency audit passed: 100% self-contained (glibc base only)"
+
+# 3. Portable tarball (contains the single binary + docs + license)
+mkdir -p "${STAGE_DIR}/${PKG_BASE}"
+cp "${STANDALONE_BIN}" "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
+if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
+    cp "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/${PKG_BASE}/LICENSE"
 fi
 
-cat > "${STAGE_DIR}/README.txt" <<'EOF'
-obs-face-emotion (Linux amd64 portable headless bundle)
-=======================================================
-Packed models:
-  - Face detector : RetinaFace_mobile320 (ncnn Vulkan GPU / CPU fallback)
-  - Emotion model : enet_b0_8_best_vgaf  (EfficientNet-B0, 8 emotions)
+cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
+obs-smartcam v${VERSION} (Linux ${ARCH} self-contained single binary)
+====================================================================
+This single executable embeds all 7 ncnn AI models directly in read-only memory
+(SCRFD_10G_KPS, SCRFD_2.5G_KPS, RetinaFace_mobile320, MediaPipe BlazePalm +
+21-pt Hand Landmarks, EmotiEffLib enet_b0_8_best_vgaf, and mbf_va_mtl) plus
+static ncnn (Vulkan GPU + CPU fallback), static libturbojpeg, and built-in
+pthread OpenMP. Copy ./obs-smartcam anywhere (e.g. ~/.local/bin) and run.
 
 Quick Start:
   1) List available cameras:
-       ./obs-face-emotion --list-devices
+       ./obs-smartcam --list-devices
 
   2) Start interactively (lists cameras and prompts to select one):
-       ./obs-face-emotion --threshold 0.65
+       ./obs-smartcam
 
-  3) Start headlessly with a defined camera (by index or /dev/video* path):
-       ./obs-face-emotion --device 0 --threshold 0.65 --quiet
-       ./obs-face-emotion --device /dev/video1 --threshold 0.65 --emotions Happiness,Surprise,Anger
+  3) Start headlessly with a defined camera (auto-framing + reactions + emotions):
+       ./obs-smartcam --device 0 --quiet
 
-  4) Add in OBS Studio:
+  4) Add in OBS Studio (use any combination simultaneously):
        Sources -> '+' -> Browser
-       URL   : http://127.0.0.1:8787/
-               (options: ?label=1 | ?track=1&mirror=1 | ?debug=1&label=1)
-       Size  : 400x400 (fixed badge) or 1280x720 (face-tracked)
+       Auto-framed camera: http://127.0.0.1:8787/camera?mirror=1
+       Gesture reactions : http://127.0.0.1:8787/reactions?mirror=1
+       Emotion overlay   : http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1
+       Fluid circle mask : http://127.0.0.1:8787/mask
 
-  Optional OBS Image Source mode:
-       ./obs-face-emotion --device 0 --threshold 0.65 --out-svg /tmp/emotion.svg
+  Disable any module (unselected embedded models are never paged into RAM):
+       ./obs-smartcam --device 0 --no-emotion --no-reactions
 
-  Force CPU-only (no Vulkan GPU):
-       ./obs-face-emotion --device 0 --cpu --threads 8
+  Docs & Interactive Demo:
+       https://worxbend.github.io/obs-smartcam/
 EOF
 
-tar -C "${DIST_DIR}" -czf "${ARCHIVE}" "${PKG_NAME}"
-(cd "${DIST_DIR}" && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
-
+tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" "${PKG_BASE}"
 rm -rf "${STAGE_DIR}"
-echo "Built portable archive:"
-ls -lh "${ARCHIVE}" "${ARCHIVE}.sha256"
-cat "${ARCHIVE}.sha256"
+
+# 4. Debian / Ubuntu .deb package (when dpkg-deb is available)
+if command -v dpkg-deb >/dev/null 2>&1; then
+    DEB_ROOT="${DIST_DIR}/deb-stage-${ARCH}"
+    rm -rf "${DEB_ROOT}"
+    mkdir -p "${DEB_ROOT}/DEBIAN" \
+             "${DEB_ROOT}/usr/bin" \
+             "${DEB_ROOT}/usr/share/doc/obs-smartcam"
+
+    cp "${STANDALONE_BIN}" "${DEB_ROOT}/usr/bin/obs-smartcam"
+    chmod 0755 "${DEB_ROOT}/usr/bin/obs-smartcam"
+    if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
+        cp "${ROOT_DIR}/LICENSE" "${DEB_ROOT}/usr/share/doc/obs-smartcam/copyright"
+    fi
+
+    INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{ print $1 }')"
+    cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+Package: obs-smartcam
+Version: ${VERSION}
+Section: video
+Priority: optional
+Architecture: ${ARCH}
+Installed-Size: ${INSTALLED_KB}
+Depends: libc6 (>= 2.35)
+Maintainer: worxbend <https://github.com/worxbend/obs-smartcam>
+Homepage: https://worxbend.github.io/obs-smartcam/
+Description: Headless Linux AI webcam studio for OBS Studio
+ Single self-contained C++20 binary providing gimbal-smooth face auto-framing,
+ Apple-style 60 FPS hand gesture reactions, animated 3D SVG emotion overlays,
+ and fluid organic masks over local OBS Browser Sources with Vulkan GPU and
+ automatic CPU fallback.
+EOF
+
+    dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PKG}"
+    rm -rf "${DEB_ROOT}"
+fi
+
+# 5. Per-architecture SHA-256 checksums
+(
+    cd "${DIST_DIR}"
+    FILES=("${PKG_BASE}" "${PKG_BASE}.tar.gz")
+    if [[ -f "$(basename "${DEB_PKG}")" ]]; then
+        FILES+=("$(basename "${DEB_PKG}")")
+    fi
+    sha256sum "${FILES[@]}" > "SHA256SUMS-${ARCH}.txt"
+)
+
+echo "==> Built release artifacts in ${DIST_DIR}:"
+ls -lh "${DIST_DIR}"
+cat "${DIST_DIR}/SHA256SUMS-${ARCH}.txt"

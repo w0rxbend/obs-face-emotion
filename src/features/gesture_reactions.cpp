@@ -1,0 +1,428 @@
+#include "features/gesture_reactions.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+
+namespace ofe {
+
+namespace {
+
+inline float dist2d(const HandPoint& a, const HandPoint& b) {
+    return std::hypot(a.x - b.x, a.y - b.y);
+}
+
+// Cosine of angle between segment (a -> b) and (b -> c); +1.0 = straight finger, <0.2 = bent/curled.
+float joint_straightness(const HandPoint& a, const HandPoint& b, const HandPoint& c) {
+    const float v1x = b.x - a.x;
+    const float v1y = b.y - a.y;
+    const float v2x = c.x - b.x;
+    const float v2y = c.y - b.y;
+    const float l1 = std::hypot(v1x, v1y);
+    const float l2 = std::hypot(v2x, v2y);
+    if (l1 < 1e-4f || l2 < 1e-4f) return 0.0f;
+    return (v1x * v2x + v1y * v2y) / (l1 * l2);
+}
+
+bool finger_extended(const HandLandmarks& h, int mcp, int pip, int /*dip*/, int tip) {
+    const float d_tip = dist2d(h.points[0], h.points[tip]);
+    const float d_pip = dist2d(h.points[0], h.points[pip]);
+    const float d_mcp = dist2d(h.points[0], h.points[mcp]);
+    const float straight = joint_straightness(h.points[mcp], h.points[pip], h.points[tip]);
+    return (d_tip > d_pip * 1.06f) && (d_tip > d_mcp * 1.22f) && (straight > 0.25f);
+}
+
+bool finger_curled(const HandLandmarks& h, int mcp, int pip, int /*dip*/, int tip) {
+    const float d_tip = dist2d(h.points[0], h.points[tip]);
+    const float d_pip = dist2d(h.points[0], h.points[pip]);
+    const float d_mcp = dist2d(h.points[0], h.points[mcp]);
+    const float straight = joint_straightness(h.points[mcp], h.points[pip], h.points[tip]);
+    return (d_tip < d_pip * 1.12f) || (d_tip < d_mcp * 1.32f) || (straight < 0.35f);
+}
+
+bool is_two_hand_promotion(ReactionKind from, ReactionKind to) {
+    return (from == ReactionKind::ThumbsUp && to == ReactionKind::Fireworks) ||
+           (from == ReactionKind::ThumbsDown && to == ReactionKind::Rain) ||
+           (from == ReactionKind::Balloons && to == ReactionKind::Confetti);
+}
+
+bool is_two_hand_demotion(ReactionKind from, ReactionKind to) {
+    return is_two_hand_promotion(to, from);
+}
+
+std::string to_lower(std::string_view sv) {
+    std::string out(sv);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+} // namespace
+
+const char* hand_pose_name(HandPose pose) {
+    switch (pose) {
+        case HandPose::ThumbsUp: return "thumbs_up";
+        case HandPose::ThumbsDown: return "thumbs_down";
+        case HandPose::Peace: return "peace";
+        case HandPose::RockOn: return "rock_on";
+        case HandPose::OpenPalm: return "open_palm";
+        case HandPose::Fist: return "fist";
+        default: return "unknown";
+    }
+}
+
+const char* reaction_id_str(ReactionKind kind) {
+    switch (kind) {
+        case ReactionKind::ThumbsUp: return "thumbs_up";
+        case ReactionKind::ThumbsDown: return "thumbs_down";
+        case ReactionKind::Fireworks: return "fireworks";
+        case ReactionKind::Rain: return "rain";
+        case ReactionKind::Balloons: return "balloons";
+        case ReactionKind::Confetti: return "confetti";
+        case ReactionKind::Hearts: return "hearts";
+        case ReactionKind::Lasers: return "lasers";
+        default: return "none";
+    }
+}
+
+const char* reaction_label_str(ReactionKind kind) {
+    switch (kind) {
+        case ReactionKind::ThumbsUp: return "Thumbs Up";
+        case ReactionKind::ThumbsDown: return "Thumbs Down";
+        case ReactionKind::Fireworks: return "Fireworks";
+        case ReactionKind::Rain: return "Rain";
+        case ReactionKind::Balloons: return "Balloons";
+        case ReactionKind::Confetti: return "Confetti";
+        case ReactionKind::Hearts: return "Hearts";
+        case ReactionKind::Lasers: return "Lasers";
+        default: return "";
+    }
+}
+
+const char* reaction_emoji_str(ReactionKind kind) {
+    switch (kind) {
+        case ReactionKind::ThumbsUp: return "👍";
+        case ReactionKind::ThumbsDown: return "👎";
+        case ReactionKind::Fireworks: return "🎆";
+        case ReactionKind::Rain: return "🌧️";
+        case ReactionKind::Balloons: return "🎈";
+        case ReactionKind::Confetti: return "🎉";
+        case ReactionKind::Hearts: return "❤️";
+        case ReactionKind::Lasers: return "🤘";
+        default: return "";
+    }
+}
+
+bool parse_reaction_name(std::string_view name, ReactionKind& out) {
+    const std::string s = to_lower(name);
+    if (s == "thumbs_up" || s == "thumbsup" || s == "like") {
+        out = ReactionKind::ThumbsUp;
+        return true;
+    }
+    if (s == "thumbs_down" || s == "thumbsdown" || s == "dislike") {
+        out = ReactionKind::ThumbsDown;
+        return true;
+    }
+    if (s == "fireworks") {
+        out = ReactionKind::Fireworks;
+        return true;
+    }
+    if (s == "rain" || s == "storm") {
+        out = ReactionKind::Rain;
+        return true;
+    }
+    if (s == "balloons" || s == "peace") {
+        out = ReactionKind::Balloons;
+        return true;
+    }
+    if (s == "confetti") {
+        out = ReactionKind::Confetti;
+        return true;
+    }
+    if (s == "hearts" || s == "heart") {
+        out = ReactionKind::Hearts;
+        return true;
+    }
+    if (s == "lasers" || s == "laser" || s == "rock") {
+        out = ReactionKind::Lasers;
+        return true;
+    }
+    return false;
+}
+
+HandPose classify_hand_pose(const HandLandmarks& h) {
+    const float palm = std::max(1.0f, dist2d(h.points[0], h.points[9]));
+
+    const bool idx_ext = finger_extended(h, 5, 6, 7, 8);
+    const bool mid_ext = finger_extended(h, 9, 10, 11, 12);
+    const bool rng_ext = finger_extended(h, 13, 14, 15, 16);
+    const bool pnk_ext = finger_extended(h, 17, 18, 19, 20);
+
+    const bool idx_curl = finger_curled(h, 5, 6, 7, 8);
+    const bool mid_curl = finger_curled(h, 9, 10, 11, 12);
+    const bool rng_curl = finger_curled(h, 13, 14, 15, 16);
+    const bool pnk_curl = finger_curled(h, 17, 18, 19, 20);
+
+    // 1. Peace / Victory: index + middle extended and separated, ring + pinky curled, upright
+    if (idx_ext && mid_ext && rng_curl && pnk_curl) {
+        const float tip_sep = dist2d(h.points[8], h.points[12]);
+        const bool upright = (h.points[8].y < h.points[5].y) && (h.points[12].y < h.points[9].y);
+        if (upright && tip_sep > palm * 0.18f) {
+            return HandPose::Peace;
+        }
+    }
+
+    // 2. Rock-On / Horns: index + pinky extended, middle + ring curled, upright
+    if (idx_ext && pnk_ext && mid_curl && rng_curl) {
+        const bool upright = (h.points[8].y < h.points[5].y) && (h.points[20].y < h.points[17].y);
+        if (upright) {
+            return HandPose::RockOn;
+        }
+    }
+
+    // 3. Thumbs Up / Thumbs Down: all 4 fingers curled, thumb clearly protruding up or down
+    if (idx_curl && mid_curl && rng_curl && pnk_curl && !idx_ext && !mid_ext) {
+        const float tx = h.points[4].x - h.points[2].x;
+        const float ty = h.points[4].y - h.points[2].y;
+        const float tlen = std::hypot(tx, ty);
+        const float thumb_straight = joint_straightness(h.points[1], h.points[2], h.points[4]);
+        const float far_from_idx = dist2d(h.points[4], h.points[5]);
+        const float far_from_pnk = dist2d(h.points[4], h.points[17]);
+
+        if (tlen > palm * 0.50f && thumb_straight > 0.30f &&
+            far_from_idx > palm * 0.42f && far_from_pnk > palm * 0.60f) {
+            const float min_knuckle_y = std::min({h.points[5].y, h.points[6].y, h.points[9].y, h.points[13].y});
+            const float max_knuckle_y = std::max({h.points[5].y, h.points[6].y, h.points[9].y, h.points[13].y});
+            if (ty < -0.55f * tlen && h.points[4].y < h.points[3].y &&
+                h.points[4].y < min_knuckle_y - palm * 0.14f) {
+                return HandPose::ThumbsUp;
+            }
+            if (ty > 0.55f * tlen && h.points[4].y > h.points[3].y &&
+                h.points[4].y > max_knuckle_y + palm * 0.14f) {
+                return HandPose::ThumbsDown;
+            }
+        }
+        return HandPose::Fist;
+    }
+
+    if (idx_ext && mid_ext && rng_ext && pnk_ext) {
+        return HandPose::OpenPalm;
+    }
+    return HandPose::Unknown;
+}
+
+bool is_two_hand_heart(const HandLandmarks& a, const HandLandmarks& b) {
+    const float palm_a = std::max(1.0f, dist2d(a.points[0], a.points[9]));
+    const float palm_b = std::max(1.0f, dist2d(b.points[0], b.points[9]));
+    const float avg_palm = 0.5f * (palm_a + palm_b);
+
+    // Hands separated horizontally (left & right forming a heart)
+    const float wrist_dx = std::abs(a.points[0].x - b.points[0].x);
+    if (wrist_dx < avg_palm * 0.45f) return false;
+
+    // Index tips close together at top arch; thumb tips close together at bottom point
+    const float idx_tip_dist = dist2d(a.points[8], b.points[8]);
+    const float thumb_tip_dist = dist2d(a.points[4], b.points[4]);
+    if (idx_tip_dist > avg_palm * 0.88f || thumb_tip_dist > avg_palm * 0.88f) {
+        return false;
+    }
+
+    // Index tips above thumb tips
+    const float idx_mid_y = 0.5f * (a.points[8].y + b.points[8].y);
+    const float thumb_mid_y = 0.5f * (a.points[4].y + b.points[4].y);
+    if (thumb_mid_y - idx_mid_y < avg_palm * 0.10f) {
+        return false;
+    }
+
+    // Index fingers form an arch (knuckles wider apart than touching tips)
+    const float pip_dx = std::abs(a.points[6].x - b.points[6].x);
+    if (pip_dx < idx_tip_dist) {
+        return false;
+    }
+    return true;
+}
+
+ReactionKind detect_reaction_candidate(const std::vector<HandLandmarks>& hands) {
+    if (hands.empty()) return ReactionKind::None;
+
+    if (hands.size() >= 2) {
+        if (is_two_hand_heart(hands[0], hands[1])) {
+            return ReactionKind::Hearts;
+        }
+        const HandPose p0 = classify_hand_pose(hands[0]);
+        const HandPose p1 = classify_hand_pose(hands[1]);
+        if (p0 == HandPose::ThumbsUp && p1 == HandPose::ThumbsUp) return ReactionKind::Fireworks;
+        if (p0 == HandPose::ThumbsDown && p1 == HandPose::ThumbsDown) return ReactionKind::Rain;
+        if (p0 == HandPose::Peace && p1 == HandPose::Peace) return ReactionKind::Confetti;
+        if (p0 == HandPose::RockOn && p1 == HandPose::RockOn) return ReactionKind::Lasers;
+
+        // If only one of the two detected hands holds a valid 1-hand reaction pose
+        for (HandPose p : {p0, p1}) {
+            if (p == HandPose::ThumbsUp) return ReactionKind::ThumbsUp;
+            if (p == HandPose::ThumbsDown) return ReactionKind::ThumbsDown;
+            if (p == HandPose::Peace) return ReactionKind::Balloons;
+        }
+        return ReactionKind::None;
+    }
+
+    const HandPose p = classify_hand_pose(hands[0]);
+    if (p == HandPose::ThumbsUp) return ReactionKind::ThumbsUp;
+    if (p == HandPose::ThumbsDown) return ReactionKind::ThumbsDown;
+    if (p == HandPose::Peace) return ReactionKind::Balloons;
+    return ReactionKind::None;
+}
+
+ReactionTrigger::ReactionTrigger(const ReactionConfig& cfg) : cfg_(cfg) {
+    cfg_.hold_ms = std::clamp<int64_t>(cfg_.hold_ms, 150, 3000);
+    cfg_.cooldown_ms = std::clamp<int64_t>(cfg_.cooldown_ms, 500, 15000);
+    cfg_.duration_ms = std::clamp<int64_t>(cfg_.duration_ms, 500, 10000);
+    cfg_.flicker_ms = std::clamp<int64_t>(cfg_.flicker_ms, 0, 800);
+    cfg_.release_ms = std::clamp<int64_t>(cfg_.release_ms, 100, 3000);
+}
+
+ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
+                                      int frame_w, int frame_h, int64_t now_ms) {
+    state_.enabled = true;
+    state_.hands_detected = static_cast<int>(hands.size());
+    state_.hand_poses.clear();
+    for (const auto& h : hands) {
+        state_.hand_poses.emplace_back(hand_pose_name(classify_hand_pose(h)));
+    }
+    state_.timestamp_ms = now_ms;
+    ++state_.seq;
+
+    if (!hands.empty() && frame_w > 0 && frame_h > 0) {
+        float ax = 0.0f, ay = 0.0f;
+        for (const auto& h : hands) {
+            ax += h.cx;
+            ay += h.cy;
+        }
+        state_.anchor_x = std::clamp((ax / static_cast<float>(hands.size())) / static_cast<float>(frame_w), 0.05f, 0.95f);
+        state_.anchor_y = std::clamp((ay / static_cast<float>(hands.size())) / static_cast<float>(frame_h), 0.05f, 0.95f);
+    }
+
+    if (state_.active && now_ms >= active_until_ms_) {
+        state_.active = false;
+    }
+
+    const ReactionKind cand = detect_reaction_candidate(hands);
+    if (cand == ReactionKind::None) {
+        if (wait_release_) {
+            if (release_start_ms_ == 0) {
+                release_start_ms_ = now_ms;
+            } else if ((now_ms - release_start_ms_) >= cfg_.release_ms) {
+                wait_release_ = false;
+                pending_ = ReactionKind::None;
+                release_start_ms_ = 0;
+            }
+        } else if (pending_ != ReactionKind::None && (now_ms - pending_last_seen_ms_) > cfg_.flicker_ms) {
+            pending_ = ReactionKind::None;
+        }
+        state_.candidate_id = reaction_id_str(pending_);
+        state_.hold_progress = (pending_ != ReactionKind::None && !wait_release_ && now_ms >= cooldown_until_ms_)
+                                   ? std::clamp(static_cast<float>(now_ms - pending_start_ms_) / static_cast<float>(cfg_.hold_ms), 0.0f, 1.0f)
+                                   : 0.0f;
+        return state_;
+    }
+
+    // Any active gesture resets the release timer so flickering hands cannot re-arm prematurely.
+    release_start_ms_ = 0;
+
+    if (wait_release_) {
+        state_.candidate_id = reaction_id_str(cand);
+        state_.hold_progress = 0.0f;
+        return state_;
+    }
+
+    if (now_ms < cooldown_until_ms_) {
+        pending_ = ReactionKind::None;
+        state_.candidate_id = reaction_id_str(cand);
+        state_.hold_progress = 0.0f;
+        return state_;
+    }
+
+    if (cand == pending_) {
+        pending_last_seen_ms_ = now_ms;
+    } else if (is_two_hand_promotion(pending_, cand)) {
+        // Seamlessly upgrade 1-hand hold to 2-hand reaction without firing the 1-hand version
+        pending_ = cand;
+        pending_last_seen_ms_ = now_ms;
+    } else if (is_two_hand_demotion(pending_, cand) &&
+               (now_ms - pending_last_seen_ms_) <= cfg_.flicker_ms) {
+        // Ignore brief 1-hand flicker while holding a 2-hand gesture
+    } else {
+        pending_ = cand;
+        pending_start_ms_ = now_ms;
+        pending_last_seen_ms_ = now_ms;
+    }
+
+    state_.candidate_id = reaction_id_str(pending_);
+    const int64_t held = now_ms - pending_start_ms_;
+    state_.hold_progress = std::clamp(static_cast<float>(held) / static_cast<float>(cfg_.hold_ms), 0.0f, 1.0f);
+
+    if (held >= cfg_.hold_ms) {
+        state_.active = true;
+        state_.reaction = pending_;
+        state_.reaction_id = reaction_id_str(pending_);
+        state_.label = reaction_label_str(pending_);
+        state_.emoji = reaction_emoji_str(pending_);
+        ++state_.trigger_id;
+        active_until_ms_ = now_ms + cfg_.duration_ms;
+        cooldown_until_ms_ = now_ms + cfg_.cooldown_ms;
+        wait_release_ = true;
+        release_start_ms_ = 0;
+        state_.hold_progress = 1.0f;
+    }
+
+    return state_;
+}
+
+ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms) {
+    state_.enabled = true;
+    state_.timestamp_ms = now_ms;
+    ++state_.seq;
+    if (kind == ReactionKind::None) {
+        state_.active = false;
+        return state_;
+    }
+    state_.active = true;
+    state_.reaction = kind;
+    state_.reaction_id = reaction_id_str(kind);
+    state_.label = reaction_label_str(kind);
+    state_.emoji = reaction_emoji_str(kind);
+    ++state_.trigger_id;
+    active_until_ms_ = now_ms + cfg_.duration_ms;
+    cooldown_until_ms_ = now_ms + cfg_.cooldown_ms / 2;
+    return state_;
+}
+
+std::string reaction_state_to_json(const ReactionState& st) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(4);
+    os << "{"
+       << "\"enabled\":" << (st.enabled ? "true" : "false") << ","
+       << "\"active\":" << (st.active ? "true" : "false") << ","
+       << "\"reaction\":\"" << st.reaction_id << "\","
+       << "\"label\":\"" << st.label << "\","
+       << "\"emoji\":\"" << st.emoji << "\","
+       << "\"trigger_id\":" << st.trigger_id << ","
+       << "\"hands\":" << st.hands_detected << ","
+       << "\"poses\":[";
+    for (size_t i = 0; i < st.hand_poses.size(); ++i) {
+        if (i > 0) os << ",";
+        os << "\"" << st.hand_poses[i] << "\"";
+    }
+    os << "],"
+       << "\"candidate\":\"" << st.candidate_id << "\","
+       << "\"progress\":" << st.hold_progress << ","
+       << "\"anchor\":{\"x\":" << st.anchor_x << ",\"y\":" << st.anchor_y << "},"
+       << "\"ts\":" << st.timestamp_ms << ","
+       << "\"seq\":" << st.seq
+       << "}";
+    return os.str();
+}
+
+} // namespace ofe

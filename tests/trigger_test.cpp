@@ -1,4 +1,4 @@
-#include "trigger.hpp"
+#include "features/emotion_trigger.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -69,11 +69,13 @@ int main() {
     CHECK(!parse_emotion_list("NotAnEmotion", mask, err));
 
     // 3. JSON output sanity check
-    const std::string json = overlay_state_to_json(s1);
+    const std::string json = emotion_state_to_json(s1);
+    CHECK(json.find("\"enabled\":true") != std::string::npos);
     CHECK(json.find("\"visible\":true") != std::string::npos);
     CHECK(json.find("\"calibrating\":false") != std::string::npos);
     CHECK(json.find("\"emotion\":\"Happiness\"") != std::string::npos);
     CHECK(json.find("\"valence\":0.7500") != std::string::npos);
+    CHECK(json.find("\"framed_box\":{") != std::string::npos);
 
     // 4. NeutralCalibrator eliminates resting Anger bias while keeping real expressions strong
     NeutralCalibrator cal(500, 2.5f);

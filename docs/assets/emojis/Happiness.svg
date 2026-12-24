@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+  <radialGradient id="hap-shadow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#8A4B00" stop-opacity="0.34"/>
+    <stop offset="68%" stop-color="#8A4B00" stop-opacity="0.12"/>
+    <stop offset="100%" stop-color="#8A4B00" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="hap-bg" cx="42%" cy="28%" r="72%" fx="36%" fy="22%">
+    <stop offset="0%" stop-color="#FFF8C4"/>
+    <stop offset="34%" stop-color="#FFD854"/>
+    <stop offset="72%" stop-color="#FFA324"/>
+    <stop offset="93%" stop-color="#E06D00"/>
+    <stop offset="100%" stop-color="#FFB94E"/>
+  </radialGradient>
+  <radialGradient id="hap-inner" cx="50%" cy="46%" r="54%">
+    <stop offset="76%" stop-color="#B84B00" stop-opacity="0"/>
+    <stop offset="94%" stop-color="#A84300" stop-opacity="0.24"/>
+    <stop offset="100%" stop-color="#7A2E00" stop-opacity="0.42"/>
+  </radialGradient>
+  <linearGradient id="hap-gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.78"/>
+    <stop offset="58%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+    <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="hap-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFF5BA" stop-opacity="0"/>
+    <stop offset="100%" stop-color="#FFF0A6" stop-opacity="0.52"/>
+  </linearGradient>
+  <radialGradient id="hap-blush" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#FF5484" stop-opacity="0.68"/>
+    <stop offset="55%" stop-color="#FF7D6B" stop-opacity="0.30"/>
+    <stop offset="100%" stop-color="#FF8C66" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="hap-eye" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#6B3105"/>
+    <stop offset="100%" stop-color="#3B1800"/>
+  </linearGradient>
+  <linearGradient id="hap-mouth" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#5E1614"/>
+    <stop offset="65%" stop-color="#8F2224"/>
+    <stop offset="100%" stop-color="#B83238"/>
+  </linearGradient>
+  <linearGradient id="hap-teeth" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF"/>
+    <stop offset="80%" stop-color="#F2F4F8"/>
+    <stop offset="100%" stop-color="#DCE2EC"/>
+  </linearGradient>
+  <linearGradient id="hap-tongue" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FF8AA8"/>
+    <stop offset="100%" stop-color="#E63969"/>
+  </linearGradient>
+  <linearGradient id="hap-star" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF"/>
+    <stop offset="45%" stop-color="#FFE675"/>
+    <stop offset="100%" stop-color="#FF9E2C"/>
+  </linearGradient>
+  <clipPath id="hap-mouth-clip">
+    <path d="M 38 74 C 46 77.5, 82 77.5, 90 74 C 92.5 73, 94.5 75.5, 93.5 79 C 89.5 94.5, 78 103.5, 64 103.5 C 50 103.5, 38.5 94.5, 34.5 79 C 33.5 75.5, 35.5 73, 38 74 Z"/>
+  </clipPath>
+  <filter id="hap-drop" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="2" stdDeviation="1.6" flood-color="#8A3E00" flood-opacity="0.32"/>
+  </filter>
+</defs>
+<style>
+  .hap-body { transform-box: fill-box; transform-origin: center; animation: hap-bob 2.6s ease-in-out infinite; }
+  .hap-shadow-el { transform-box: fill-box; transform-origin: center; animation: hap-shad 2.6s ease-in-out infinite; }
+  .hap-cheek { transform-box: fill-box; transform-origin: center; animation: hap-glow 2.6s ease-in-out infinite; }
+  .hap-star-a { transform-box: fill-box; transform-origin: center; animation: hap-twinkle-a 2.1s ease-in-out infinite; }
+  .hap-star-b { transform-box: fill-box; transform-origin: center; animation: hap-twinkle-b 2.5s ease-in-out 0.6s infinite; }
+  .hap-star-c { transform-box: fill-box; transform-origin: center; animation: hap-twinkle-a 2.3s ease-in-out 1.1s infinite; }
+  .hap-star-d { transform-box: fill-box; transform-origin: center; animation: hap-twinkle-b 1.9s ease-in-out 0.3s infinite; }
+  @keyframes hap-bob {
+    0%, 100% { transform: translateY(0px) scale(1); }
+    50% { transform: translateY(-2.8px) scale(1.018); }
+  }
+  @keyframes hap-shad {
+    0%, 100% { transform: scale(1); opacity: 0.9; }
+    50% { transform: scale(0.92); opacity: 0.65; }
+  }
+  @keyframes hap-glow {
+    0%, 100% { transform: scale(0.96); opacity: 0.78; }
+    50% { transform: scale(1.06); opacity: 1; }
+  }
+  @keyframes hap-twinkle-a {
+    0%, 100% { transform: scale(0.68) rotate(-10deg); opacity: 0.35; }
+    50% { transform: scale(1.16) rotate(12deg); opacity: 1; }
+  }
+  @keyframes hap-twinkle-b {
+    0%, 100% { transform: scale(0.55) rotate(12deg); opacity: 0.22; }
+    50% { transform: scale(1.12) rotate(-10deg); opacity: 0.96; }
+  }
+</style>
+<ellipse class="hap-shadow-el" cx="64" cy="120" rx="34" ry="5.5" fill="url(#hap-shadow)"/>
+<g class="hap-body">
+  <circle cx="64" cy="66" r="51" fill="url(#hap-bg)"/>
+  <circle cx="64" cy="66" r="51" fill="url(#hap-inner)"/>
+  <path d="M 27 89 A 44 44 0 0 0 101 89 A 47 43 0 0 1 27 89 Z" fill="url(#hap-rim)"/>
+  <ellipse cx="64" cy="34" rx="33" ry="16" fill="url(#hap-gloss)"/>
+  <ellipse cx="44" cy="27" rx="11" ry="4.5" transform="rotate(-20 44 27)" fill="#FFFFFF" opacity="0.55"/>
+  <ellipse class="hap-cheek" cx="31" cy="74" rx="12.5" ry="8.5" fill="url(#hap-blush)"/>
+  <ellipse class="hap-cheek" cx="97" cy="74" rx="12.5" ry="8.5" fill="url(#hap-blush)"/>
+  <g filter="url(#hap-drop)">
+    <path d="M 33 59 C 36.5 47.5, 51.5 47.5, 55 59" fill="none" stroke="url(#hap-eye)" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M 73 59 C 76.5 47.5, 91.5 47.5, 95 59" fill="none" stroke="url(#hap-eye)" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M 36 55 C 39.5 49, 48.5 49, 52 55" fill="none" stroke="#FFE4A3" stroke-width="1.3" stroke-linecap="round" opacity="0.4"/>
+    <path d="M 76 55 C 79.5 49, 88.5 49, 92 55" fill="none" stroke="#FFE4A3" stroke-width="1.3" stroke-linecap="round" opacity="0.4"/>
+  </g>
+  <g filter="url(#hap-drop)">
+    <path d="M 38 74 C 46 77.5, 82 77.5, 90 74 C 92.5 73, 94.5 75.5, 93.5 79 C 89.5 94.5, 78 103.5, 64 103.5 C 50 103.5, 38.5 94.5, 34.5 79 C 33.5 75.5, 35.5 73, 38 74 Z" fill="url(#hap-mouth)"/>
+    <g clip-path="url(#hap-mouth-clip)">
+      <path d="M 34 73 C 46 77, 82 77, 94 73 L 94 84.5 C 80 87, 48 87, 34 84.5 Z" fill="url(#hap-teeth)"/>
+      <ellipse cx="64" cy="102" rx="18" ry="11.5" fill="url(#hap-tongue)"/>
+      <ellipse cx="64" cy="96.5" rx="9" ry="3" fill="#FFB8CB" opacity="0.48"/>
+    </g>
+    <path d="M 38 74 C 46 77.5, 82 77.5, 90 74 C 92.5 73, 94.5 75.5, 93.5 79 C 89.5 94.5, 78 103.5, 64 103.5 C 50 103.5, 38.5 94.5, 34.5 79 C 33.5 75.5, 35.5 73, 38 74 Z" fill="none" stroke="#521608" stroke-width="1.8"/>
+  </g>
+</g>
+<g class="hap-star-a">
+  <path d="M 107 12 L 109.7 20.3 L 118 23 L 109.7 25.7 L 107 34 L 104.3 25.7 L 96 23 L 104.3 20.3 Z" fill="url(#hap-star)"/>
+</g>
+<g class="hap-star-b">
+  <path d="M 21 15 L 23.2 21.8 L 30 24 L 23.2 26.2 L 21 33 L 18.8 26.2 L 12 24 L 18.8 21.8 Z" fill="url(#hap-star)"/>
+</g>
+<g class="hap-star-c">
+  <path d="M 116 36 L 117.5 40.5 L 122 42 L 117.5 43.5 L 116 48 L 114.5 43.5 L 110 42 L 114.5 40.5 Z" fill="#FFF3A8"/>
+</g>
+<g class="hap-star-d">
+  <path d="M 13 40 L 14.3 43.7 L 18 45 L 14.3 46.3 L 13 50 L 11.7 46.3 L 8 45 L 11.7 43.7 Z" fill="#FFF3A8"/>
+</g>
+</svg>

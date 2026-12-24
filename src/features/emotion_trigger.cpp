@@ -1,4 +1,4 @@
-#include "trigger.hpp"
+#include "features/emotion_trigger.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,6 +25,15 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+void write_box_json(std::ostringstream& os, const NormalizedBox& box) {
+    os << "{\"valid\":" << (box.valid ? "true" : "false")
+       << ",\"x\":" << box.x
+       << ",\"y\":" << box.y
+       << ",\"w\":" << box.w
+       << ",\"h\":" << box.h
+       << "}";
+}
+
 } // namespace
 
 EmotionTrigger::EmotionTrigger(const TriggerConfig& cfg) : cfg_(cfg) {
@@ -34,7 +43,7 @@ EmotionTrigger::EmotionTrigger(const TriggerConfig& cfg) : cfg_(cfg) {
     cfg_.hold_ms = std::max<int64_t>(0, cfg_.hold_ms);
 }
 
-OverlayState EmotionTrigger::update(const EmotionPrediction& pred, const NormalizedBox& box, int64_t now_ms) {
+EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const NormalizedBox& box, int64_t now_ms) {
     if (!has_ema_ || cfg_.smooth_alpha <= 0.0f) {
         ema_probs_ = pred.probs;
         ema_valence_ = pred.valence;
@@ -50,7 +59,6 @@ OverlayState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
         ema_arousal_ = k * ema_arousal_ + inv * pred.arousal;
     }
 
-    // Find best enabled emotion.
     int best_enabled = -1;
     float best_prob = -1.0f;
     for (int i = 0; i < kNumEmotions; ++i) {
@@ -70,7 +78,6 @@ OverlayState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
         state_.confidence = best_prob;
         hold_until_ms_ = now_ms + cfg_.hold_ms;
     } else if (state_.visible) {
-        // Stay visible if still above release threshold for current emotion, or within hold window.
         const bool cur_valid = (state_.emotion_index >= 0 && state_.emotion_index < kNumEmotions);
         const float cur_prob = cur_valid ? ema_probs_[state_.emotion_index] : 0.0f;
         if (cur_valid && cfg_.enabled[state_.emotion_index] && cur_prob >= release_thres) {
@@ -86,6 +93,7 @@ OverlayState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
         state_.confidence = (best_enabled >= 0) ? best_prob : 0.0f;
     }
 
+    state_.enabled = true;
     state_.has_va = pred.has_va;
     state_.valence = ema_valence_;
     state_.arousal = ema_arousal_;
@@ -95,12 +103,14 @@ OverlayState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
     return state_;
 }
 
-OverlayState EmotionTrigger::update_no_face(int64_t now_ms) {
+EmotionState EmotionTrigger::update_no_face(int64_t now_ms) {
     has_ema_ = false;
     if (state_.visible && now_ms >= hold_until_ms_) {
         state_.visible = false;
     }
+    state_.enabled = true;
     state_.face_box.valid = false;
+    state_.framed_box.valid = false;
     state_.timestamp_ms = now_ms;
     ++state_.seq;
     return state_;
@@ -149,7 +159,7 @@ EmotionPrediction NeutralCalibrator::apply(const EmotionPrediction& pred) const 
     float max_l = -1e30f;
     for (int i = 0; i < kNumEmotions; ++i) {
         float adj = pred.logits[i] - baseline_[i];
-        if (i == 5) { // Neutral class prior
+        if (i == 5) {
             adj += neutral_bias_;
         }
         out.logits[i] = adj;
@@ -174,10 +184,11 @@ EmotionPrediction NeutralCalibrator::apply(const EmotionPrediction& pred) const 
     return out;
 }
 
-std::string overlay_state_to_json(const OverlayState& st) {
+std::string emotion_state_to_json(const EmotionState& st) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(4);
     os << "{"
+       << "\"enabled\":" << (st.enabled ? "true" : "false") << ","
        << "\"visible\":" << (st.visible ? "true" : "false") << ","
        << "\"calibrating\":" << (st.calibrating ? "true" : "false") << ","
        << "\"emotion\":\"" << st.emotion << "\","
@@ -186,14 +197,11 @@ std::string overlay_state_to_json(const OverlayState& st) {
        << "\"has_va\":" << (st.has_va ? "true" : "false") << ","
        << "\"valence\":" << st.valence << ","
        << "\"arousal\":" << st.arousal << ","
-       << "\"box\":{"
-       << "\"valid\":" << (st.face_box.valid ? "true" : "false") << ","
-       << "\"x\":" << st.face_box.x << ","
-       << "\"y\":" << st.face_box.y << ","
-       << "\"w\":" << st.face_box.w << ","
-       << "\"h\":" << st.face_box.h
-       << "},"
-       << "\"ts\":" << st.timestamp_ms << ","
+       << "\"box\":";
+    write_box_json(os, st.face_box);
+    os << ",\"framed_box\":";
+    write_box_json(os, st.framed_box);
+    os << ",\"ts\":" << st.timestamp_ms << ","
        << "\"seq\":" << st.seq
        << "}";
     return os.str();

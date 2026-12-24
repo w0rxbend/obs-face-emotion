@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+  <radialGradient id="ang-shadow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#6B060D" stop-opacity="0.38"/>
+    <stop offset="70%" stop-color="#6B060D" stop-opacity="0.12"/>
+    <stop offset="100%" stop-color="#6B060D" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="ang-bg" cx="42%" cy="28%" r="74%" fx="36%" fy="20%">
+    <stop offset="0%" stop-color="#FFD16E"/>
+    <stop offset="28%" stop-color="#FF7F32"/>
+    <stop offset="68%" stop-color="#E62B24"/>
+    <stop offset="92%" stop-color="#960718"/>
+    <stop offset="100%" stop-color="#D92929"/>
+  </radialGradient>
+  <radialGradient id="ang-inner" cx="50%" cy="46%" r="54%">
+    <stop offset="74%" stop-color="#5E000A" stop-opacity="0"/>
+    <stop offset="93%" stop-color="#5E000A" stop-opacity="0.28"/>
+    <stop offset="100%" stop-color="#3D0006" stop-opacity="0.48"/>
+  </radialGradient>
+  <linearGradient id="ang-gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFF5D6" stop-opacity="0.68"/>
+    <stop offset="60%" stop-color="#FFD699" stop-opacity="0.16"/>
+    <stop offset="100%" stop-color="#FFD699" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="ang-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FF9E66" stop-opacity="0"/>
+    <stop offset="100%" stop-color="#FF9466" stop-opacity="0.46"/>
+  </linearGradient>
+  <radialGradient id="ang-eye-glow" cx="50%" cy="50%" r="55%">
+    <stop offset="0%" stop-color="#FFF9D6"/>
+    <stop offset="62%" stop-color="#FFD25A"/>
+    <stop offset="100%" stop-color="#FF7B24"/>
+  </radialGradient>
+  <linearGradient id="ang-brow" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#4A0A0C"/>
+    <stop offset="100%" stop-color="#220305"/>
+  </linearGradient>
+  <linearGradient id="ang-teeth" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF"/>
+    <stop offset="72%" stop-color="#FFF0E6"/>
+    <stop offset="100%" stop-color="#E5C8BE"/>
+  </linearGradient>
+  <radialGradient id="ang-steam" cx="45%" cy="40%" r="60%">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+    <stop offset="65%" stop-color="#FFE3D6" stop-opacity="0.72"/>
+    <stop offset="100%" stop-color="#FFB8A8" stop-opacity="0"/>
+  </radialGradient>
+  <clipPath id="ang-snarl-clip">
+    <path d="M 38 94 C 46 82, 82 82, 90 94 C 91.5 96.5, 89.5 101, 85 100.5 C 74 98, 54 98, 43 100.5 C 38.5 101, 36.5 96.5, 38 94 Z"/>
+  </clipPath>
+  <filter id="ang-drop" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="2" stdDeviation="1.8" flood-color="#4A0308" flood-opacity="0.42"/>
+  </filter>
+</defs>
+<style>
+  .ang-body { transform-box: fill-box; transform-origin: center; animation: ang-simmer 2.2s ease-in-out infinite; }
+  .ang-vein { transform-box: fill-box; transform-origin: center; animation: ang-pulse 1.1s ease-in-out infinite; }
+  .ang-steam-l { transform-box: fill-box; transform-origin: center; animation: ang-puff-l 2.2s ease-out infinite; }
+  .ang-steam-r { transform-box: fill-box; transform-origin: center; animation: ang-puff-r 2.2s ease-out 1.1s infinite; }
+  .ang-eyes { transform-box: fill-box; transform-origin: center; animation: ang-glare 1.8s ease-in-out infinite; }
+  @keyframes ang-simmer {
+    0%, 55%, 100% { transform: translate(0px, 0px); }
+    62% { transform: translate(-1.2px, 0.5px); }
+    68% { transform: translate(1.2px, -0.5px); }
+    74% { transform: translate(-1px, -0.4px); }
+    80% { transform: translate(1px, 0.5px); }
+    86% { transform: translate(0px, 0px); }
+  }
+  @keyframes ang-pulse {
+    0%, 100% { transform: scale(0.86); opacity: 0.78; }
+    50% { transform: scale(1.18); opacity: 1; }
+  }
+  @keyframes ang-puff-l {
+    0% { transform: translate(4px, 8px) scale(0.45); opacity: 0; }
+    28% { transform: translate(-2px, -1px) scale(0.95); opacity: 0.88; }
+    100% { transform: translate(-10px, -16px) scale(1.28); opacity: 0; }
+  }
+  @keyframes ang-puff-r {
+    0% { transform: translate(-4px, 8px) scale(0.45); opacity: 0; }
+    28% { transform: translate(2px, -1px) scale(0.95); opacity: 0.88; }
+    100% { transform: translate(10px, -16px) scale(1.28); opacity: 0; }
+  }
+  @keyframes ang-glare {
+    0%, 100% { opacity: 0.92; transform: scale(1); }
+    50% { opacity: 1; transform: scale(1.03); }
+  }
+</style>
+<ellipse cx="64" cy="120" rx="34" ry="5.5" fill="url(#ang-shadow)"/>
+<g class="ang-steam-l">
+  <circle cx="15" cy="37" r="6.8" fill="url(#ang-steam)"/>
+  <circle cx="11" cy="28" r="5.2" fill="url(#ang-steam)"/>
+  <circle cx="18" cy="21" r="4" fill="url(#ang-steam)"/>
+</g>
+<g class="ang-steam-r">
+  <circle cx="114" cy="31" r="6" fill="url(#ang-steam)"/>
+  <circle cx="117" cy="21" r="4.6" fill="url(#ang-steam)"/>
+  <circle cx="110" cy="15" r="3.4" fill="url(#ang-steam)"/>
+</g>
+<g class="ang-body">
+  <circle cx="64" cy="67" r="49" fill="url(#ang-bg)"/>
+  <circle cx="64" cy="67" r="49" fill="url(#ang-inner)"/>
+  <path d="M 29 90 A 42 42 0 0 0 99 90 A 45 41 0 0 1 29 90 Z" fill="url(#ang-rim)"/>
+  <ellipse cx="64" cy="35" rx="30" ry="13.5" fill="url(#ang-gloss)"/>
+  <g class="ang-vein" stroke="#FFF2A6" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none" filter="url(#ang-drop)">
+    <path d="M 85 28 Q 89 33 84 36"/>
+    <path d="M 97 30 Q 92 34 96 38"/>
+    <path d="M 82 40 Q 88 38 90 43"/>
+    <path d="M 94 43 Q 93 38 98 40"/>
+  </g>
+  <g class="ang-eyes" filter="url(#ang-drop)">
+    <path d="M 34 59 C 39 58, 52 60, 56 64 C 54.5 72.5, 42.5 73.5, 36.5 67.5 C 34 65, 33.5 61.5, 34 59 Z" fill="url(#ang-eye-glow)" stroke="#3D0508" stroke-width="2"/>
+    <circle cx="47.5" cy="65" r="4.5" fill="#2A0306"/>
+    <circle cx="45.8" cy="63.3" r="1.6" fill="#FFFFFF"/>
+    <path d="M 94 59 C 89 58, 76 60, 72 64 C 73.5 72.5, 85.5 73.5, 91.5 67.5 C 94 65, 94.5 61.5, 94 59 Z" fill="url(#ang-eye-glow)" stroke="#3D0508" stroke-width="2"/>
+    <circle cx="80.5" cy="65" r="4.5" fill="#2A0306"/>
+    <circle cx="78.8" cy="63.3" r="1.6" fill="#FFFFFF"/>
+  </g>
+  <g filter="url(#ang-drop)">
+    <path d="M 29 48 L 58 60" fill="none" stroke="url(#ang-brow)" stroke-width="7.4" stroke-linecap="round"/>
+    <path d="M 99 48 L 70 60" fill="none" stroke="url(#ang-brow)" stroke-width="7.4" stroke-linecap="round"/>
+    <path d="M 59 56 Q 64 59 69 56" fill="none" stroke="#6E0B10" stroke-width="2.2" stroke-linecap="round" opacity="0.75"/>
+  </g>
+  <g filter="url(#ang-drop)">
+    <path d="M 38 94 C 46 82, 82 82, 90 94 C 91.5 96.5, 89.5 101, 85 100.5 C 74 98, 54 98, 43 100.5 C 38.5 101, 36.5 96.5, 38 94 Z" fill="#42070D"/>
+    <g clip-path="url(#ang-snarl-clip)">
+      <path d="M 39 94 C 47 84, 81 84, 89 94 L 88 100 C 74 97.5, 54 97.5, 40 100 Z" fill="url(#ang-teeth)"/>
+      <line x1="51" y1="85" x2="51" y2="100" stroke="#A65E58" stroke-width="1.5" opacity="0.65"/>
+      <line x1="64" y1="83" x2="64" y2="99" stroke="#A65E58" stroke-width="1.6" opacity="0.7"/>
+      <line x1="77" y1="85" x2="77" y2="100" stroke="#A65E58" stroke-width="1.5" opacity="0.65"/>
+      <path d="M 39 93 Q 64 89 89 93" fill="none" stroke="#A65E58" stroke-width="1.4" opacity="0.55"/>
+    </g>
+    <path d="M 38 94 C 46 82, 82 82, 90 94 C 91.5 96.5, 89.5 101, 85 100.5 C 74 98, 54 98, 43 100.5 C 38.5 101, 36.5 96.5, 38 94 Z" fill="none" stroke="#3B0408" stroke-width="2.4" stroke-linejoin="round"/>
+  </g>
+</g>
+</svg>

@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+  <radialGradient id="fea-shadow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#27466E" stop-opacity="0.34"/>
+    <stop offset="70%" stop-color="#27466E" stop-opacity="0.10"/>
+    <stop offset="100%" stop-color="#27466E" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="fea-bg" cx="44%" cy="54%" r="68%" fx="40%" fy="58%">
+    <stop offset="0%" stop-color="#FFF5C4"/>
+    <stop offset="46%" stop-color="#F6CE72"/>
+    <stop offset="82%" stop-color="#D69A3C"/>
+    <stop offset="100%" stop-color="#B87A24"/>
+  </radialGradient>
+  <linearGradient id="fea-ice" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#3A96E8" stop-opacity="0.96"/>
+    <stop offset="32%" stop-color="#6DC0FA" stop-opacity="0.88"/>
+    <stop offset="58%" stop-color="#A8DCFF" stop-opacity="0.46"/>
+    <stop offset="76%" stop-color="#D4EFFF" stop-opacity="0"/>
+  </linearGradient>
+  <radialGradient id="fea-inner" cx="50%" cy="46%" r="54%">
+    <stop offset="75%" stop-color="#1E416B" stop-opacity="0"/>
+    <stop offset="94%" stop-color="#1B3A63" stop-opacity="0.25"/>
+    <stop offset="100%" stop-color="#112745" stop-opacity="0.44"/>
+  </radialGradient>
+  <linearGradient id="fea-gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.78"/>
+    <stop offset="60%" stop-color="#E3F5FF" stop-opacity="0.20"/>
+    <stop offset="100%" stop-color="#E3F5FF" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="fea-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFF0B8" stop-opacity="0"/>
+    <stop offset="100%" stop-color="#FFEBA8" stop-opacity="0.46"/>
+  </linearGradient>
+  <radialGradient id="fea-sclera" cx="42%" cy="32%" r="65%">
+    <stop offset="0%" stop-color="#FFFFFF"/>
+    <stop offset="80%" stop-color="#EEF5FC"/>
+    <stop offset="100%" stop-color="#CFDCEB"/>
+  </radialGradient>
+  <linearGradient id="fea-mouth" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#22193B"/>
+    <stop offset="65%" stop-color="#432859"/>
+    <stop offset="100%" stop-color="#2B1638"/>
+  </linearGradient>
+  <linearGradient id="fea-sweat" x1="20%" y1="0%" x2="80%" y2="100%">
+    <stop offset="0%" stop-color="#F2FCFF"/>
+    <stop offset="48%" stop-color="#60C8FF"/>
+    <stop offset="100%" stop-color="#1878D1"/>
+  </linearGradient>
+  <clipPath id="fea-orb-clip">
+    <circle cx="64" cy="66" r="50"/>
+  </clipPath>
+  <clipPath id="fea-mouth-clip">
+    <path d="M 42 92 C 47 84, 54 85, 64 86.5 C 74 85, 81 84, 86 92 C 88.5 97, 83 102.5, 76 100.5 C 70 98.5, 58 98.5, 52 100.5 C 45 102.5, 39.5 97, 42 92 Z"/>
+  </clipPath>
+  <filter id="fea-drop" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="2" stdDeviation="1.7" flood-color="#173052" flood-opacity="0.34"/>
+  </filter>
+</defs>
+<style>
+  .fea-body { transform-box: fill-box; transform-origin: center; animation: fea-shiver 2.4s ease-in-out infinite; }
+  .fea-pupil { transform-box: fill-box; transform-origin: center; animation: fea-jitter 1.6s ease-in-out infinite; }
+  .fea-sweat { transform-box: fill-box; transform-origin: center; animation: fea-drop-anim 2.5s ease-in infinite; }
+  @keyframes fea-shiver {
+    0%, 48%, 100% { transform: translate(0px, 0px); }
+    54% { transform: translate(-1.4px, 0.3px); }
+    60% { transform: translate(1.4px, -0.3px); }
+    66% { transform: translate(-1.2px, -0.2px); }
+    72% { transform: translate(1.2px, 0.3px); }
+    78% { transform: translate(-0.8px, 0px); }
+    84% { transform: translate(0px, 0px); }
+  }
+  @keyframes fea-jitter {
+    0%, 100% { transform: translate(0px, 0px) scale(1); }
+    35% { transform: translate(-0.7px, -0.4px) scale(0.95); }
+    70% { transform: translate(0.7px, 0.4px) scale(1.04); }
+  }
+  @keyframes fea-drop-anim {
+    0% { transform: translateY(-6px) scale(0.55); opacity: 0; }
+    22% { transform: translateY(0px) scale(1); opacity: 0.98; }
+    80% { transform: translateY(14px) scale(0.96); opacity: 0.92; }
+    100% { transform: translateY(22px) scale(0.78); opacity: 0; }
+  }
+</style>
+<ellipse cx="64" cy="120" rx="34" ry="5.5" fill="url(#fea-shadow)"/>
+<g class="fea-body">
+  <circle cx="64" cy="66" r="50" fill="url(#fea-bg)"/>
+  <g clip-path="url(#fea-orb-clip)">
+    <rect x="12" y="14" width="104" height="82" fill="url(#fea-ice)"/>
+  </g>
+  <circle cx="64" cy="66" r="50" fill="url(#fea-inner)"/>
+  <path d="M 28 89 A 43 43 0 0 0 100 89 A 46 42 0 0 1 28 89 Z" fill="url(#fea-rim)"/>
+  <ellipse cx="64" cy="34" rx="31" ry="14.5" fill="url(#fea-gloss)"/>
+  <ellipse cx="44" cy="27" rx="10" ry="4" transform="rotate(-20 44 27)" fill="#FFFFFF" opacity="0.54"/>
+  <g filter="url(#fea-drop)">
+    <path d="M 31 45 C 39 44, 48 40, 54 34" fill="none" stroke="#1F3654" stroke-width="5" stroke-linecap="round"/>
+    <path d="M 97 45 C 89 44, 80 40, 74 34" fill="none" stroke="#1F3654" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <g filter="url(#fea-drop)">
+    <ellipse cx="46" cy="61" rx="11.5" ry="13.8" fill="url(#fea-sclera)" stroke="#29486E" stroke-width="1.8"/>
+    <g class="fea-pupil">
+      <circle cx="46.5" cy="61.5" r="4.6" fill="#141C30"/>
+      <circle cx="44.8" cy="59.6" r="1.7" fill="#FFFFFF"/>
+    </g>
+    <ellipse cx="82" cy="61" rx="11.5" ry="13.8" fill="url(#fea-sclera)" stroke="#29486E" stroke-width="1.8"/>
+    <g class="fea-pupil">
+      <circle cx="81.5" cy="61.5" r="4.6" fill="#141C30"/>
+      <circle cx="79.8" cy="59.6" r="1.7" fill="#FFFFFF"/>
+    </g>
+  </g>
+  <g filter="url(#fea-drop)">
+    <path d="M 42 92 C 47 84, 54 85, 64 86.5 C 74 85, 81 84, 86 92 C 88.5 97, 83 102.5, 76 100.5 C 70 98.5, 58 98.5, 52 100.5 C 45 102.5, 39.5 97, 42 92 Z" fill="url(#fea-mouth)"/>
+    <g clip-path="url(#fea-mouth-clip)">
+      <path d="M 43 85 C 52 88, 76 88, 85 85 L 85 90.5 C 74 92, 54 92, 43 90.5 Z" fill="#EDF3FA" opacity="0.92"/>
+    </g>
+    <path d="M 42 92 C 47 84, 54 85, 64 86.5 C 74 85, 81 84, 86 92 C 88.5 97, 83 102.5, 76 100.5 C 70 98.5, 58 98.5, 52 100.5 C 45 102.5, 39.5 97, 42 92 Z" fill="none" stroke="#1E2440" stroke-width="2.1"/>
+  </g>
+  <g class="fea-sweat" filter="url(#fea-drop)">
+    <path d="M 105 29 C 105 29, 113 41, 113 46.5 C 113 51, 109.4 54.5, 105 54.5 C 100.6 54.5, 97 51, 97 46.5 C 97 41, 105 29, 105 29 Z" fill="url(#fea-sweat)"/>
+    <ellipse cx="102.3" cy="44.8" rx="1.9" ry="4" transform="rotate(-14 102.3 44.8)" fill="#FFFFFF" opacity="0.86"/>
+  </g>
+</g>
+</svg>

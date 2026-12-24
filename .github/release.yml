@@ -1,0 +1,36 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: "✨ New Features"
+      labels:
+        - feature
+        - enhancement
+    - title: "🎨 Web Overlays & Microsite"
+      labels:
+        - ui
+        - web
+        - vfx
+    - title: "🐛 Bug Fixes"
+      labels:
+        - bug
+        - fix
+    - title: "⚡ Performance & AI Models"
+      labels:
+        - performance
+        - vision
+    - title: "📦 Build, Packaging & CI"
+      labels:
+        - build
+        - ci
+        - release
+    - title: "📚 Documentation"
+      labels:
+        - documentation
+        - docs
+    - title: "🔧 Other Changes"
+      labels:
+        - "*"

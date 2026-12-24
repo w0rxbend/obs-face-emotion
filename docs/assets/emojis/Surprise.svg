@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+  <radialGradient id="sur-shadow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#8C2F18" stop-opacity="0.34"/>
+    <stop offset="70%" stop-color="#8C2F18" stop-opacity="0.10"/>
+    <stop offset="100%" stop-color="#8C2F18" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="sur-bg" cx="42%" cy="28%" r="72%" fx="36%" fy="22%">
+    <stop offset="0%" stop-color="#FFF5C4"/>
+    <stop offset="34%" stop-color="#FFC95C"/>
+    <stop offset="72%" stop-color="#FF8354"/>
+    <stop offset="93%" stop-color="#DF4738"/>
+    <stop offset="100%" stop-color="#FF9C6E"/>
+  </radialGradient>
+  <radialGradient id="sur-inner" cx="50%" cy="46%" r="54%">
+    <stop offset="76%" stop-color="#A8241C" stop-opacity="0"/>
+    <stop offset="94%" stop-color="#9E1E1A" stop-opacity="0.24"/>
+    <stop offset="100%" stop-color="#751212" stop-opacity="0.44"/>
+  </radialGradient>
+  <linearGradient id="sur-gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.78"/>
+    <stop offset="60%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+    <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="sur-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FFE4B5" stop-opacity="0"/>
+    <stop offset="100%" stop-color="#FFE0A3" stop-opacity="0.48"/>
+  </linearGradient>
+  <radialGradient id="sur-sclera" cx="42%" cy="32%" r="65%">
+    <stop offset="0%" stop-color="#FFFFFF"/>
+    <stop offset="78%" stop-color="#F2F6FC"/>
+    <stop offset="100%" stop-color="#D5DFEE"/>
+  </radialGradient>
+  <radialGradient id="sur-iris" cx="38%" cy="32%" r="68%">
+    <stop offset="0%" stop-color="#583075"/>
+    <stop offset="52%" stop-color="#2B1540"/>
+    <stop offset="100%" stop-color="#140920"/>
+  </radialGradient>
+  <linearGradient id="sur-brow" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#782E12"/>
+    <stop offset="100%" stop-color="#471808"/>
+  </linearGradient>
+  <radialGradient id="sur-mouth" cx="50%" cy="35%" r="65%">
+    <stop offset="0%" stop-color="#4A1024"/>
+    <stop offset="65%" stop-color="#7D1E3B"/>
+    <stop offset="100%" stop-color="#380B18"/>
+  </radialGradient>
+  <linearGradient id="sur-tongue" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop offset="0%" stop-color="#FF8DA8"/>
+    <stop offset="100%" stop-color="#E03A64"/>
+  </linearGradient>
+  <linearGradient id="sur-burst" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#FFF08A"/>
+    <stop offset="100%" stop-color="#FF6B52"/>
+  </linearGradient>
+  <radialGradient id="sur-blush" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#FF4F6E" stop-opacity="0.48"/>
+    <stop offset="100%" stop-color="#FF785A" stop-opacity="0"/>
+  </radialGradient>
+  <clipPath id="sur-mouth-clip">
+    <ellipse cx="64" cy="91" rx="11.5" ry="14.5"/>
+  </clipPath>
+  <filter id="sur-drop" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="2" stdDeviation="1.8" flood-color="#7A2410" flood-opacity="0.34"/>
+  </filter>
+</defs>
+<style>
+  .sur-body { transform-box: fill-box; transform-origin: center; animation: sur-pop 2.4s ease-in-out infinite; }
+  .sur-brows { transform-box: fill-box; transform-origin: center; animation: sur-brow-lift 2.4s ease-in-out infinite; }
+  .sur-pupil { transform-box: fill-box; transform-origin: center; animation: sur-dilate 2.0s ease-in-out infinite; }
+  .sur-spark { transform-box: fill-box; transform-origin: center; animation: sur-glint 1.6s ease-in-out infinite; }
+  .sur-mouth-g { transform-box: fill-box; transform-origin: center; animation: sur-o 2.4s ease-in-out infinite; }
+  .sur-burst-a { transform-box: fill-box; transform-origin: center; animation: sur-ray 1.8s ease-in-out infinite; }
+  .sur-burst-b { transform-box: fill-box; transform-origin: center; animation: sur-ray 1.8s ease-in-out 0.9s infinite; }
+  @keyframes sur-pop {
+    0%, 100% { transform: scale(1) translateY(0px); }
+    45% { transform: scale(1.024) translateY(-1.8px); }
+  }
+  @keyframes sur-brow-lift {
+    0%, 100% { transform: translateY(0px); }
+    45% { transform: translateY(-2.4px); }
+  }
+  @keyframes sur-dilate {
+    0%, 100% { transform: scale(0.94); }
+    50% { transform: scale(1.08); }
+  }
+  @keyframes sur-glint {
+    0%, 100% { transform: scale(0.82); opacity: 0.72; }
+    50% { transform: scale(1.18); opacity: 1; }
+  }
+  @keyframes sur-o {
+    0%, 100% { transform: scale(1); }
+    45% { transform: scale(1.06, 1.09); }
+  }
+  @keyframes sur-ray {
+    0%, 100% { transform: scale(0.84); opacity: 0.28; }
+    50% { transform: scale(1.1); opacity: 1; }
+  }
+</style>
+<ellipse cx="64" cy="120" rx="34" ry="5.5" fill="url(#sur-shadow)"/>
+<g class="sur-burst-a" stroke="url(#sur-burst)" stroke-width="3.8" stroke-linecap="round">
+  <line x1="11" y1="18" x2="20" y2="26"/>
+  <line x1="117" y1="18" x2="108" y2="26"/>
+  <line x1="4" y1="53" x2="11" y2="55"/>
+  <line x1="124" y1="53" x2="117" y2="55"/>
+</g>
+<g class="sur-burst-b" stroke="#FFE680" stroke-width="3.4" stroke-linecap="round">
+  <line x1="34" y1="6" x2="38" y2="14"/>
+  <line x1="94" y1="6" x2="90" y2="14"/>
+  <line x1="8" y1="81" x2="14" y2="79"/>
+  <line x1="120" y1="81" x2="114" y2="79"/>
+</g>
+<g class="sur-body">
+  <circle cx="64" cy="66" r="47" fill="url(#sur-bg)"/>
+  <circle cx="64" cy="66" r="47" fill="url(#sur-inner)"/>
+  <path d="M 30 88 A 40 40 0 0 0 98 88 A 43 39 0 0 1 30 88 Z" fill="url(#sur-rim)"/>
+  <ellipse cx="64" cy="36" rx="30" ry="14" fill="url(#sur-gloss)"/>
+  <ellipse cx="45" cy="29" rx="9.5" ry="3.8" transform="rotate(-20 45 29)" fill="#FFFFFF" opacity="0.52"/>
+  <ellipse cx="32" cy="76" rx="10" ry="6" fill="url(#sur-blush)"/>
+  <ellipse cx="96" cy="76" rx="10" ry="6" fill="url(#sur-blush)"/>
+  <g class="sur-brows" filter="url(#sur-drop)">
+    <path d="M 33 41 C 38 32, 49 30.5, 55 36.5" fill="none" stroke="url(#sur-brow)" stroke-width="5.2" stroke-linecap="round"/>
+    <path d="M 95 41 C 90 32, 79 30.5, 73 36.5" fill="none" stroke="url(#sur-brow)" stroke-width="5.2" stroke-linecap="round"/>
+  </g>
+  <g filter="url(#sur-drop)">
+    <ellipse cx="46" cy="59" rx="12.2" ry="14.2" fill="url(#sur-sclera)" stroke="#752B14" stroke-width="1.6"/>
+    <g class="sur-pupil">
+      <circle cx="46.5" cy="59.5" r="7.8" fill="url(#sur-iris)"/>
+      <circle cx="46.5" cy="59.5" r="4.2" fill="#0B0414"/>
+      <g class="sur-spark">
+        <circle cx="43" cy="55.5" r="3.1" fill="#FFFFFF"/>
+        <circle cx="50" cy="63" r="1.5" fill="#D8ECFF" opacity="0.9"/>
+      </g>
+    </g>
+    <ellipse cx="82" cy="59" rx="12.2" ry="14.2" fill="url(#sur-sclera)" stroke="#752B14" stroke-width="1.6"/>
+    <g class="sur-pupil">
+      <circle cx="81.5" cy="59.5" r="7.8" fill="url(#sur-iris)"/>
+      <circle cx="81.5" cy="59.5" r="4.2" fill="#0B0414"/>
+      <g class="sur-spark">
+        <circle cx="78" cy="55.5" r="3.1" fill="#FFFFFF"/>
+        <circle cx="85" cy="63" r="1.5" fill="#D8ECFF" opacity="0.9"/>
+      </g>
+    </g>
+  </g>
+  <g class="sur-mouth-g" filter="url(#sur-drop)">
+    <ellipse cx="64" cy="91" rx="11.5" ry="14.5" fill="url(#sur-mouth)"/>
+    <g clip-path="url(#sur-mouth-clip)">
+      <ellipse cx="64" cy="103" rx="9" ry="6.5" fill="url(#sur-tongue)"/>
+      <ellipse cx="64" cy="100" rx="4.5" ry="1.8" fill="#FFC2D2" opacity="0.5"/>
+    </g>
+    <ellipse cx="64" cy="91" rx="11.5" ry="14.5" fill="none" stroke="#5E161E" stroke-width="2"/>
+  </g>
+</g>
+</svg>

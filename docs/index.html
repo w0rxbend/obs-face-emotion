@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>obs-smartcam — Headless Linux AI Webcam Studio for OBS</title>
+  <meta name="description" content="Open your Linux V4L2 webcam once, run local Vulkan GPU AI inference, and serve gimbal auto-framing, Apple-style 60 FPS hand gesture reactions, custom 3D SVG emotions, and fluid masks directly into OBS Studio." />
+  <meta property="og:title" content="obs-smartcam — Headless Linux AI Webcam Studio for OBS" />
+  <meta property="og:description" content="Gimbal-smooth auto-framing, 8 Apple-style hand gesture reactions, custom animated 3D SVG emotions, and fluid masks in one portable C++20 binary." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://worxbend.github.io/obs-smartcam/" />
+  <link rel="icon" type="image/svg+xml" href="./assets/emojis/Happiness.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 7l-7 5 7 5V7z"/>
+            <rect x="1" y="5" width="15" height="14" rx="2.5"/>
+          </svg>
+        </span>
+        <span>obs-smartcam</span>
+        <span class="brand-badge">v0.2.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#playground">Interactive Demo</a>
+        <a href="#features">Features</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#obs-setup">OBS Builder</a>
+        <a href="#quickstart">Quick Start</a>
+      </nav>
+      <a class="nav-cta" href="https://github.com/worxbend/obs-smartcam" target="_blank" rel="noopener noreferrer">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-2.1c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.06 11.06 0 0 1 5.79 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.13v3.16c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/>
+        </svg>
+        GitHub
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="pill-row">
+          <span class="pill"><span class="dot" style="background: var(--cyan)"></span>100% Self-Contained Binary · 7 Embedded AI Models</span>
+          <span class="pill"><span class="dot" style="background: var(--rose)"></span>Linux amd64 &amp; arm64 · Vulkan GPU + CPU</span>
+          <span class="pill"><span class="dot" style="background: var(--emerald)"></span>Zero Non-glibc Deps · Works in OBS Flatpak</span>
+        </div>
+
+        <h1>
+          <span class="gradient-text">AI Webcam Studio</span><br />
+          Built for OBS on Linux
+        </h1>
+
+        <p class="hero-sub">
+          Open your V4L2 camera <strong>once</strong>. Stream gimbal-smooth face auto-framing, Apple-style 60 FPS hand gesture reactions, animated 3D SVG emotions, and fluid masks as independent OBS Browser Sources — zero plugins, zero Python, zero cloud.
+        </p>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/worxbend/obs-smartcam/releases/latest/download/obs-smartcam-linux-amd64">
+            Download Binary (amd64)
+          </a>
+          <a class="btn btn-ghost" href="https://github.com/worxbend/obs-smartcam/releases/latest">
+            All Releases (arm64 · .deb · .tar.gz)
+          </a>
+          <a class="btn btn-ghost" href="#playground">
+            Try Live Interactive Demo
+          </a>
+        </div>
+
+        <div class="install-bar">
+          <code id="hero-install-cmd"><span class="prompt">$ </span>curl -fsSL https://worxbend.github.io/obs-smartcam/install.sh | sh</code>
+          <button type="button" class="copy-btn" data-copy-target="hero-install-cmd">Copy</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Studio Playground -->
+    <section id="playground" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Interactive Studio Preview</span>
+          <h2 class="section-title">Experience the real OBS overlays right in your browser</h2>
+          <p class="section-desc">
+            Every visual below runs the exact client-side code and vector assets shipped inside <code>obs-smartcam</code> — no webcam required.
+          </p>
+        </div>
+
+        <div class="playground-shell">
+          <div class="playground-tabs">
+            <div class="tab-group" role="tablist" aria-label="Studio demos">
+              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="reactions">
+                ✨ Gesture Reactions VFX
+              </button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="emotions">
+                🎭 3D Animated Emojis
+              </button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gimbal">
+                🎯 Gimbal Auto-Framing
+              </button>
+            </div>
+            <span class="tab-hint">Zero-dependency HTML5 Canvas &amp; SVG</span>
+          </div>
+
+          <!-- Tab 1: Live 60 FPS Reactions Canvas -->
+          <div id="panel-reactions" class="tab-panel active" role="tabpanel">
+            <div class="vfx-stage-wrap">
+              <div class="stage-overlay-label">
+                <span class="stage-live-dot"></span>
+                <span id="vfx-status">/reactions · 60 FPS Transparent OBS Canvas</span>
+              </div>
+              <div id="vfx-prompt" class="stage-prompt">
+                <div class="stage-prompt-title">Click any Apple-style hand gesture below</div>
+                <div class="stage-prompt-sub">Triggers the real multi-layer Canvas particle &amp; vector VFX engine</div>
+              </div>
+              <canvas id="vfx-canvas"></canvas>
+            </div>
+
+            <div class="vfx-controls">
+              <button type="button" class="vfx-btn" data-vfx="hearts">
+                <span class="vfx-icon">🫶</span>
+                <span class="vfx-meta"><span class="vfx-name">Hearts</span><span class="vfx-gesture">Two-Hand Heart</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="balloons">
+                <span class="vfx-icon">✌️</span>
+                <span class="vfx-meta"><span class="vfx-name">Balloons</span><span class="vfx-gesture">1× Peace Sign</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="confetti">
+                <span class="vfx-icon">🎉</span>
+                <span class="vfx-meta"><span class="vfx-name">Confetti</span><span class="vfx-gesture">2× Peace Signs</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="fireworks">
+                <span class="vfx-icon">🎆</span>
+                <span class="vfx-meta"><span class="vfx-name">Fireworks</span><span class="vfx-gesture">2× Thumbs Up</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="rain">
+                <span class="vfx-icon">⛈️</span>
+                <span class="vfx-meta"><span class="vfx-name">Storm Rain</span><span class="vfx-gesture">2× Thumbs Down</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="lasers">
+                <span class="vfx-icon">🤘</span>
+                <span class="vfx-meta"><span class="vfx-name">Concert Lasers</span><span class="vfx-gesture">2× Rock-On</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="thumbs_up">
+                <span class="vfx-icon">👍</span>
+                <span class="vfx-meta"><span class="vfx-name">Thumbs Up</span><span class="vfx-gesture">1× Thumbs Up</span></span>
+              </button>
+              <button type="button" class="vfx-btn" data-vfx="thumbs_down">
+                <span class="vfx-icon">👎</span>
+                <span class="vfx-meta"><span class="vfx-name">Thumbs Down</span><span class="vfx-gesture">1× Thumbs Down</span></span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Tab 2: Custom 3D Animated SVG Emotions -->
+          <div id="panel-emotions" class="tab-panel" role="tabpanel">
+            <div class="emotion-playground">
+              <div class="emotion-stage">
+                <div id="emotion-aura" class="emotion-aura"></div>
+                <img id="emotion-hero-img" class="emotion-hero-img" src="./assets/emojis/Happiness.svg" alt="Happiness custom animated 3D SVG emoji" />
+                <div id="emotion-pill" class="emotion-pill">
+                  <span id="emotion-name">Happiness</span>
+                  <span id="emotion-conf" class="conf">94%</span>
+                </div>
+                <div class="emotion-stage-toggles">
+                  <button type="button" id="toggle-label" class="chip-toggle on">Label Pill</button>
+                  <button type="button" id="toggle-aura" class="chip-toggle on">Ambient Aura</button>
+                </div>
+              </div>
+
+              <div class="emotion-grid">
+                <button type="button" class="emotion-card active" data-emotion="Happiness">
+                  <img src="./assets/emojis/Happiness.svg" alt="Happiness" />
+                  <span>Happiness</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Surprise">
+                  <img src="./assets/emojis/Surprise.svg" alt="Surprise" />
+                  <span>Surprise</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Anger">
+                  <img src="./assets/emojis/Anger.svg" alt="Anger" />
+                  <span>Anger</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Sadness">
+                  <img src="./assets/emojis/Sadness.svg" alt="Sadness" />
+                  <span>Sadness</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Fear">
+                  <img src="./assets/emojis/Fear.svg" alt="Fear" />
+                  <span>Fear</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Disgust">
+                  <img src="./assets/emojis/Disgust.svg" alt="Disgust" />
+                  <span>Disgust</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Contempt">
+                  <img src="./assets/emojis/Contempt.svg" alt="Contempt" />
+                  <span>Contempt</span>
+                </button>
+                <button type="button" class="emotion-card" data-emotion="Neutral">
+                  <img src="./assets/emojis/Neutral.svg" alt="Neutral" />
+                  <span>Neutral</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Interactive Gimbal Auto-Framing Simulator -->
+          <div id="panel-gimbal" class="tab-panel" role="tabpanel">
+            <div class="gimbal-layout">
+              <div class="gimbal-canvas-box">
+                <canvas id="gimbal-sensor" width="640" height="360"></canvas>
+              </div>
+
+              <div class="gimbal-side">
+                <div class="gimbal-canvas-box">
+                  <canvas id="gimbal-output" width="420" height="236"></canvas>
+                </div>
+
+                <div class="gimbal-controls">
+                  <button type="button" class="chip-toggle on" data-gimbal-shape="rect">16:9 Frame</button>
+                  <button type="button" class="chip-toggle" data-gimbal-shape="circle">Circle</button>
+                  <button type="button" class="chip-toggle" data-gimbal-shape="fluid">Fluid Mask</button>
+                  <button type="button" id="gimbal-recenter" class="chip-toggle">Recenter</button>
+                </div>
+
+                <label class="slider-row">
+                  <span>Camera Distance</span>
+                  <input id="gimbal-size" type="range" min="0.14" max="0.38" step="0.01" value="0.24" />
+                </label>
+
+                <div id="gimbal-stats" class="gimbal-readout">
+                  <div>Zoom: <strong>1.45×</strong></div>
+                  <div>Crop: <strong>882×496</strong></div>
+                  <div>Anchor: <strong>(0.50, 0.46)</strong></div>
+                  <div>Spring: <strong>Crit. Damped</strong></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4 Modular Pillars -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Modular Architecture</span>
+          <h2 class="section-title">Four independent OBS sources. One camera lock.</h2>
+          <p class="section-desc">
+            Run everything together or disable any AI model with a single CLI flag — disabled modules never allocate weights or GPU memory.
+          </p>
+        </div>
+
+        <div class="cards-grid-4">
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="feature-icon">🎥</div>
+              <span class="route-badge">/camera · /video</span>
+            </div>
+            <h3>Gimbal Auto-Framing Webcam</h3>
+            <p>
+              <strong>SCRFD_10G_KPS</strong> 5-point facial landmarks stabilize framing anchor and scale so talking never causes zoom pumping. Driven by a 1-Euro filter, soft deadzone, 2nd-order critically-damped gimbal spring, and an async TurboJPEG worker.
+            </p>
+            <div class="feature-tags">
+              <span class="tag">--no-camera</span>
+              <span class="tag">--no-auto-frame</span>
+              <span class="tag">?shape=circle|fluid</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="feature-icon">🙌</div>
+              <span class="route-badge">/reactions</span>
+            </div>
+            <h3>Apple-Style Hand Gesture Reactions</h3>
+            <p>
+              <strong>MediaPipe BlazePalm + 21-point 3D hand landmarks</strong> detect up to 2 hands with 1-hand→2-hand promotion, flicker tolerance, hold timer, and release debounce — firing 8 cinema-HQ 60 FPS HTML5 Canvas VFX.
+            </p>
+            <div class="feature-tags">
+              <span class="tag">--no-reactions</span>
+              <span class="tag">--reaction-hold-ms 750</span>
+              <span class="tag">8 Gestures</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="feature-icon">✨</div>
+              <span class="route-badge">/emotion · /</span>
+            </div>
+            <h3>Animated 3D SVG Emotions</h3>
+            <p>
+              <strong>EmotiEffLib</strong> 8-class expression recognition with optional resting-face neutral calibration, hysteresis + hold smoothing, face-tracked positioning, and glossy GPU-animated vector SVGs with ambient halos.
+            </p>
+            <div class="feature-tags">
+              <span class="tag">--no-emotion</span>
+              <span class="tag">--calibrate</span>
+              <span class="tag">?track=1&amp;framed=1</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="feature-icon">🫧</div>
+              <span class="route-badge">/mask</span>
+            </div>
+            <h3>Fluid Organic Mask</h3>
+            <p>
+              Multi-harmonic animated blob mask built for circular or fluid-framed OBS webcam scenes. Supports customizable wobble speed, feathering, and live <code>?reactive=1</code> emotion modulation.
+            </p>
+            <div class="feature-tags">
+              <span class="tag">?reactive=1</span>
+              <span class="tag">?wobble=0.065</span>
+              <span class="tag">?feather=4</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture Diagram -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Under the Hood</span>
+          <h2 class="section-title">Single-owner capture pipeline, zero stalls</h2>
+          <p class="section-desc">
+            V4L2 capture, Vulkan GPU inference, and TurboJPEG stream encoding are cleanly decoupled so OBS always receives smooth frames.
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <svg class="arch-svg" viewBox="0 0 1000 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="obs-smartcam dataflow architecture">
+            <defs>
+              <linearGradient id="arch-cyan" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.06"/>
+              </linearGradient>
+              <linearGradient id="arch-violet" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#6366f1" stop-opacity="0.06"/>
+              </linearGradient>
+              <linearGradient id="arch-rose" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#fb7185" stop-opacity="0.06"/>
+              </linearGradient>
+              <linearGradient id="arch-emerald" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#10b981" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#4ade80" stop-opacity="0.06"/>
+              </linearGradient>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+              </marker>
+            </defs>
+
+            <!-- Connectors -->
+            <g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow)">
+              <path d="M 164 160 C 194 160, 196 86, 226 86"/>
+              <path d="M 164 160 C 194 160, 196 234, 226 234"/>
+              <path d="M 416 86 L 466 64"/>
+              <path d="M 416 86 C 440 86, 442 154, 466 154"/>
+              <path d="M 416 234 L 466 244"/>
+              <path d="M 656 64 L 714 114"/>
+              <path d="M 656 154 L 714 154"/>
+              <path d="M 656 244 L 714 194"/>
+              <path d="M 838 154 L 876 58"/>
+              <path d="M 838 154 L 876 122"/>
+              <path d="M 838 154 L 876 188"/>
+              <path d="M 838 154 L 876 254"/>
+            </g>
+
+            <!-- Stage 1: V4L2 Capture -->
+            <rect x="14" y="114" width="150" height="92" rx="14" fill="url(#arch-cyan)" stroke="#38bdf8" stroke-opacity="0.5"/>
+            <text x="89" y="148" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">V4L2 Camera</text>
+            <text x="89" y="168" text-anchor="middle" fill="#94a3b8" font-size="11">/dev/video*</text>
+            <text x="89" y="186" text-anchor="middle" fill="#38bdf8" font-size="10" font-family="monospace">capture/</text>
+
+            <!-- Stage 2: Vision Models -->
+            <rect x="228" y="42" width="188" height="88" rx="14" fill="url(#arch-violet)" stroke="#818cf8" stroke-opacity="0.5"/>
+            <text x="322" y="74" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">FaceDetector</text>
+            <text x="322" y="93" text-anchor="middle" fill="#cbd5e1" font-size="11">SCRFD_10G_KPS (5-pt)</text>
+            <text x="322" y="111" text-anchor="middle" fill="#a78bfa" font-size="10" font-family="monospace">ncnn Vulkan GPU</text>
+
+            <rect x="228" y="190" width="188" height="88" rx="14" fill="url(#arch-rose)" stroke="#fb7185" stroke-opacity="0.5"/>
+            <text x="322" y="222" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">HandDetector</text>
+            <text x="322" y="241" text-anchor="middle" fill="#cbd5e1" font-size="11">BlazePalm + 21-pt ×2</text>
+            <text x="322" y="259" text-anchor="middle" fill="#fb7185" font-size="10" font-family="monospace">optional --reactions</text>
+
+            <!-- Stage 3: Features + Async Worker -->
+            <rect x="468" y="22" width="188" height="80" rx="14" fill="url(#arch-cyan)" stroke="#38bdf8" stroke-opacity="0.5"/>
+            <text x="562" y="52" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">AutoFramer + Worker</text>
+            <text x="562" y="70" text-anchor="middle" fill="#cbd5e1" font-size="11">1-Euro + Gimbal Spring</text>
+            <text x="562" y="88" text-anchor="middle" fill="#38bdf8" font-size="10" font-family="monospace">Async TurboJPEG</text>
+
+            <rect x="468" y="114" width="188" height="80" rx="14" fill="url(#arch-violet)" stroke="#818cf8" stroke-opacity="0.5"/>
+            <text x="562" y="144" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">EmotionClassifier</text>
+            <text x="562" y="162" text-anchor="middle" fill="#cbd5e1" font-size="11">EmotiEffLib + Hysteresis</text>
+            <text x="562" y="180" text-anchor="middle" fill="#a78bfa" font-size="10" font-family="monospace">Neutral Calibration</text>
+
+            <rect x="468" y="206" width="188" height="80" rx="14" fill="url(#arch-rose)" stroke="#fb7185" stroke-opacity="0.5"/>
+            <text x="562" y="236" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">ReactionTrigger</text>
+            <text x="562" y="254" text-anchor="middle" fill="#cbd5e1" font-size="11">Hold · Promote · Cooldown</text>
+            <text x="562" y="272" text-anchor="middle" fill="#fb7185" font-size="10" font-family="monospace">8 Apple Gestures</text>
+
+            <!-- Stage 4: Local HTTP/SSE Server -->
+            <rect x="716" y="102" width="122" height="104" rx="14" fill="url(#arch-emerald)" stroke="#4ade80" stroke-opacity="0.5"/>
+            <text x="777" y="138" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">ObsServer</text>
+            <text x="777" y="158" text-anchor="middle" fill="#cbd5e1" font-size="11">:8787 HTTP</text>
+            <text x="777" y="176" text-anchor="middle" fill="#4ade80" font-size="10" font-family="monospace">SSE + MJPEG</text>
+
+            <!-- Stage 5: OBS Browser Sources -->
+            <g font-family="monospace" font-size="12" font-weight="700">
+              <rect x="878" y="32" width="108" height="48" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.6"/>
+              <text x="932" y="60" text-anchor="middle" fill="#7dd3fc">/camera</text>
+
+              <rect x="878" y="96" width="108" height="48" rx="10" fill="#0f172a" stroke="#fb7185" stroke-opacity="0.6"/>
+              <text x="932" y="124" text-anchor="middle" fill="#fda4af">/reactions</text>
+
+              <rect x="878" y="162" width="108" height="48" rx="10" fill="#0f172a" stroke="#a78bfa" stroke-opacity="0.6"/>
+              <text x="932" y="190" text-anchor="middle" fill="#c4b5fd">/emotion</text>
+
+              <rect x="878" y="228" width="108" height="48" rx="10" fill="#0f172a" stroke="#4ade80" stroke-opacity="0.6"/>
+              <text x="932" y="256" text-anchor="middle" fill="#86efac">/mask</text>
+            </g>
+          </svg>
+
+          <div class="arch-notes">
+            <div class="arch-note">
+              <code>src/capture/</code>
+              <p>Single V4L2 owner, reusable TurboJPEG handle, and 1-slot async crop/encode worker.</p>
+            </div>
+            <div class="arch-note">
+              <code>src/vision/</code>
+              <p>SCRFD / RetinaFace, MediaPipe BlazePalm + affine warp landmarks, and EmotiEffLib.</p>
+            </div>
+            <div class="arch-note">
+              <code>src/features/</code>
+              <p>Pure C++20 <code>obs_smartcam_core</code> (AutoFramer, EmotionTrigger, ReactionTrigger) unit-tested with ctest.</p>
+            </div>
+            <div class="arch-note">
+              <code>src/server/</code>
+              <p>Isolated SSE streams, 0%-idle MJPEG broadcaster, REST control API, and inline web assets.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive OBS Browser Source URL Builder -->
+    <section id="obs-setup" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">OBS Studio Integration</span>
+          <h2 class="section-title">Build your Browser Source URL in seconds</h2>
+          <p class="section-desc">
+            Add <strong>Sources → + → Browser</strong> in OBS Studio and paste any URL below. Every page auto-pauses when hidden and auto-reconnects if <code>obs-smartcam</code> restarts.
+          </p>
+        </div>
+
+        <div class="builder-card">
+          <div>
+            <div class="builder-group-label">1. Choose OBS Layer</div>
+            <div class="route-picker">
+              <button type="button" class="route-opt active" data-route="/camera">
+                <code>/camera</code>
+                <span>Auto-framed webcam</span>
+              </button>
+              <button type="button" class="route-opt" data-route="/reactions">
+                <code>/reactions</code>
+                <span>60 FPS gesture VFX</span>
+              </button>
+              <button type="button" class="route-opt" data-route="/emotion">
+                <code>/emotion</code>
+                <span>3D animated emoji</span>
+              </button>
+              <button type="button" class="route-opt" data-route="/mask">
+                <code>/mask</code>
+                <span>Fluid organic mask</span>
+              </button>
+            </div>
+
+            <div class="builder-group-label">2. Customize Query Options</div>
+            <div id="builder-controls" class="opts-grid"></div>
+          </div>
+
+          <div class="builder-output">
+            <div>
+              <div class="builder-group-label">Generated OBS Browser Source URL</div>
+              <div class="url-box">
+                <code id="builder-url">http://127.0.0.1:8787/camera?mirror=1</code>
+                <button type="button" class="copy-btn" data-copy-target="builder-url">Copy URL</button>
+              </div>
+            </div>
+
+            <div class="obs-specs">
+              <div class="obs-spec">
+                <span>Recommended OBS Size</span>
+                <strong id="builder-size">1280 × 720 (or 600 × 600)</strong>
+              </div>
+              <div class="obs-spec">
+                <span>Transport</span>
+                <strong id="builder-mode">MJPEG + Framing SSE</strong>
+              </div>
+            </div>
+
+            <p id="builder-tip" class="obs-tip">
+              Tip: Right-click in OBS → Interact, then press R to recenter or M to flip mirror.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start Presets & HTTP API -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Run &amp; Automate</span>
+          <h2 class="section-title">Modular CLI presets &amp; live Stream Deck API</h2>
+        </div>
+
+        <div class="two-col">
+          <div class="panel-card">
+            <div class="builder-group-label">CLI Launch Presets</div>
+            <div class="preset-tabs">
+              <button type="button" class="preset-tab active" data-preset="full">Full Studio</button>
+              <button type="button" class="preset-tab" data-preset="camera">Camera Only</button>
+              <button type="button" class="preset-tab" data-preset="reactions">Cam + Reactions</button>
+              <button type="button" class="preset-tab" data-preset="square">1:1 Square</button>
+              <button type="button" class="preset-tab" data-preset="emotion">Emotion Only</button>
+            </div>
+            <div class="code-block">
+              <pre id="cli-preset-code">./obs-smartcam --device 0 --quiet</pre>
+              <button type="button" class="copy-btn" data-copy-target="cli-preset-code">Copy</button>
+            </div>
+            <p id="cli-preset-note" class="preset-note"></p>
+          </div>
+
+          <div class="panel-card">
+            <div class="builder-group-label">Live HTTP &amp; SSE Endpoints (:8787)</div>
+            <div class="api-list">
+              <div class="api-row">
+                <span class="method get">GET</span>
+                <span class="api-path">/video</span>
+                <span class="api-desc">Auto-framed MJPEG stream</span>
+              </div>
+              <div class="api-row">
+                <span class="method get">GET</span>
+                <span class="api-path">/snapshot.jpg</span>
+                <span class="api-desc">Single cropped JPEG frame</span>
+              </div>
+              <div class="api-row">
+                <span class="method post">POST</span>
+                <span class="api-path">/api/framing/reset</span>
+                <span class="api-desc">Smoothly recenter gimbal</span>
+              </div>
+              <div class="api-row">
+                <span class="method post">POST</span>
+                <span class="api-path">/api/reactions/trigger</span>
+                <span class="api-desc">Fire VFX by <code>?name=</code></span>
+              </div>
+              <div class="api-row">
+                <span class="method post">POST</span>
+                <span class="api-path">/api/calibrate</span>
+                <span class="api-desc">Calibrate resting neutral</span>
+              </div>
+              <div class="api-row">
+                <span class="method get">GET</span>
+                <span class="api-path">/api/status</span>
+                <span class="api-desc">Health &amp; active modules</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>obs-smartcam</strong> · MIT License · Built with C++20, ncnn Vulkan, libjpeg-turbo, SCRFD, MediaPipe Hands &amp; EmotiEffLib.
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/worxbend/obs-smartcam" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+        <a href="https://github.com/worxbend/obs-smartcam/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/worxbend/obs-smartcam/blob/main/README.md" target="_blank" rel="noopener noreferrer">Documentation</a>
+        <a href="https://github.com/worxbend/obs-smartcam/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./vfx.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
