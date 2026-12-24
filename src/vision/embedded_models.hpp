@@ -7,9 +7,12 @@ namespace ofe {
 
 struct EmbeddedModelData {
     const char* name = nullptr;
-    const unsigned char* param_data = nullptr; // guaranteed NUL-terminated
-    size_t param_size = 0;                     // byte size excluding trailing NUL
-    const unsigned char* bin_data = nullptr;   // 16-byte aligned in .rodata
+    // Plain-text ncnn .param data in .rodata: static lifetime, guaranteed NUL-terminated.
+    const unsigned char* param_data = nullptr;
+    size_t param_size = 0; // byte size excluding trailing NUL
+    // Binary ncnn .bin weights in .rodata: static lifetime (referenced zero-copy by ncnn)
+    // and 16-byte aligned (.balign 16), satisfying ncnn's >= 4-byte alignment precondition.
+    const unsigned char* bin_data = nullptr;
     size_t bin_size = 0;
 };
 

@@ -1,7 +1,9 @@
 #include "features/emotion_trigger.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 
 #define CHECK(cond)                                                                           \
     do {                                                                                      \
@@ -106,6 +108,339 @@ int main() {
     auto cal_smile = cal.apply(real_smile);
     CHECK(cal_smile.top_index == 4); // Happiness
     CHECK(cal_smile.probs[4] > 0.85f);
+
+    // 5. update_no_face clears confidence when visible transitions to false
+    {
+        TriggerConfig nfc;
+        nfc.threshold = 0.65f;
+        nfc.hold_ms = 500;
+        nfc.smooth_alpha = 0.0f;
+        EmotionTrigger t(nfc);
+        auto st_on = t.update(happy, box, 1000);
+        CHECK(st_on.visible && st_on.confidence >= 0.79f);
+        auto st_held = t.update_no_face(1200);
+        CHECK(st_held.visible);
+        auto st_off = t.update_no_face(1600);
+        CHECK(!st_off.visible);
+        CHECK(st_off.confidence == 0.0f);
+    }
+
+    // 6. Non-finite guards in EmotionTrigger, NeutralCalibrator, and JSON serialization
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        TriggerConfig bad_cfg;
+        bad_cfg.threshold = kNaN;
+        bad_cfg.hysteresis = kInf;
+        bad_cfg.smooth_alpha = kNaN;
+        EmotionTrigger safe_trig(bad_cfg);
+        auto st = safe_trig.update(happy, box, 100);
+        CHECK(std::isfinite(st.confidence) && st.visible);
+
+        NeutralCalibrator safe_cal(500, kNaN);
+        safe_cal.start(1000);
+        EmotionPrediction bad_sample = resting_angry;
+        bad_sample.logits[2] = kNaN;
+        CHECK(!safe_cal.feed_sample(bad_sample, 1000));
+        CHECK(safe_cal.sample_count() == 0);
+        bad_sample.logits[2] = kInf;
+        CHECK(!safe_cal.feed_sample(bad_sample, 1100));
+        CHECK(safe_cal.sample_count() == 0);
+
+        for (int k = 0; k < 5; ++k) {
+            safe_cal.feed_sample(resting_angry, 1000 + k * 100);
+        }
+        CHECK(safe_cal.feed_sample(resting_angry, 1600));
+        CHECK(safe_cal.is_calibrated());
+
+        // Non-finite logits in apply() must return finite values
+        EmotionPrediction bad_apply = resting_angry;
+        bad_apply.logits[0] = kNaN;
+        bad_apply.probs[0] = kNaN;
+        bad_apply.top_confidence = kNaN;
+        auto applied_bad = safe_cal.apply(bad_apply);
+        CHECK(std::isfinite(applied_bad.top_confidence));
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(std::isfinite(applied_bad.logits[i]));
+            CHECK(std::isfinite(applied_bad.probs[i]));
+        }
+
+        // Very negative logits (< -1e30f) still produce a valid normalized distribution
+        EmotionPrediction deep_neg;
+        deep_neg.logits.fill(-1e35f);
+        auto applied_neg = safe_cal.apply(deep_neg);
+        float psum = 0.0f;
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(std::isfinite(applied_neg.probs[i]));
+            psum += applied_neg.probs[i];
+        }
+        CHECK(std::abs(psum - 1.0f) < 1e-4f);
+
+        // parse_emotion_list must validate tokens after "all"
+        std::array<bool, kNumEmotions> mask2{};
+        std::string err2;
+        CHECK(!parse_emotion_list("all,NotAnEmotion", mask2, err2));
+        CHECK(parse_emotion_list("all,Happiness", mask2, err2));
+        for (bool b : mask2) CHECK(b);
+        CHECK(!parse_emotion_list("", mask2, err2));
+
+        // emotion_state_to_json sanitizes non-finite floats
+        EmotionState nan_st = s1;
+        nan_st.confidence = kNaN;
+        nan_st.valence = kInf;
+        nan_st.arousal = -kInf;
+        nan_st.face_box.x = kNaN;
+        const std::string nan_json = emotion_state_to_json(nan_st);
+        CHECK(nan_json.find("nan") == std::string::npos);
+        CHECK(nan_json.find("inf") == std::string::npos);
+        CHECK(nan_json.find("\"confidence\":0.0000") != std::string::npos);
+    }
+
+    // 7. compute_emotion_roi unit tests
+    {
+        FaceBox f{};
+        f.x1 = 100.0f;
+        f.y1 = 100.0f;
+        f.x2 = 200.0f;
+        f.y2 = 240.0f;
+        int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+        compute_emotion_roi(f, false, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 100 && ry1 == 100 && rx2 == 200 && ry2 == 240);
+
+        compute_emotion_roi(f, true, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 < 100 && rx2 > 200);
+        CHECK(ry1 < 100 && ry2 < 240);
+        CHECK(rx1 >= 0 && rx2 <= 640 && ry1 >= 0 && ry2 <= 480);
+
+        // Non-finite face box stays safely within frame bounds
+        FaceBox nan_f{};
+        nan_f.x1 = std::numeric_limits<float>::quiet_NaN();
+        nan_f.y1 = 10.0f;
+        nan_f.x2 = 50.0f;
+        nan_f.y2 = 60.0f;
+        compute_emotion_roi(nan_f, true, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 0 && ry1 == 0 && rx2 == 640 && ry2 == 480);
+
+        // Zero frame size safely returns zeroed box
+        compute_emotion_roi(f, true, 0, 0, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 0 && ry1 == 0 && rx2 == 0 && ry2 == 0);
+        compute_emotion_roi(f, false, -10, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 0 && ry1 == 0 && rx2 == 0 && ry2 == 0);
+
+        // Border clamping on all 4 edges (both SCRFD and RetinaFace)
+        FaceBox top_left{-25.0f, -30.0f, 40.0f, 50.0f, 0.9f, false, {}};
+        compute_emotion_roi(top_left, true, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 0 && ry1 == 0 && rx2 > rx1 && rx2 <= 640 && ry2 > ry1 && ry2 <= 480);
+        compute_emotion_roi(top_left, false, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 0 && ry1 == 0 && rx2 == 40 && ry2 == 50);
+
+        FaceBox bot_right{600.0f, 430.0f, 690.0f, 520.0f, 0.9f, false, {}};
+        compute_emotion_roi(bot_right, true, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 >= 0 && rx1 < rx2 && rx2 == 640);
+        CHECK(ry1 >= 0 && ry1 < ry2 && ry2 <= 480);
+        compute_emotion_roi(bot_right, false, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 600 && ry1 == 430 && rx2 == 640 && ry2 == 480);
+
+        // Degenerate box at far bottom-right pixel still yields valid >=1px ROI
+        FaceBox tiny_corner{639.0f, 479.0f, 639.0f, 479.0f, 0.9f, false, {}};
+        compute_emotion_roi(tiny_corner, false, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 639 && ry1 == 479 && rx2 == 640 && ry2 == 480);
+        compute_emotion_roi(tiny_corner, true, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 >= 0 && rx1 < rx2 && rx2 <= 640 && ry1 >= 0 && ry1 < ry2 && ry2 <= 480);
+
+        // Inf coordinate safely falls back to full frame
+        FaceBox inf_f{0.0f, 0.0f, std::numeric_limits<float>::infinity(), 100.0f, 0.9f, false, {}};
+        compute_emotion_roi(inf_f, false, 640, 480, rx1, ry1, rx2, ry2);
+        CHECK(rx1 == 0 && ry1 == 0 && rx2 == 640 && ry2 == 480);
+    }
+
+    // 8. EMA smoothing (smooth_alpha > 0), update_no_face EMA reset & box invalidation
+    {
+        TriggerConfig ema_cfg;
+        ema_cfg.threshold = 0.70f;
+        ema_cfg.hysteresis = 0.10f;
+        ema_cfg.smooth_alpha = 0.50f;
+        ema_cfg.hold_ms = 500;
+        EmotionTrigger t(ema_cfg);
+
+        // First frame initializes EMA directly (not blended with 0)
+        EmotionPrediction p_low;
+        p_low.probs[4] = 0.20f;
+        p_low.has_va = true;
+        p_low.valence = -0.20f;
+        p_low.arousal = 0.10f;
+        auto e0 = t.update(p_low, box, 1000);
+        CHECK(!e0.visible);
+        CHECK(std::abs(e0.confidence - 0.20f) < 1e-4f);
+        CHECK(std::abs(e0.valence - (-0.20f)) < 1e-4f);
+        CHECK(std::abs(e0.arousal - 0.10f) < 1e-4f);
+
+        // Single high spike (0.90) blends to 0.5*0.20 + 0.5*0.90 = 0.55 < 0.70 -> suppressed!
+        EmotionPrediction p_high;
+        p_high.probs[4] = 0.90f;
+        p_high.has_va = true;
+        p_high.valence = 0.80f;
+        p_high.arousal = 0.70f;
+        auto e1 = t.update(p_high, box, 1033);
+        CHECK(!e1.visible);
+        CHECK(std::abs(e1.confidence - 0.55f) < 1e-4f);
+        CHECK(std::abs(e1.valence - 0.30f) < 1e-4f);
+        CHECK(std::abs(e1.arousal - 0.40f) < 1e-4f);
+
+        // Second high frame blends to 0.5*0.55 + 0.5*0.90 = 0.725 >= 0.70 -> triggers!
+        auto e2 = t.update(p_high, box, 1066);
+        CHECK(e2.visible && e2.emotion == "Happiness");
+        CHECK(std::abs(e2.confidence - 0.725f) < 1e-4f);
+        CHECK(e2.face_box.valid);
+
+        // update_no_face invalidates face_box & framed_box, holds during hold window, resets EMA
+        auto nf1 = t.update_no_face(1200);
+        CHECK(nf1.visible);
+        CHECK(!nf1.face_box.valid && !nf1.framed_box.valid);
+        CHECK(nf1.timestamp_ms == 1200 && nf1.seq == e2.seq + 1);
+
+        // Hold expires at 1066 + 500 = 1566 -> hides and resets confidence to 0.0
+        auto nf2 = t.update_no_face(1600);
+        CHECK(!nf2.visible);
+        CHECK(nf2.confidence == 0.0f);
+        CHECK(!nf2.face_box.valid && !nf2.framed_box.valid);
+
+        // Because update_no_face reset has_ema_, a single frame of 0.80 now triggers immediately (no stale EMA blend!)
+        EmotionPrediction p_fresh;
+        p_fresh.probs[7] = 0.80f; // Surprise
+        auto e3 = t.update(p_fresh, box, 1650);
+        CHECK(e3.visible && e3.emotion == "Surprise");
+        CHECK(std::abs(e3.confidence - 0.80f) < 1e-4f);
+    }
+
+    // 9. Active-emotion switching and hysteresis hold extension
+    {
+        TriggerConfig sw_cfg;
+        sw_cfg.threshold = 0.70f;
+        sw_cfg.hysteresis = 0.10f; // release at 0.60
+        sw_cfg.smooth_alpha = 0.0f;
+        sw_cfg.hold_ms = 1000;
+        EmotionTrigger t(sw_cfg);
+
+        // Trigger Happiness at t=200 (hold_until = 1200)
+        auto a0 = t.update(happy, box, 200);
+        CHECK(a0.visible && a0.emotion == "Happiness");
+
+        // At t=1000, Happiness confidence 0.65 (in [0.60, 0.70)) extends hold_until to max(1200, 1000 + 500) = 1500
+        EmotionPrediction mid_happy;
+        mid_happy.probs[4] = 0.65f;
+        auto a1 = t.update(mid_happy, box, 1000);
+        CHECK(a1.visible && a1.emotion == "Happiness" && std::abs(a1.confidence - 0.65f) < 1e-4f);
+
+        // At t=1350 (past original 1200, before extended 1500), low prob still stays visible!
+        EmotionPrediction low_p;
+        low_p.probs[4] = 0.15f;
+        auto a2 = t.update(low_p, box, 1350);
+        CHECK(a2.visible && a2.emotion == "Happiness" && std::abs(a2.confidence - 0.15f) < 1e-4f);
+
+        // While Happiness is still visible at t=1400, Surprise >= 0.70 switches active emotion immediately
+        EmotionPrediction surprise;
+        surprise.probs[7] = 0.88f;
+        auto a3 = t.update(surprise, box, 1400);
+        CHECK(a3.visible && a3.emotion == "Surprise" && a3.emoji == "😲");
+        CHECK(std::abs(a3.confidence - 0.88f) < 1e-4f);
+
+        // New hold_until = 1400 + 1000 = 2400 -> held at 2300, hidden at 2450
+        auto a4 = t.update(low_p, box, 2300);
+        CHECK(a4.visible && a4.emotion == "Surprise");
+        auto a5 = t.update(low_p, box, 2450);
+        CHECK(!a5.visible);
+    }
+
+    // 10. parse_emotion_list edge cases (all, all+bad, empty, commas-only, mixed-case, out preservation)
+    {
+        std::array<bool, kNumEmotions> mask{};
+        mask.fill(false);
+        mask[4] = true;
+        const auto saved_mask = mask;
+        std::string e;
+
+        // Invalid inputs must return false AND preserve `mask` untouched
+        CHECK(!parse_emotion_list("", mask, e) && mask == saved_mask);
+        CHECK(!parse_emotion_list(",,, ,  ,", mask, e) && mask == saved_mask);
+        CHECK(!parse_emotion_list("all,BadName", mask, e) && mask == saved_mask);
+        CHECK(!parse_emotion_list("Happiness,BadName", mask, e) && mask == saved_mask);
+
+        // Valid edge cases: "all", mixed-case, whitespace, leading/trailing commas, duplicates
+        CHECK(parse_emotion_list("all", mask, e));
+        for (bool b : mask) CHECK(b);
+
+        CHECK(parse_emotion_list("  aLl  ", mask, e));
+        for (bool b : mask) CHECK(b);
+
+        CHECK(parse_emotion_list(", hApPiNeSs , sUrPrIsE , happiness ,", mask, e));
+        CHECK(mask[4] && mask[7]);
+        CHECK(!mask[0] && !mask[1] && !mask[2] && !mask[3] && !mask[5] && !mask[6]);
+    }
+
+    // 11. NeutralCalibrator::reset(), <5 sample minimum gate, and extreme negative/asymmetric logits
+    {
+        NeutralCalibrator cal(500, 2.5f);
+        // feed_sample while NOT calibrating returns false
+        CHECK(!cal.feed_sample(resting_angry, 1000));
+        CHECK(!cal.is_calibrated() && cal.sample_count() == 0);
+
+        // Uncalibrated apply() returns input untouched
+        const auto uncal_out = cal.apply(resting_angry);
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(uncal_out.logits[i] == resting_angry.logits[i]);
+        }
+
+        // Start calibration: <5 samples MUST NOT finish even well past duration_ms (500ms)
+        cal.start(1000);
+        CHECK(cal.is_calibrating() && !cal.is_calibrated());
+        CHECK(!cal.feed_sample(resting_angry, 1000));
+        CHECK(!cal.feed_sample(resting_angry, 1200));
+        CHECK(!cal.feed_sample(resting_angry, 1500));
+        CHECK(!cal.feed_sample(resting_angry, 3000)); // 2000ms elapsed, still only 4 samples!
+        CHECK(cal.is_calibrating() && !cal.is_calibrated() && cal.sample_count() == 4);
+
+        // Non-finite samples (NaN, +Inf, -Inf) rejected without incrementing count
+        EmotionPrediction neg_inf_sample = resting_angry;
+        neg_inf_sample.logits[7] = -std::numeric_limits<float>::infinity();
+        CHECK(!cal.feed_sample(neg_inf_sample, 3100));
+        CHECK(cal.sample_count() == 4);
+
+        // 5th valid sample completes calibration
+        CHECK(cal.feed_sample(resting_angry, 3200));
+        CHECK(!cal.is_calibrating() && cal.is_calibrated() && cal.sample_count() == 5);
+
+        // Extreme negative asymmetric logits (< -1e30f) produce finite normalized softmax
+        EmotionPrediction asym_neg;
+        asym_neg.logits.fill(-1e35f);
+        asym_neg.logits[4] = -1e35f; // equal extreme negative; baseline subtraction in double stays finite
+        const auto asym_res = cal.apply(asym_neg);
+        float psum = 0.0f;
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(std::isfinite(asym_res.logits[i]));
+            CHECK(std::isfinite(asym_res.probs[i]) && asym_res.probs[i] >= 0.0f);
+            psum += asym_res.probs[i];
+        }
+        CHECK(std::abs(psum - 1.0f) < 1e-4f);
+
+        // reset() clears calibrated state, sample count, baseline, and makes apply() pass-through again
+        cal.reset();
+        CHECK(!cal.is_calibrating() && !cal.is_calibrated());
+        CHECK(cal.sample_count() == 0);
+        for (float b : cal.baseline()) CHECK(b == 0.0f);
+        const auto post_reset = cal.apply(resting_angry);
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(post_reset.logits[i] == resting_angry.logits[i]);
+        }
+
+        // reset() mid-calibration cancels calibration cleanly
+        cal.start(5000);
+        CHECK(!cal.feed_sample(resting_angry, 5100));
+        CHECK(cal.is_calibrating() && cal.sample_count() == 1);
+        cal.reset();
+        CHECK(!cal.is_calibrating() && !cal.is_calibrated() && cal.sample_count() == 0);
+    }
 
     std::cout << "All trigger & calibration tests passed!\n";
     return 0;

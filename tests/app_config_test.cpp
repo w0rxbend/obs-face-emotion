@@ -1,0 +1,445 @@
+#include "app_config.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <initializer_list>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#define CHECK(cond)                                                                           \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
+            std::exit(1);                                                                     \
+        }                                                                                     \
+    } while (0)
+
+namespace {
+
+bool parse_args(std::initializer_list<const char*> args, ofe::AppConfig& out, std::string& err) {
+    std::vector<std::string> storage;
+    storage.reserve(args.size() + 1);
+    storage.emplace_back("obs-smartcam");
+    for (const char* a : args) {
+        storage.emplace_back(a);
+    }
+    std::vector<char*> argv;
+    argv.reserve(storage.size());
+    for (auto& s : storage) {
+        argv.push_back(s.data());
+    }
+    err.clear();
+    return ofe::parse_cli_args(static_cast<int>(argv.size()), argv.data(), out, err);
+}
+
+} // namespace
+
+int main() {
+    using namespace ofe;
+
+    // 1. Defaults & immediate action flags / aliases (-h/--help, -v/--version, -l/--list-devices)
+    {
+        AppConfig cfg;
+        std::string err;
+        CHECK(parse_args({}, cfg, err));
+        CHECK(!cfg.show_help && !cfg.show_version && !cfg.list_devices);
+        CHECK(cfg.enable_emotion && cfg.enable_camera && cfg.enable_reactions && cfg.framing.enabled);
+        CHECK(cfg.host == "127.0.0.1" && cfg.port == 8787);
+        CHECK(cfg.width == 1280 && cfg.height == 720 && cfg.fps == 30);
+        CHECK(cfg.face_model == "scrfd_10g_kps" && cfg.face_model_kind == FaceModelKind::Scrfd10gKps);
+        CHECK(cfg.emotion_model == "enet_b0_8_best_vgaf" &&
+              cfg.emotion_model_kind == EmotionModelKind::EnetB0BestVgaf);
+        CHECK(cfg.use_vulkan && !cfg.quiet && !cfg.calibrate);
+        CHECK(cfg.threads >= 1 && cfg.threads <= 8);
+        // Default emotions: all non-Neutral enabled
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(cfg.trigger.enabled[i] == (i != 5));
+        }
+
+        AppConfig h1, h2;
+        CHECK(parse_args({"-h"}, h1, err) && h1.show_help);
+        CHECK(parse_args({"--help"}, h2, err) && h2.show_help);
+
+        AppConfig v1, v2;
+        CHECK(parse_args({"-v"}, v1, err) && v1.show_version);
+        CHECK(parse_args({"--version"}, v2, err) && v2.show_version);
+
+        AppConfig l1, l2;
+        CHECK(parse_args({"-l"}, l1, err) && l1.list_devices);
+        CHECK(parse_args({"--list-devices"}, l2, err) && l2.list_devices);
+
+        // print_cli_help smoke test (captured so test output stays clean)
+        std::ostringstream sink;
+        auto* old_buf = std::cout.rdbuf(sink.rdbuf());
+        print_cli_help("obs-smartcam");
+        std::cout.rdbuf(old_buf);
+        CHECK(sink.str().find("Usage:") != std::string::npos);
+        CHECK(sink.str().find("--frame-size") != std::string::npos);
+    }
+
+    // 2. Module toggles & single-module combinations
+    {
+        std::string err;
+
+        AppConfig c_all_off;
+        CHECK(!parse_args({"--no-emotion", "--no-camera", "--no-reactions"}, c_all_off, err));
+        CHECK(!err.empty());
+
+        AppConfig c_re_enable;
+        CHECK(parse_args({"--no-emotion", "--emotion", "--no-camera", "--camera",
+                          "--no-reactions", "--reactions", "--no-auto-frame", "--auto-frame"},
+                         c_re_enable, err));
+        CHECK(c_re_enable.enable_emotion && c_re_enable.enable_camera &&
+              c_re_enable.enable_reactions && c_re_enable.framing.enabled);
+
+        AppConfig c_emo_only;
+        CHECK(parse_args({"--no-camera", "--no-reactions"}, c_emo_only, err));
+        CHECK(c_emo_only.enable_emotion && !c_emo_only.enable_camera && !c_emo_only.enable_reactions);
+
+        AppConfig c_cam_only;
+        CHECK(parse_args({"--no-emotion", "--no-reactions", "--no-auto-frame"}, c_cam_only, err));
+        CHECK(!c_cam_only.enable_emotion && c_cam_only.enable_camera &&
+              !c_cam_only.enable_reactions && !c_cam_only.framing.enabled);
+
+        AppConfig c_react_only;
+        CHECK(parse_args({"--no-emotion", "--no-camera"}, c_react_only, err));
+        CHECK(!c_react_only.enable_emotion && !c_react_only.enable_camera && c_react_only.enable_reactions);
+    }
+
+    // 3. All flag groups & short/long aliases
+    {
+        std::string err;
+        AppConfig cfg;
+        CHECK(parse_args({
+                             "-d", "/dev/video2",
+                             "--image", "sample.jpg",
+                             "--width", "1920",
+                             "--height", "1080",
+                             "--fps", "60",
+                             "--face-model", "scrfd_2.5g",
+                             "--face-size", "640",
+                             "--face-conf", "0.55",
+                             "--frame-aspect", "4:3",
+                             "--frame-size", "960x720",
+                             "--frame-fill", "0.40",
+                             "--frame-headroom", "0.38",
+                             "--frame-min-zoom", "1.2",
+                             "--frame-max-zoom", "3.5",
+                             "--frame-smooth", "0.60",
+                             "--frame-deadzone", "0.08",
+                             "--frame-lost-ms", "1500",
+                             "--jpeg-quality", "92",
+                             "--reaction-hold-ms", "900",
+                             "--reaction-cooldown-ms", "2500",
+                             "--hand-conf", "0.50",
+                             "--hand-skip", "2",
+                             "-m", "mbf_va_mtl",
+                             "-t", "0.72",
+                             "--hysteresis", "0.12",
+                             "--hold-ms", "1800",
+                             "--smooth", "0.55",
+                             "--calibrate-ms", "3000",
+                             "--neutral-bias", "3.1",
+                             "--out-svg", "/tmp/test.svg",
+                             "--host", "127.0.0.1",
+                             "-p", "9090",
+                             "--models-dir", "/opt/models",
+                             "--cpu",
+                             "--threads", "4",
+                             "--max-frames", "120",
+                             "-q",
+                         },
+                         cfg, err));
+
+        CHECK(cfg.device == "/dev/video2");
+        CHECK(cfg.image_path == "sample.jpg");
+        CHECK(cfg.width == 1920 && cfg.height == 1080 && cfg.fps == 60);
+        CHECK(cfg.face_model == "scrfd_2.5g_kps" && cfg.face_model_kind == FaceModelKind::Scrfd2_5gKps);
+        CHECK(cfg.face_input_size == 640 && std::abs(cfg.face_conf - 0.55f) < 1e-5f);
+        CHECK(std::abs(cfg.framing.target_aspect - (4.0f / 3.0f)) < 1e-4f);
+        CHECK(cfg.req_frame_width == 960 && cfg.req_frame_height == 720);
+        CHECK(std::abs(cfg.framing.face_fill - 0.40f) < 1e-5f);
+        CHECK(std::abs(cfg.framing.headroom - 0.38f) < 1e-5f);
+        CHECK(std::abs(cfg.framing.min_zoom - 1.2f) < 1e-5f);
+        CHECK(std::abs(cfg.framing.max_zoom - 3.5f) < 1e-5f);
+        CHECK(std::abs(cfg.framing.smooth_tau_sec - 0.60f) < 1e-5f);
+        CHECK(std::abs(cfg.framing.deadzone - 0.08f) < 1e-5f);
+        CHECK(cfg.framing.lost_hold_ms == 1500 && cfg.jpeg_quality == 92);
+        CHECK(cfg.reactions.hold_ms == 900 && cfg.reactions.cooldown_ms == 2500);
+        CHECK(std::abs(cfg.hand_conf - 0.50f) < 1e-5f && cfg.hand_skip == 2);
+        CHECK(cfg.emotion_model == "mbf_va_mtl" && cfg.emotion_model_kind == EmotionModelKind::MbfVaMtl);
+        CHECK(std::abs(cfg.trigger.threshold - 0.72f) < 1e-5f);
+        CHECK(std::abs(cfg.trigger.hysteresis - 0.12f) < 1e-5f);
+        CHECK(cfg.trigger.hold_ms == 1800 && std::abs(cfg.trigger.smooth_alpha - 0.55f) < 1e-5f);
+        CHECK(cfg.calibrate && cfg.calibrate_ms == 3000);
+        CHECK(std::abs(cfg.neutral_bias - 3.1f) < 1e-5f);
+        CHECK(cfg.out_svg == "/tmp/test.svg");
+        CHECK(cfg.host == "127.0.0.1" && cfg.port == 9090);
+        CHECK(cfg.models_dir == "/opt/models");
+        CHECK(!cfg.use_vulkan && cfg.threads == 4 && cfg.max_frames == 120 && cfg.quiet);
+
+        // Long aliases for short flags & face/emotion model aliases
+        AppConfig a2;
+        CHECK(parse_args({"--device", "1", "--model", "enet_b0_8_best_vgaf",
+                          "--threshold", "0.60", "--port", "8888", "--quiet",
+                          "--calibrate", "--face-model", "scrfd_10g"},
+                         a2, err));
+        CHECK(a2.device == "1" && a2.emotion_model_kind == EmotionModelKind::EnetB0BestVgaf &&
+              a2.port == 8888 && a2.quiet && a2.calibrate &&
+              a2.face_model == "scrfd_10g_kps" && a2.face_model_kind == FaceModelKind::Scrfd10gKps);
+
+        AppConfig a3;
+        CHECK(parse_args({"--face-model", "retinaface_320"}, a3, err));
+        CHECK(a3.face_model == "RetinaFace_mobile320" && a3.face_model_kind == FaceModelKind::RetinaFace320);
+
+        AppConfig a4;
+        CHECK(parse_args({"--face-model", "RetinaFace_mobile320"}, a4, err));
+        CHECK(a4.face_model == "RetinaFace_mobile320" && a4.face_model_kind == FaceModelKind::RetinaFace320);
+
+        AppConfig bad_fm, bad_em, bad_opt;
+        CHECK(!parse_args({"--face-model", "yolo_face"}, bad_fm, err));
+        CHECK(!parse_args({"--model", "resnet99"}, bad_em, err));
+        CHECK(!parse_args({"--does-not-exist"}, bad_opt, err));
+    }
+
+    // 4. --frame-size aspect derivation vs explicit --frame-aspect precedence
+    {
+        std::string err;
+
+        // Implicit aspect derived from --frame-size when --frame-aspect is auto
+        AppConfig sq;
+        CHECK(parse_args({"--frame-size", "720x720"}, sq, err));
+        CHECK(sq.req_frame_width == 720 && sq.req_frame_height == 720);
+        CHECK(std::abs(sq.framing.target_aspect - 1.0f) < 1e-5f);
+
+        AppConfig portrait;
+        CHECK(parse_args({"--frame-size", "720x1280"}, portrait, err));
+        CHECK(std::abs(portrait.framing.target_aspect - (9.0f / 16.0f)) < 1e-4f);
+
+        // Explicit --frame-aspect takes precedence over --frame-size ratio
+        AppConfig explicit_ar;
+        CHECK(parse_args({"--frame-size", "720x720", "--frame-aspect", "16:9"}, explicit_ar, err));
+        CHECK(explicit_ar.req_frame_width == 720 && explicit_ar.req_frame_height == 720);
+        CHECK(std::abs(explicit_ar.framing.target_aspect - (16.0f / 9.0f)) < 1e-4f);
+
+        // Out-of-range derived aspect [0.2, 5.0] rejected
+        AppConfig too_wide, too_tall;
+        CHECK(!parse_args({"--frame-size", "3840x64"}, too_wide, err));
+        CHECK(!parse_args({"--frame-size", "64x1000"}, too_tall, err));
+
+        // Explicit slash and float aspect specs
+        AppConfig slash_ar, float_ar, auto_ar;
+        CHECK(parse_args({"--frame-aspect", "16/9"}, slash_ar, err));
+        CHECK(std::abs(slash_ar.framing.target_aspect - (16.0f / 9.0f)) < 1e-4f);
+        CHECK(parse_args({"--frame-aspect", "1.5"}, float_ar, err));
+        CHECK(std::abs(float_ar.framing.target_aspect - 1.5f) < 1e-5f);
+        CHECK(parse_args({"--frame-aspect", "source"}, auto_ar, err));
+        CHECK(auto_ar.framing.target_aspect == 0.0f);
+    }
+
+    // 5. --emotions combined with --include-neutral in BOTH orders
+    {
+        std::string err;
+
+        AppConfig order1;
+        CHECK(parse_args({"--emotions", "Happiness,Surprise", "--include-neutral"}, order1, err));
+        CHECK(order1.trigger.enabled[4] && order1.trigger.enabled[5] && order1.trigger.enabled[7]);
+        CHECK(!order1.trigger.enabled[0] && !order1.trigger.enabled[1] && !order1.trigger.enabled[2] &&
+              !order1.trigger.enabled[3] && !order1.trigger.enabled[6]);
+
+        AppConfig order2;
+        CHECK(parse_args({"--include-neutral", "--emotions", "Happiness,Surprise"}, order2, err));
+        CHECK(order2.trigger.enabled[4] && order2.trigger.enabled[5] && order2.trigger.enabled[7]);
+        CHECK(!order2.trigger.enabled[0] && !order2.trigger.enabled[1] && !order2.trigger.enabled[2] &&
+              !order2.trigger.enabled[3] && !order2.trigger.enabled[6]);
+
+        AppConfig neu_only;
+        CHECK(parse_args({"--include-neutral"}, neu_only, err));
+        for (bool b : neu_only.trigger.enabled) CHECK(b);
+
+        AppConfig all_emo;
+        CHECK(parse_args({"--emotions", "all"}, all_emo, err));
+        for (bool b : all_emo.trigger.enabled) CHECK(b);
+
+        AppConfig bad_emo;
+        CHECK(!parse_args({"--emotions", ""}, bad_emo, err));
+        CHECK(!parse_args({"--emotions", "all,NotReal"}, bad_emo, err));
+    }
+
+    // 6. Strict rejection of trailing garbage, NaN/Inf, out-of-range values, and min_zoom > max_zoom
+    {
+        std::string err;
+        auto expect_fail = [&](std::initializer_list<const char*> args) {
+            AppConfig c;
+            const bool ok = parse_args(args, c, err);
+            CHECK(!ok);
+            CHECK(!err.empty());
+        };
+
+        // Trailing garbage on integer, int64, and float flags
+        expect_fail({"--port", "8787abc"});
+        expect_fail({"--width", "1280px"});
+        expect_fail({"--hold-ms", "1500ms"});
+        expect_fail({"--threshold", "0.65f"});
+        expect_fail({"--frame-smooth", "0.5s"});
+        expect_fail({"--frame-aspect", "16:9extra"});
+        expect_fail({"--frame-size", "1280x720px"});
+
+        // NaN / Inf / -Inf floats
+        expect_fail({"--threshold", "nan"});
+        expect_fail({"--threshold", "NaN"});
+        expect_fail({"--hysteresis", "inf"});
+        expect_fail({"--smooth", "-inf"});
+        expect_fail({"--face-conf", "infinity"});
+        expect_fail({"--hand-conf", "nan"});
+        expect_fail({"--neutral-bias", "inf"});
+        expect_fail({"--frame-fill", "nan"});
+        expect_fail({"--frame-headroom", "inf"});
+        expect_fail({"--frame-min-zoom", "nan"});
+        expect_fail({"--frame-max-zoom", "inf"});
+        expect_fail({"--frame-smooth", "nan"});
+        expect_fail({"--frame-deadzone", "inf"});
+        expect_fail({"--frame-aspect", "nan"});
+        expect_fail({"--frame-aspect", "inf:1"});
+
+        // Out-of-range ports / dimensions / threads / counts / percentages
+        expect_fail({"--port", "0"});
+        expect_fail({"--port", "-1"});
+        expect_fail({"--port", "65536"});
+        expect_fail({"--width", "63"});
+        expect_fail({"--height", "63"});
+        expect_fail({"--fps", "0"});
+        expect_fail({"--threads", "0"});
+        expect_fail({"--threads", "-4"});
+        expect_fail({"--face-size", "63"});
+        expect_fail({"--jpeg-quality", "29"});
+        expect_fail({"--jpeg-quality", "99"});
+        expect_fail({"--hand-skip", "0"});
+        expect_fail({"--max-frames", "-1"});
+        expect_fail({"--face-conf", "-0.01"});
+        expect_fail({"--face-conf", "1.01"});
+        expect_fail({"--hand-conf", "-0.01"});
+        expect_fail({"--hand-conf", "1.01"});
+        expect_fail({"--threshold", "-0.01"});
+        expect_fail({"--threshold", "1.01"});
+        expect_fail({"--hysteresis", "-0.01"});
+        expect_fail({"--hysteresis", "1.01"});
+        expect_fail({"--smooth", "-0.01"});
+        expect_fail({"--smooth", "0.96"});
+        expect_fail({"--hold-ms", "-1"});
+        expect_fail({"--calibrate-ms", "-1"});
+        expect_fail({"--neutral-bias", "-0.01"});
+        expect_fail({"--frame-fill", "0.11"});
+        expect_fail({"--frame-fill", "0.86"});
+        expect_fail({"--frame-headroom", "0.17"});
+        expect_fail({"--frame-headroom", "0.66"});
+        expect_fail({"--frame-min-zoom", "0.99"});
+        expect_fail({"--frame-min-zoom", "6.01"});
+        expect_fail({"--frame-max-zoom", "0.99"});
+        expect_fail({"--frame-max-zoom", "6.01"});
+        expect_fail({"--frame-smooth", "-0.01"});
+        expect_fail({"--frame-deadzone", "-0.01"});
+        expect_fail({"--frame-deadzone", "0.36"});
+        expect_fail({"--frame-lost-ms", "-1"});
+        expect_fail({"--reaction-hold-ms", "-1"});
+        expect_fail({"--reaction-cooldown-ms", "-1"});
+
+        // min_zoom > max_zoom (explicit and implicit against default max_zoom=2.4)
+        expect_fail({"--frame-min-zoom", "3.0", "--frame-max-zoom", "2.0"});
+        expect_fail({"--frame-max-zoom", "1.5", "--frame-min-zoom", "2.0"});
+        expect_fail({"--frame-min-zoom", "3.0"});
+    }
+
+    // 7. Missing values for every value-taking flag
+    {
+        const char* value_flags[] = {
+            "-d", "--device", "--image", "--models-dir", "-m", "--model",
+            "-t", "--threshold", "--hysteresis", "--hold-ms", "--smooth",
+            "--emotions", "--calibrate-ms", "--neutral-bias", "--face-model",
+            "--face-size", "--face-conf", "--frame-aspect", "--frame-size",
+            "--frame-fill", "--frame-headroom", "--frame-min-zoom", "--frame-max-zoom",
+            "--frame-smooth", "--frame-deadzone", "--frame-lost-ms", "--jpeg-quality",
+            "--reaction-hold-ms", "--reaction-cooldown-ms", "--hand-conf", "--hand-skip",
+            "--host", "-p", "--port", "--out-svg", "--width", "--height",
+            "--fps", "--threads", "--max-frames",
+        };
+        std::string err;
+        for (const char* flag : value_flags) {
+            AppConfig c;
+            CHECK(!parse_args({flag}, c, err));
+            CHECK(err.find("Missing value") != std::string::npos);
+        }
+    }
+
+    // 8. Valid zero values and boundary values
+    {
+        std::string err;
+        AppConfig cz;
+        CHECK(parse_args({
+                             "--max-frames", "0",
+                             "--frame-deadzone", "0",
+                             "--frame-smooth", "0",
+                             "--frame-lost-ms", "0",
+                             "--hold-ms", "0",
+                             "--calibrate-ms", "0",
+                             "--neutral-bias", "0",
+                             "--hysteresis", "0",
+                             "--smooth", "0",
+                             "--threshold", "0",
+                             "--face-conf", "0",
+                             "--hand-conf", "0",
+                             "--reaction-hold-ms", "0",
+                             "--reaction-cooldown-ms", "0",
+                         },
+                         cz, err));
+        CHECK(cz.max_frames == 0 && cz.framing.deadzone == 0.0f &&
+              cz.framing.smooth_tau_sec == 0.0f && cz.framing.lost_hold_ms == 0 &&
+              cz.trigger.hold_ms == 0 && cz.calibrate_ms == 0 && cz.neutral_bias == 0.0f &&
+              cz.trigger.hysteresis == 0.0f && cz.trigger.smooth_alpha == 0.0f &&
+              cz.trigger.threshold == 0.0f && cz.face_conf == 0.0f && cz.hand_conf == 0.0f &&
+              cz.reactions.hold_ms == 0 && cz.reactions.cooldown_ms == 0);
+
+        AppConfig cmin;
+        CHECK(parse_args({
+                             "--port", "1",
+                             "--width", "64",
+                             "--height", "64",
+                             "--fps", "1",
+                             "--threads", "1",
+                             "--face-size", "64",
+                             "--jpeg-quality", "30",
+                             "--hand-skip", "1",
+                             "--frame-fill", "0.12",
+                             "--frame-headroom", "0.18",
+                             "--frame-min-zoom", "1.0",
+                             "--frame-max-zoom", "1.0",
+                         },
+                         cmin, err));
+        CHECK(cmin.port == 1 && cmin.width == 64 && cmin.height == 64 && cmin.jpeg_quality == 30);
+
+        AppConfig cmax;
+        CHECK(parse_args({
+                             "--port", "65535",
+                             "--jpeg-quality", "98",
+                             "--smooth", "0.95",
+                             "--threshold", "1.0",
+                             "--hysteresis", "1.0",
+                             "--face-conf", "1.0",
+                             "--hand-conf", "1.0",
+                             "--frame-fill", "0.85",
+                             "--frame-headroom", "0.65",
+                             "--frame-min-zoom", "6.0",
+                             "--frame-max-zoom", "6.0",
+                             "--frame-deadzone", "0.35",
+                         },
+                         cmax, err));
+        CHECK(cmax.port == 65535 && cmax.jpeg_quality == 98 &&
+              std::abs(cmax.framing.min_zoom - 6.0f) < 1e-5f &&
+              std::abs(cmax.framing.max_zoom - 6.0f) < 1e-5f);
+    }
+
+    std::cout << "All AppConfig CLI tests passed!\n";
+    return 0;
+}

@@ -113,13 +113,22 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   let shape = (params.get("shape") || "").toLowerCase();
   if (!SHAPES.includes(shape)) shape = "";
 
+  function parseNum(raw, fallback) {
+    if (raw === null || raw === "") return fallback;
+    const v = parseFloat(raw);
+    return Number.isFinite(v) ? v : fallback;
+  }
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
   const radiusParam = params.get("radius");
   const debugMode = params.get("debug") === "1";
-  const fxSpeed = Math.max(0.05, Math.min(5.0, parseFloat(params.get("speed") || "1.0") || 1.0));
-  const fxWobble = Math.max(0.0, Math.min(0.22, parseFloat(params.get("wobble") || "0.055") || 0.055));
-  const fxIntensity = Math.max(0.2, Math.min(2.5, parseFloat(params.get("intensity") || "1.0") || 1.0));
+  const fxSpeed = clamp(parseNum(params.get("speed"), 1.0), 0.05, 5.0);
+  const fxWobble = clamp(parseNum(params.get("wobble"), 0.055), 0.0, 0.22);
+  const fxIntensity = clamp(parseNum(params.get("intensity"), 1.0), 0.2, 2.5);
   const motionEnabled = params.get("motion") !== "0";
-  const motionGain = Math.max(0.0, Math.min(3.0, parseFloat(params.get("motionGain") || "1.0") || 1.0));
+  const motionGain = clamp(parseNum(params.get("motionGain"), 1.0), 0.0, 3.0);
   const borderParam = params.get("border");
   const blobRadiusParam = params.get("blobRadius");
 
@@ -168,6 +177,27 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     return `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
   }
 
+  const particleGlowCache = new Map();
+  function getParticleGlowSprite(key) {
+    let spr = particleGlowCache.get(key);
+    if (spr) return spr;
+    const pal = PALETTES[key] || PALETTES.fire;
+    const s = 64;
+    const half = s * 0.5;
+    const c = document.createElement("canvas");
+    c.width = s;
+    c.height = s;
+    const g = c.getContext("2d");
+    const grad = g.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, rgba(pal.core, 1.0));
+    grad.addColorStop(0.45, rgba(pal.inner, 0.68));
+    grad.addColorStop(1.0, rgba(pal.outer, 0.0));
+    g.fillStyle = grad;
+    g.fillRect(0, 0, s, s);
+    particleGlowCache.set(key, c);
+    return c;
+  }
+
   function isDynamicShape(s) {
     return s === "fluid" || s === "flame" || s === "fireball";
   }
@@ -179,8 +209,8 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   }
 
   function baseRadiusFor(s) {
-    if (blobRadiusParam) {
-      return Math.max(0.20, Math.min(0.49, parseFloat(blobRadiusParam) || 0.42));
+    if (blobRadiusParam !== null && blobRadiusParam !== "") {
+      return clamp(parseNum(blobRadiusParam, 0.42), 0.20, 0.49);
     }
     if (s === "fluid") return borderEnabledFor(s) ? 0.42 : 0.45;
     return 0.36; // leaves breathing room for rising flame tongues & fireball comet tails
@@ -199,44 +229,45 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   if (containMode) cam.classList.add("contain");
   if (mirrorMode) cam.classList.add("mirror");
 
+  let cw = 0, ch = 0, dpr = 1;
+  function resizeFx() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const needFx = isDynamicShape(shape) && borderEnabledFor(shape);
+    cw = needFx ? Math.max(1, Math.floor(window.innerWidth * dpr)) : 0;
+    ch = needFx ? Math.max(1, Math.floor(window.innerHeight * dpr)) : 0;
+    if (fxBack.width !== cw || fxBack.height !== ch) {
+      fxBack.width = cw;
+      fxBack.height = ch;
+    }
+    if (fxFront.width !== cw || fxFront.height !== ch) {
+      fxFront.width = cw;
+      fxFront.height = ch;
+    }
+  }
+
   function applyStaticShapeStyles() {
     stage.classList.toggle("shape-circle", shape === "circle");
     if (!isDynamicShape(shape)) {
       stage.style.clipPath = "";
       fxBack.style.display = "none";
       fxFront.style.display = "none";
-      backCtx.clearRect(0, 0, fxBack.width, fxBack.height);
-      frontCtx.clearRect(0, 0, fxFront.width, fxFront.height);
     } else {
       const showFx = borderEnabledFor(shape);
       fxBack.style.display = showFx ? "block" : "none";
       fxFront.style.display = showFx ? "block" : "none";
     }
+    resizeFx();
     if (shape === "rounded") {
-      const px = Math.max(0, parseFloat(radiusParam || "24") || 24);
+      const px = Math.max(0, parseNum(radiusParam, 24));
       stage.style.borderRadius = px + "px";
-    } else if (!shape && radiusParam) {
-      const px = Math.max(0, parseFloat(radiusParam) || 0);
+    } else if (!shape && radiusParam !== null && radiusParam !== "") {
+      const px = Math.max(0, parseNum(radiusParam, 0));
       stage.style.borderRadius = px > 0 ? (px + "px") : "";
     } else {
       stage.style.borderRadius = "";
     }
   }
   applyStaticShapeStyles();
-
-  let cw = 0, ch = 0, dpr = 1;
-  function resizeFx() {
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    cw = Math.max(1, Math.floor(window.innerWidth * dpr));
-    ch = Math.max(1, Math.floor(window.innerHeight * dpr));
-    if (fxBack.width !== cw || fxBack.height !== ch) {
-      fxBack.width = cw;
-      fxBack.height = ch;
-      fxFront.width = cw;
-      fxFront.height = ch;
-    }
-  }
-  resizeFx();
   window.addEventListener("resize", resizeFx);
 
   if (debugMode) {
@@ -433,26 +464,31 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     c.restore();
   }
 
-  function updateAndDrawParticles(c, pts, r0, dt, t, act, pal) {
-    const baseRate = shape === "fluid" ? (5 + act * 24) : (24 + act * 68 + phys.surge * 85);
-    const toSpawn = Math.floor(baseRate * dt) + (Math.random() < (baseRate * dt) % 1 ? 1 : 0);
+  function updateAndDrawParticles(c, pts, r0, dt, t, act, pal, canSpawn = true) {
+    if (canSpawn) {
+      const baseRate = shape === "fluid" ? (5 + act * 24) : (24 + act * 68 + phys.surge * 85);
+      const toSpawn = Math.floor(baseRate * dt) + (Math.random() < (baseRate * dt) % 1 ? 1 : 0);
 
-    for (let s = 0; s < toSpawn; s++) {
-      const p = pts[Math.floor(Math.random() * pts.length)];
-      const nx = Math.cos(p.theta);
-      const ny = Math.sin(p.theta);
-      if (shape === "flame" && ny > 0.45 && Math.random() < 0.72) continue;
+      for (let s = 0; s < toSpawn; s++) {
+        const p = pts[Math.floor(Math.random() * pts.length)];
+        const nx = Math.cos(p.theta);
+        const ny = Math.sin(p.theta);
+        if (shape === "flame" && ny > 0.45 && Math.random() < 0.72) continue;
 
-      const outSpd = r0 * (0.26 + Math.random() * 0.52 + act * 0.72 + phys.surge * 0.65);
-      const windVx = -phys.vx * r0 * (1.15 + Math.random() * 0.85);
-      const windVy = (shape === "flame" ? -r0 * (0.82 + Math.random() * 0.68) : -r0 * 0.24) - phys.vy * r0 * 1.05;
-      const vx = nx * outSpd * (shape === "fireball" ? 0.9 : 0.45) + windVx;
-      const vy = ny * outSpd * (shape === "fireball" ? 0.9 : 0.45) + windVy;
-      const sz = (shape === "fluid" ? (2.0 + Math.random() * 3.2) : (1.8 + Math.random() * 4.0)) * dpr * (0.8 + 0.4 * fxIntensity);
-      const life = 0.4 + Math.random() * (shape === "fluid" ? 0.52 : 0.74);
-      spawnParticle(p.x, p.y, vx, vy, sz, life, shape === "fluid" ? "drop" : "ember");
+        const outSpd = r0 * (0.26 + Math.random() * 0.52 + act * 0.72 + phys.surge * 0.65);
+        const windVx = -phys.vx * r0 * (1.15 + Math.random() * 0.85);
+        const windVy = (shape === "flame" ? -r0 * (0.82 + Math.random() * 0.68) : -r0 * 0.24) - phys.vy * r0 * 1.05;
+        const vx = nx * outSpd * (shape === "fireball" ? 0.9 : 0.45) + windVx;
+        const vy = ny * outSpd * (shape === "fireball" ? 0.9 : 0.45) + windVy;
+        const sz = (shape === "fluid" ? (2.0 + Math.random() * 3.2) : (1.8 + Math.random() * 4.0)) * dpr * (0.8 + 0.4 * fxIntensity);
+        const life = 0.4 + Math.random() * (shape === "fluid" ? 0.52 : 0.74);
+        spawnParticle(p.x, p.y, vx, vy, sz, life, shape === "fluid" ? "drop" : "ember");
+      }
     }
 
+    if (particles.length === 0) return;
+
+    const glowSprite = getParticleGlowSprite(paletteKey);
     c.save();
     c.globalCompositeOperation = "lighter";
     for (let i = particles.length - 1; i >= 0; i--) {
@@ -474,6 +510,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       const tailX = pt.x - pt.vx * 0.032;
       const tailY = pt.y - pt.vy * 0.032;
 
+      c.globalAlpha = 1.0;
       c.strokeStyle = rgba(k < 0.35 ? pal.core : (k < 0.7 ? pal.inner : pal.mid), alpha * 0.9);
       c.lineWidth = rad * 0.95;
       c.lineCap = "round";
@@ -482,14 +519,9 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       c.lineTo(pt.x, pt.y);
       c.stroke();
 
-      const g = c.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, rad * 2.3);
-      g.addColorStop(0.0, rgba(pal.core, alpha));
-      g.addColorStop(0.45, rgba(pal.inner, alpha * 0.68));
-      g.addColorStop(1.0, rgba(pal.outer, 0));
-      c.fillStyle = g;
-      c.beginPath();
-      c.arc(pt.x, pt.y, rad * 2.3, 0, Math.PI * 2);
-      c.fill();
+      const gr = rad * 2.3;
+      c.globalAlpha = alpha;
+      c.drawImage(glowSprite, pt.x - gr, pt.y - gr, gr * 2, gr * 2);
     }
     c.restore();
   }
@@ -600,7 +632,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       }
       frontCtx.restore();
 
-      updateAndDrawParticles(frontCtx, canvasPts, r0, dt, fxPhase, act, pal);
+      updateAndDrawParticles(frontCtx, canvasPts, r0, dt, fxPhase, act, pal, true);
     }
 
     if (!document.hidden && !destroyed && isDynamicShape(shape)) {
@@ -662,15 +694,22 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     }
   }
 
+  function resetMotionInput() {
+    phys.rawVx = 0;
+    phys.rawVy = 0;
+    phys.rawEnergy = 0;
+    phys.prevFaceValid = false;
+  }
+
   function applyFraming(st) {
     if (!st || typeof st !== "object") return;
 
     if (motionEnabled) {
       if (st.motion && typeof st.motion.energy === "number") {
         const signX = mirrorMode ? -1 : 1;
-        phys.rawVx = (st.motion.vx || 0) * signX * motionGain;
-        phys.rawVy = (st.motion.vy || 0) * motionGain;
-        phys.rawEnergy = Math.min(1.2, (st.motion.energy || 0) * motionGain);
+        phys.rawVx = clamp((st.motion.vx || 0) * signX * motionGain, -1.5, 1.5);
+        phys.rawVy = clamp((st.motion.vy || 0) * motionGain, -1.5, 1.5);
+        phys.rawEnergy = clamp((st.motion.energy || 0) * motionGain, 0.0, 1.2);
       } else if (st.face && st.face.valid) {
         const now = st.ts || performance.now();
         if (phys.prevFaceValid && now > phys.prevFaceTs) {
@@ -678,9 +717,9 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
           const signX = mirrorMode ? -1 : 1;
           const rvx = Math.tanh(((st.face.x - phys.prevFaceX) / dt) * 1.4) * signX;
           const rvy = Math.tanh(((st.face.y - phys.prevFaceY) / dt) * 1.4);
-          phys.rawVx = rvx * motionGain;
-          phys.rawVy = rvy * motionGain;
-          phys.rawEnergy = Math.min(1.2, Math.hypot(rvx, rvy) * motionGain);
+          phys.rawVx = clamp(rvx * motionGain, -1.5, 1.5);
+          phys.rawVy = clamp(rvy * motionGain, -1.5, 1.5);
+          phys.rawEnergy = clamp(Math.hypot(rvx, rvy) * motionGain, 0.0, 1.2);
         }
         phys.prevFaceValid = true;
         phys.prevFaceX = st.face.x;
@@ -714,6 +753,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       es.close();
       es = null;
     }
+    resetMotionInput();
   }
 
   function connectSse() {
@@ -724,17 +764,22 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     const src = new EventSource("/api/framing/events");
     es = src;
     src.onopen = () => {
-      if (myGen !== connGen || destroyed) { src.close(); return; }
+      if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       sseDelayMs = 500;
     };
     src.onmessage = (ev) => {
-      if (myGen !== connGen || destroyed) return;
+      if (myGen !== connGen || destroyed || es !== src) return;
       try { applyFraming(JSON.parse(ev.data)); } catch {}
     };
     src.onerror = () => {
-      if (myGen !== connGen || destroyed) return;
+      if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
-      if (es === src) es = null;
+      es = null;
+      resetMotionInput();
+      if (sseRetryTimer !== null) {
+        clearTimeout(sseRetryTimer);
+        sseRetryTimer = null;
+      }
       const delay = sseDelayMs;
       sseDelayMs = Math.min(5000, sseDelayMs * 2);
       sseRetryTimer = setTimeout(() => { sseRetryTimer = null; connectSse(); }, delay);
@@ -745,6 +790,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     if (document.hidden) {
       stopStream();
       stopDynamicMask();
+      particles.length = 0;
       disconnectSse();
     } else {
       startStream();
@@ -764,6 +810,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       cam.classList.toggle("mirror", mirrorMode);
     } else if (e.key === "s" || e.key === "S") {
       shape = SHAPES[(SHAPES.indexOf(shape) + 1) % SHAPES.length];
+      particles.length = 0;
       applyStaticShapeStyles();
       if (isDynamicShape(shape)) {
         startDynamicMask();

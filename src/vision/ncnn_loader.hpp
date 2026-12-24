@@ -1,0 +1,394 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "datareader.h"
+#include "net.h"
+#if NCNN_VULKAN
+#include "command.h"
+#include "gpu.h"
+#endif
+
+namespace ofe {
+
+constexpr size_t kMaxNcnnParamMemBytes = 4 * 1024 * 1024; // 4 MiB safety ceiling for in-memory .param text
+
+struct NcnnBackendConfig {
+    bool use_vulkan = false;
+    int gpu_index = -1;
+    int cpu_threads = 1;
+    std::string gpu_name;
+};
+
+inline int clamp_ncnn_threads(int cpu_threads) {
+    return std::clamp(cpu_threads, 1, 64);
+}
+
+// Resolve Vulkan vs CPU configuration.
+// Picks ncnn's default GPU index and rejects software/CPU Vulkan devices (type() == 3, e.g. llvmpipe).
+inline NcnnBackendConfig resolve_ncnn_backend(bool request_vulkan, int cpu_threads) {
+    NcnnBackendConfig cfg;
+    cfg.cpu_threads = clamp_ncnn_threads(cpu_threads);
+#if NCNN_VULKAN
+    if (request_vulkan) {
+        const int gpu_count = ncnn::get_gpu_count();
+        if (gpu_count > 0) {
+            const int gpu_idx = ncnn::get_default_gpu_index();
+            if (gpu_idx >= 0 && gpu_idx < gpu_count &&
+                ncnn::get_gpu_info(gpu_idx).type() != 3) {
+                cfg.use_vulkan = true;
+                cfg.gpu_index = gpu_idx;
+                const char* dev_name = ncnn::get_gpu_info(gpu_idx).device_name();
+                if (dev_name && dev_name[0] != '\0') {
+                    cfg.gpu_name = dev_name;
+                }
+            }
+        }
+    }
+#else
+    (void)request_vulkan;
+#endif
+    return cfg;
+}
+
+inline void apply_ncnn_options(ncnn::Net& net, const NcnnBackendConfig& cfg) {
+    net.clear();
+    net.opt = ncnn::Option();
+    net.opt.use_vulkan_compute = cfg.use_vulkan;
+#if NCNN_VULKAN
+    if (cfg.use_vulkan && cfg.gpu_index >= 0) {
+        net.opt.vulkan_device_index = cfg.gpu_index;
+    }
+#endif
+    net.opt.use_fp16_packed = true;
+    net.opt.use_fp16_storage = true;
+    net.opt.use_fp16_arithmetic = false;
+    net.opt.use_winograd_convolution = true;
+    net.opt.use_sgemm_convolution = true;
+    net.opt.num_threads = cfg.cpu_threads;
+}
+
+// Derive a human-readable backend label from the actually loaded ncnn::Net options.
+inline std::string format_ncnn_backend_label(const std::string& prefix, const ncnn::Net& net) {
+#if NCNN_VULKAN
+    if (net.opt.use_vulkan_compute) {
+        std::string dev_name;
+        const int gpu_count = ncnn::get_gpu_count();
+        const int idx = net.opt.vulkan_device_index;
+        if (idx >= 0 && idx < gpu_count) {
+            const char* raw = ncnn::get_gpu_info(idx).device_name();
+            if (raw && raw[0] != '\0') {
+                dev_name = raw;
+            }
+        }
+        if (!dev_name.empty()) {
+            return prefix + " (Vulkan GPU: " + dev_name + ")";
+        }
+        return prefix + " (Vulkan GPU)";
+    }
+#endif
+    return prefix + " (ncnn CPU " + std::to_string(net.opt.num_threads) + "T)";
+}
+
+// Validate memory buffer preconditions before passing to ncnn::DataReaderFromMemory:
+// - param_mem must be non-null, non-empty, and NUL-terminated within kMaxNcnnParamMemBytes
+// - bin_mem must be non-null, non-empty, and 4-byte aligned (ncnn zero-copy weight reference)
+inline bool validate_ncnn_memory_buffers(const char* param_mem,
+                                         const unsigned char* bin_mem,
+                                         size_t bin_size,
+                                         size_t& out_param_len,
+                                         const char* label,
+                                         std::string& err) {
+    if (!param_mem || !bin_mem || bin_size == 0) {
+        err = std::string("Invalid embedded ") + label + " memory buffer";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(bin_mem) % 4) != 0) {
+        err = std::string("Embedded ") + label + " weight buffer must be 4-byte aligned";
+        return false;
+    }
+    const size_t param_len = ::strnlen(param_mem, kMaxNcnnParamMemBytes);
+    if (param_len == 0 || param_len >= kMaxNcnnParamMemBytes) {
+        err = std::string("Embedded ") + label + " param buffer is empty or exceeds size limit";
+        return false;
+    }
+    out_param_len = param_len;
+    return true;
+}
+
+inline bool load_ncnn_net_files(ncnn::Net& net,
+                                const std::string& param_path,
+                                const std::string& bin_path,
+                                const char* label,
+                                std::string& err) {
+    if (net.load_param(param_path.c_str()) != 0) {
+        err = std::string("Failed to load ") + label + " param: " + param_path;
+        net.clear();
+        return false;
+    }
+    if (net.load_model(bin_path.c_str()) != 0) {
+        err = std::string("Failed to load ") + label + " bin: " + bin_path;
+        net.clear();
+        return false;
+    }
+    return true;
+}
+
+inline bool load_ncnn_net_memory(ncnn::Net& net,
+                                 const char* param_mem,
+                                 size_t param_len,
+                                 const unsigned char* bin_mem,
+                                 size_t bin_size,
+                                 const char* label,
+                                 std::string& err) {
+    const unsigned char* param_cursor = reinterpret_cast<const unsigned char*>(param_mem);
+    ncnn::DataReaderFromMemory param_dr(param_cursor, param_len);
+    if (net.load_param(param_dr) != 0) {
+        err = std::string("Failed to load embedded ") + label + " param";
+        net.clear();
+        return false;
+    }
+    const unsigned char* bin_cursor = bin_mem;
+    ncnn::DataReaderFromMemory bin_dr(bin_cursor, bin_size);
+    if (net.load_model(bin_dr) != 0 || bin_cursor == bin_mem) {
+        err = std::string("Failed to load embedded ") + label + " weights";
+        net.clear();
+        return false;
+    }
+    return true;
+}
+
+// Attempt loading using resolved backend; if Vulkan loading fails, clear all nets and retry once on CPU.
+// On final failure, clear all nets before returning false.
+template <typename AttemptFn, typename ClearAllFn>
+inline bool load_ncnn_with_fallback(bool request_vulkan,
+                                    int cpu_threads,
+                                    AttemptFn&& attempt_load,
+                                    ClearAllFn&& clear_all,
+                                    std::string& err) {
+    const NcnnBackendConfig cfg = resolve_ncnn_backend(request_vulkan, cpu_threads);
+    if (attempt_load(cfg, err)) {
+        return true;
+    }
+    if (cfg.use_vulkan) {
+        clear_all();
+        NcnnBackendConfig cpu_cfg;
+        cpu_cfg.use_vulkan = false;
+        cpu_cfg.gpu_index = -1;
+        cpu_cfg.cpu_threads = cfg.cpu_threads;
+        std::string cpu_err;
+        if (attempt_load(cpu_cfg, cpu_err)) {
+            err.clear();
+            return true;
+        }
+        err = cpu_err;
+    }
+    clear_all();
+    return false;
+}
+
+struct NcnnOutputSlot {
+    const char* name = nullptr;
+    ncnn::Mat* dst = nullptr;
+    bool required = true;
+};
+
+#if NCNN_VULKAN
+struct VkAllocatorsGuard {
+    const ncnn::VulkanDevice* vkdev = nullptr;
+    ncnn::VkAllocator* blob = nullptr;
+    ncnn::VkAllocator* staging = nullptr;
+
+    explicit VkAllocatorsGuard(const ncnn::VulkanDevice* dev) : vkdev(dev) {
+        if (vkdev) {
+            blob = vkdev->acquire_blob_allocator();
+            staging = vkdev->acquire_staging_allocator();
+        }
+    }
+    ~VkAllocatorsGuard() {
+        if (vkdev) {
+            if (blob) vkdev->reclaim_blob_allocator(blob);
+            if (staging) vkdev->reclaim_staging_allocator(staging);
+        }
+    }
+
+    VkAllocatorsGuard(const VkAllocatorsGuard&) = delete;
+    VkAllocatorsGuard& operator=(const VkAllocatorsGuard&) = delete;
+};
+#endif
+
+// Extract one or more output blobs from an ncnn::Net.
+// When Vulkan compute is active, batches all extractions and downloads into a single
+// ncnn::VkCompute submission (one submit_and_wait() instead of N round-trips).
+inline bool extract_ncnn_outputs(const ncnn::Net& net,
+                                 const char* input_name,
+                                 const ncnn::Mat& in,
+                                 const NcnnOutputSlot* slots,
+                                 size_t count) {
+    if (!input_name || in.empty() || !slots || count == 0) {
+        return false;
+    }
+
+#if NCNN_VULKAN
+    if (net.opt.use_vulkan_compute && net.vulkan_device() != nullptr) {
+        const ncnn::VulkanDevice* vkdev = net.vulkan_device();
+        // Declare allocators first so GPU Mats, VkCompute, and Extractor are destroyed before reclaim.
+        VkAllocatorsGuard allocs(vkdev);
+        if (!allocs.blob || !allocs.staging) {
+            return false;
+        }
+
+        ncnn::Extractor ex = net.create_extractor();
+        ex.set_blob_vkallocator(allocs.blob);
+        ex.set_workspace_vkallocator(allocs.blob);
+        ex.set_staging_vkallocator(allocs.staging);
+
+        if (ex.input(input_name, in) != 0) {
+            return false;
+        }
+
+        ncnn::VkCompute cmd(vkdev);
+        ncnn::Option opt_dl = net.opt;
+        opt_dl.blob_vkallocator = allocs.blob;
+        opt_dl.workspace_vkallocator = allocs.blob;
+        opt_dl.staging_vkallocator = allocs.staging;
+        opt_dl.use_packing_layout = false;
+
+        std::vector<ncnn::VkMat> gpu_outs(count);
+        std::vector<bool> extract_ok(count, false);
+        std::vector<bool> downloaded_from_gpu(count, false);
+        bool has_gpu_download = false;
+
+        for (size_t i = 0; i < count; ++i) {
+            if (!slots[i].name || !slots[i].dst) {
+                if (slots[i].required) return false;
+                continue;
+            }
+            const int ret = ex.extract(slots[i].name, gpu_outs[i], cmd);
+            if (ret != 0) {
+                if (slots[i].required) return false;
+                continue;
+            }
+            extract_ok[i] = true;
+            if (!gpu_outs[i].empty()) {
+                cmd.record_download(gpu_outs[i], *slots[i].dst, opt_dl);
+                downloaded_from_gpu[i] = true;
+                has_gpu_download = true;
+            }
+        }
+
+        if (has_gpu_download || cmd.pending_dispatch_total() > 0) {
+            if (cmd.submit_and_wait() != 0) {
+                return false;
+            }
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            if (!extract_ok[i]) continue;
+            if (!downloaded_from_gpu[i]) {
+                // Producer layer ran on CPU and already populated host blob_mats.
+                if (ex.extract(slots[i].name, *slots[i].dst) != 0 && slots[i].required) {
+                    return false;
+                }
+            } else if (!slots[i].dst->empty() && slots[i].dst->elempack != 1) {
+                ncnn::Mat unpacked;
+                ncnn::convert_packing(*slots[i].dst, unpacked, 1, opt_dl);
+                *slots[i].dst = unpacked;
+            }
+        }
+        return true;
+    }
+#endif
+
+    ncnn::Extractor ex = net.create_extractor();
+    if (ex.input(input_name, in) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!slots[i].name || !slots[i].dst) {
+            if (slots[i].required) return false;
+            continue;
+        }
+        if (ex.extract(slots[i].name, *slots[i].dst) != 0 && slots[i].required) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Safe wrapper around ncnn::Mat::from_pixels_roi_resize for 3-channel RGB/BGR inputs.
+// ncnn::resize_bilinear_c3 indexes (srcw - 2) and (srch - 2) whenever srcw != dst_w or
+// srch != dst_h, which reads before `src` when roiw < 2 or roih < 2.
+// For 1px-wide or 1px-tall ROIs, replicate edge pixels into a >=2x2 buffer first.
+inline ncnn::Mat ncnn_from_pixels_roi_resize_c3(const uint8_t* rgb,
+                                                int pixel_type,
+                                                int frame_w,
+                                                int frame_h,
+                                                int roix,
+                                                int roiy,
+                                                int roiw,
+                                                int roih,
+                                                int dst_w,
+                                                int dst_h) {
+    if (!rgb || frame_w <= 0 || frame_h <= 0 ||
+        roix < 0 || roiy < 0 || roiw <= 0 || roih <= 0 ||
+        roix > frame_w - roiw || roiy > frame_h - roih ||
+        dst_w <= 0 || dst_h <= 0 ||
+        frame_w > std::numeric_limits<int>::max() / 3) {
+        return {};
+    }
+
+    const int stride = frame_w * 3;
+    if (roiw >= 2 && roih >= 2) {
+        if (roix == 0 && roiy == 0 && roiw == frame_w && roih == frame_h) {
+            return ncnn::Mat::from_pixels_resize(rgb, pixel_type, frame_w, frame_h, dst_w, dst_h);
+        }
+        if (static_cast<int64_t>(roiy) * stride + static_cast<int64_t>(roix) * 3 <=
+            std::numeric_limits<int>::max()) {
+            return ncnn::Mat::from_pixels_roi_resize(
+                rgb, pixel_type, frame_w, frame_h, stride,
+                roix, roiy, roiw, roih, dst_w, dst_h);
+        }
+    }
+
+    if (roiw == dst_w && roih == dst_h) {
+        const size_t offset = static_cast<size_t>(roiy) * static_cast<size_t>(stride) +
+                              static_cast<size_t>(roix) * 3;
+        return ncnn::Mat::from_pixels(rgb + offset, pixel_type, roiw, roih, stride);
+    }
+
+    const int pad_w = std::max(roiw, 2);
+    const int pad_h = std::max(roih, 2);
+    std::vector<uint8_t> padded(static_cast<size_t>(pad_w) * static_cast<size_t>(pad_h) * 3);
+    for (int y = 0; y < pad_h; ++y) {
+        const int sy = roiy + std::min(y, roih - 1);
+        const uint8_t* src_row = rgb + static_cast<size_t>(sy) * static_cast<size_t>(stride);
+        uint8_t* dst_row = padded.data() + static_cast<size_t>(y) * static_cast<size_t>(pad_w) * 3;
+        for (int x = 0; x < pad_w; ++x) {
+            const int sx = roix + std::min(x, roiw - 1);
+            const uint8_t* sp = src_row + static_cast<size_t>(sx) * 3;
+            uint8_t* dp = dst_row + static_cast<size_t>(x) * 3;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+        }
+    }
+    return ncnn::Mat::from_pixels_resize(padded.data(), pixel_type, pad_w, pad_h, dst_w, dst_h);
+}
+
+inline ncnn::Mat ncnn_from_pixels_resize_c3(const uint8_t* rgb,
+                                            int pixel_type,
+                                            int width,
+                                            int height,
+                                            int dst_w,
+                                            int dst_h) {
+    return ncnn_from_pixels_roi_resize_c3(rgb, pixel_type, width, height, 0, 0, width, height, dst_w, dst_h);
+}
+
+} // namespace ofe

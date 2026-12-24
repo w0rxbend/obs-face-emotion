@@ -1,0 +1,159 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace ofe {
+
+struct FrameMotionSample {
+    float energy = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+};
+
+// Lightweight 32x18 grid frame-motion meter (detects hand waves, body movement, nods
+// in <0.05 ms/frame to drive reactive fluid/flame/fireball masks even when face is still).
+class FrameMotionMeter {
+public:
+    static constexpr int kGW = 32;
+    static constexpr int kGH = 18;
+
+    void reset() {
+        prev_.fill(0.0f);
+        initialized_ = false;
+        last_w_ = 0;
+        last_h_ = 0;
+        smooth_energy_ = 0.0f;
+        prev_cx_ = 0.5f;
+        prev_cy_ = 0.5f;
+        has_centroid_ = false;
+        smooth_vx_ = 0.0f;
+        smooth_vy_ = 0.0f;
+        last_ms_ = 0;
+    }
+
+    FrameMotionSample update(const uint8_t* rgb, int w, int h, int64_t now_ms) {
+        if (!rgb || w < kGW || h < kGH) {
+            return FrameMotionSample{};
+        }
+
+        if (initialized_ && (w != last_w_ || h != last_h_)) {
+            reset();
+        }
+
+        const bool was_initialized = initialized_;
+        const double raw_dt = was_initialized
+                                  ? (static_cast<double>(now_ms - last_ms_) * 0.001)
+                                  : 0.0;
+
+        float diff_sum = 0.0f;
+        float cx_num = 0.0f;
+        float cy_num = 0.0f;
+        float w_sum = 0.0f;
+        for (int gy = 0; gy < kGH; ++gy) {
+            const int sy = (gy * h + h / 2) / kGH;
+            const uint8_t* row = rgb + static_cast<size_t>(sy) * static_cast<size_t>(w) * 3;
+            for (int gx = 0; gx < kGW; ++gx) {
+                const int sx = (gx * w + w / 2) / kGW;
+                const uint8_t* p = row + static_cast<size_t>(sx) * 3;
+                const float luma = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) * (1.0f / 255.0f);
+                const int idx = gy * kGW + gx;
+                if (was_initialized) {
+                    const float d = std::abs(luma - prev_[idx]);
+                    // Gate out low-level webcam sensor noise
+                    const float gated = std::max(0.0f, d - 0.038f);
+                    diff_sum += gated;
+                    if (gated > 0.0f) {
+                        cx_num += (static_cast<float>(gx) + 0.5f) / static_cast<float>(kGW) * gated;
+                        cy_num += (static_cast<float>(gy) + 0.5f) / static_cast<float>(kGH) * gated;
+                        w_sum += gated;
+                    }
+                }
+                prev_[idx] = luma;
+            }
+        }
+
+        initialized_ = true;
+        last_w_ = w;
+        last_h_ = h;
+        last_ms_ = now_ms;
+
+        if (!was_initialized) {
+            return FrameMotionSample{};
+        }
+
+        if (raw_dt <= 0.0) {
+            // Duplicate or non-monotonic timestamp: clear centroid to avoid velocity spikes.
+            has_centroid_ = false;
+            return current_sample();
+        }
+
+        if (raw_dt > 0.35) {
+            // Large gap / stall: clear centroid and decay smoothly without emitting spikes.
+            has_centroid_ = false;
+            const float decay_dt = std::clamp(static_cast<float>(raw_dt), 0.0f, 5.0f);
+            smooth_energy_ *= std::exp(-decay_dt / 0.26f);
+            const float dec = std::exp(-decay_dt / 0.20f);
+            smooth_vx_ *= dec;
+            smooth_vy_ *= dec;
+            return current_sample();
+        }
+
+        const float dt = static_cast<float>(raw_dt);
+        const float mean_diff = diff_sum / static_cast<float>(kGW * kGH);
+        const float raw_e = std::clamp(std::tanh(mean_diff * 24.0f), 0.0f, 1.0f);
+        const float a_e = 1.0f - std::exp(-dt / (raw_e > smooth_energy_ ? 0.055f : 0.26f));
+        smooth_energy_ += (raw_e - smooth_energy_) * a_e;
+
+        if (w_sum > 0.15f) {
+            const float cx = cx_num / w_sum;
+            const float cy = cy_num / w_sum;
+            if (has_centroid_ && dt >= 0.004f) {
+                const float rvx = std::tanh(((cx - prev_cx_) / dt) * 0.9f);
+                const float rvy = std::tanh(((cy - prev_cy_) / dt) * 0.9f);
+                const float av = 1.0f - std::exp(-dt / 0.10f);
+                smooth_vx_ += (rvx - smooth_vx_) * av;
+                smooth_vy_ += (rvy - smooth_vy_) * av;
+            }
+            prev_cx_ = cx;
+            prev_cy_ = cy;
+            has_centroid_ = true;
+        } else {
+            const float dec = std::exp(-dt / 0.20f);
+            smooth_vx_ *= dec;
+            smooth_vy_ *= dec;
+            has_centroid_ = false;
+        }
+
+        return current_sample();
+    }
+
+private:
+    FrameMotionSample current_sample() {
+        if (std::abs(smooth_vx_) < 1e-4f) smooth_vx_ = 0.0f;
+        if (std::abs(smooth_vy_) < 1e-4f) smooth_vy_ = 0.0f;
+        if (smooth_energy_ < 1e-4f) smooth_energy_ = 0.0f;
+        return FrameMotionSample{
+            std::clamp(smooth_energy_, 0.0f, 1.0f),
+            std::clamp(smooth_vx_, -1.0f, 1.0f),
+            std::clamp(smooth_vy_, -1.0f, 1.0f),
+        };
+    }
+
+    std::array<float, kGW * kGH> prev_{};
+    bool initialized_ = false;
+    int last_w_ = 0;
+    int last_h_ = 0;
+    float smooth_energy_ = 0.0f;
+    float prev_cx_ = 0.5f;
+    float prev_cy_ = 0.5f;
+    bool has_centroid_ = false;
+    float smooth_vx_ = 0.0f;
+    float smooth_vy_ = 0.0f;
+    int64_t last_ms_ = 0;
+};
+
+} // namespace ofe

@@ -24,6 +24,24 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || err "Required command not found: $1"
 }
 
+validate_version() {
+  ver="$1"
+  label="$2"
+  ok="$(printf '%s\n' "${ver}" | awk 'NR == 1 && /^[vV]?[0-9A-Za-z._-]+$/ && $0 !~ /\.\./ && $0 !~ /^-/ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
+  if [ "${ok}" -ne 1 ]; then
+    err "Invalid ${label}: ${ver}"
+  fi
+}
+
+validate_sha256() {
+  sum="$1"
+  label="$2"
+  ok="$(printf '%s\n' "${sum}" | awk 'NR == 1 && length($0) == 64 && /^[0-9a-f]+$/ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
+  if [ "${ok}" -ne 1 ]; then
+    err "Invalid ${label}: ${sum}"
+  fi
+}
+
 OS="$(uname -s)"
 if [ "${OS}" != "Linux" ]; then
   err "obs-smartcam currently supports Linux (V4L2). Detected OS: ${OS}"
@@ -37,48 +55,83 @@ case "${RAW_ARCH}" in
 esac
 
 need_cmd curl
+need_cmd mktemp
+need_cmd awk
+
+if [ "${VERSION}" != "latest" ]; then
+  validate_version "${VERSION}" "SMARTCAM_VERSION"
+fi
 
 if [ -n "${INSTALL_DIR:-}" ]; then
   TARGET_DIR="${INSTALL_DIR}"
-elif [ "$(id -u)" -eq 0 ]; then
-  TARGET_DIR="/usr/local/bin"
 else
-  TARGET_DIR="${HOME}/.local/bin"
+  USER_ID="$(id -u)"
+  if [ "${USER_ID}" -eq 0 ]; then
+    TARGET_DIR="/usr/local/bin"
+  else
+    if [ -z "${HOME:-}" ]; then
+      err "HOME is unset; set INSTALL_DIR to specify the installation directory"
+    fi
+    TARGET_DIR="${HOME}/.local/bin"
+  fi
 fi
+
+TMP_DIR=""
+TMP_TARGET=""
+cleanup() {
+  if [ -n "${TMP_TARGET}" ]; then
+    rm -f -- "${TMP_TARGET}" 2>/dev/null || true
+    TMP_TARGET=""
+  fi
+  if [ -n "${TMP_DIR}" ]; then
+    rm -rf -- "${TMP_DIR}" 2>/dev/null || true
+    TMP_DIR=""
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 ASSET="obs-smartcam-linux-${ARCH}"
 if [ "${VERSION}" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  log "Resolving latest release tag..."
+  LATEST_URL="$(curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || err "Failed to resolve latest release tag"
+  case "${LATEST_URL}" in
+    "https://github.com/${REPO}/releases/tag/"*) ;;
+    *) err "Unexpected latest release URL: ${LATEST_URL}" ;;
+  esac
+  TAG="${LATEST_URL##*/}"
+  validate_version "${TAG}" "resolved release tag"
 else
   case "${VERSION}" in
     v*) TAG="${VERSION}" ;;
+    V*) TAG="v${VERSION#V}" ;;
     *)  TAG="v${VERSION}" ;;
   esac
-  BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 fi
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMP_DIR="$(mktemp -d)"
-cleanup() {
-  rm -rf "${TMP_DIR}"
-}
-trap cleanup EXIT INT TERM
 
-log "Downloading ${ASSET} (${VERSION})..."
-curl -fL --progress-bar "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+log "Downloading ${ASSET} (${TAG})..."
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fL --progress-bar "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
 
 log "Verifying SHA-256 checksum..."
-if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
-  EXPECTED="$(awk -v f="${ASSET}" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+  EXPECTED="$(awk -v f="${ASSET}" '{ sub(/\r$/, ""); if ($2 == f || $2 == ("*" f)) { print tolower($1); exit } }' "${TMP_DIR}/SHA256SUMS.txt")"
   if [ -z "${EXPECTED}" ]; then
     err "Could not find ${ASSET} entry in SHA256SUMS.txt"
   fi
+  validate_sha256 "${EXPECTED}" "SHA-256 entry in SHA256SUMS.txt"
   if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+    HASH_LINE="$(sha256sum -- "${TMP_DIR}/${ASSET}")"
   elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+    HASH_LINE="$(shasum -a 256 -- "${TMP_DIR}/${ASSET}")"
   else
     err "Neither sha256sum nor shasum found to verify checksum"
   fi
+  ACTUAL="$(printf '%s\n' "${HASH_LINE}" | awk '{ sub(/\r$/, ""); print tolower($1); exit }')"
+  validate_sha256 "${ACTUAL}" "computed SHA-256 checksum"
   if [ "${EXPECTED}" != "${ACTUAL}" ]; then
     err "SHA-256 checksum mismatch! expected=${EXPECTED} actual=${ACTUAL}"
   fi
@@ -87,20 +140,21 @@ else
   err "Failed to download SHA256SUMS.txt from ${BASE_URL}/SHA256SUMS.txt"
 fi
 
-mkdir -p "${TARGET_DIR}"
-TMP_TARGET="${TARGET_DIR}/.${BIN_NAME}.tmp.$$"
-cp "${TMP_DIR}/${ASSET}" "${TMP_TARGET}"
-chmod 0755 "${TMP_TARGET}"
-mv -f "${TMP_TARGET}" "${TARGET_DIR}/${BIN_NAME}"
+mkdir -p -- "${TARGET_DIR}"
+TMP_TARGET="$(mktemp "${TARGET_DIR}/.${BIN_NAME}.XXXXXX")"
+cp -- "${TMP_DIR}/${ASSET}" "${TMP_TARGET}"
+chmod 0755 -- "${TMP_TARGET}"
+mv -f -- "${TMP_TARGET}" "${TARGET_DIR}/${BIN_NAME}"
+TMP_TARGET=""
 
 log "Installed to ${TARGET_DIR}/${BIN_NAME}"
 "${TARGET_DIR}/${BIN_NAME}" --version || true
 
-case ":${PATH}:" in
+case ":${PATH:-}:" in
   *":${TARGET_DIR}:"*) ;;
   *)
     printf '\nNote: %s is not in your PATH. Add it with:\n' "${TARGET_DIR}"
-    printf '  export PATH="%s:$PATH"\n' "${TARGET_DIR}"
+    printf '  export PATH="%s:\044PATH"\n' "${TARGET_DIR}"
     ;;
 esac
 

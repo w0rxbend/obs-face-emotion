@@ -124,11 +124,13 @@ private:
     int64_t last_face_ms_ = 0;
 
     // Movement telemetry (drives fluid/flame/fireball reactive masks)
+    bool has_motion_update_ = false;
+    int64_t motion_last_update_ms_ = 0;
     bool has_motion_prev_ = false;
     float motion_prev_x_ = 0.5f;
     float motion_prev_y_ = 0.5f;
     float motion_prev_h_ = 0.25f;
-    int64_t motion_prev_ms_ = 0;
+    int64_t motion_prev_face_ms_ = 0;
     float motion_vx_ = 0.0f;
     float motion_vy_ = 0.0f;
     float motion_energy_ = 0.0f;

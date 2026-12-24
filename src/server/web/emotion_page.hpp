@@ -613,21 +613,44 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     }
   });
 
+  const svgParser = new DOMParser();
+
+  function parseSafeSvg(txt) {
+    if (!txt || typeof txt !== "string") return null;
+    const doc = svgParser.parseFromString(txt.trim(), "image/svg+xml");
+    const root = doc && doc.documentElement;
+    if (!root || root.nodeName.toLowerCase() !== "svg" || root.querySelector("parsererror")) {
+      return null;
+    }
+    if (root.querySelector("script")) return null;
+    const nodes = [root, ...root.querySelectorAll("*")];
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (el.localName && el.localName.toLowerCase() === "script") return null;
+      const attrs = el.attributes;
+      for (let j = 0; j < attrs.length; j++) {
+        if (attrs[j].name.toLowerCase().startsWith("on")) return null;
+      }
+    }
+    return root;
+  }
+
   function ensureSvg(name) {
-    if (svgCache.has(name)) return Promise.resolve(svgCache.get(name));
-    if (svgInflight.has(name)) return svgInflight.get(name);
-    const req = fetch("/emoji/" + encodeURIComponent(name) + ".svg", { cache: "no-cache" })
+    const safeName = EMOTION_SET.has(name) ? name : "Neutral";
+    if (svgCache.has(safeName)) return Promise.resolve(svgCache.get(safeName));
+    if (svgInflight.has(safeName)) return svgInflight.get(safeName);
+    const req = fetch("/emoji/" + encodeURIComponent(safeName) + ".svg", { cache: "no-cache" })
       .then((resp) => (resp.ok ? resp.text() : ""))
       .then((txt) => {
-        const clean = txt ? txt.trim() : "";
-        if (clean) svgCache.set(name, clean);
-        return clean;
+        const root = parseSafeSvg(txt);
+        if (root) svgCache.set(safeName, root);
+        return root;
       })
-      .catch(() => "")
+      .catch(() => null)
       .finally(() => {
-        svgInflight.delete(name);
+        svgInflight.delete(safeName);
       });
-    svgInflight.set(name, req);
+    svgInflight.set(safeName, req);
     return req;
   }
 
@@ -655,13 +678,14 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       emojiWrap.textContent = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
       return;
     }
-    const cached = svgCache.get(emo);
+    const safeName = EMOTION_SET.has(emo) ? emo : "Neutral";
+    const cached = svgCache.get(safeName);
     if (cached) {
-      emojiWrap.innerHTML = cached;
+      emojiWrap.replaceChildren(document.importNode(cached, true));
     } else {
-      ensureSvg(emo).then((svg) => {
-        if (currentEmotion === emo && svg) {
-          emojiWrap.innerHTML = svg;
+      ensureSvg(safeName).then((root) => {
+        if (!destroyed && currentEmotion === emo && root) {
+          emojiWrap.replaceChildren(document.importNode(root, true));
         }
       });
     }
@@ -752,17 +776,21 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     es = src;
 
     src.onopen = () => {
-      if (myGen !== connGen || destroyed) { src.close(); return; }
+      if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       retryDelayMs = 500;
     };
     src.onmessage = (ev) => {
-      if (myGen !== connGen || destroyed) return;
+      if (myGen !== connGen || destroyed || es !== src) return;
       try { applyState(JSON.parse(ev.data)); } catch {}
     };
     src.onerror = () => {
-      if (myGen !== connGen || destroyed) return;
+      if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
-      if (es === src) es = null;
+      es = null;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       const delay = retryDelayMs;
       retryDelayMs = Math.min(5000, retryDelayMs * 2);
       retryTimer = setTimeout(() => {
@@ -774,6 +802,8 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      badge.classList.remove("visible", "positioned");
+      emojiStage.classList.remove("switching");
       disconnect();
     } else {
       connect();

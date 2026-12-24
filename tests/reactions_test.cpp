@@ -2,8 +2,10 @@
 #include "server/obs_server.hpp"
 
 #include <arpa/inet.h>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -104,6 +106,27 @@ HandLandmarks make_rock_on(float cx, float cy) {
     HandLandmarks h = make_base_hand(cx, cy);
     extend_finger(h, 5, -10.0f, 96.0f); // index up
     extend_finger(h, 17, +14.0f, 84.0f); // pinky up
+    return h;
+}
+
+HandLandmarks make_open_palm(float cx, float cy) {
+    HandLandmarks h = make_base_hand(cx, cy);
+    extend_finger(h, 5, -18.0f, 95.0f);
+    extend_finger(h, 9, -4.0f, 102.0f);
+    extend_finger(h, 13, +10.0f, 96.0f);
+    extend_finger(h, 17, +24.0f, 84.0f);
+    return h;
+}
+
+HandLandmarks make_fist(float cx, float cy) {
+    // Base hand already has all 4 fingers curled and neutral tucked thumb.
+    return make_base_hand(cx, cy);
+}
+
+HandLandmarks make_unknown_pose(float cx, float cy) {
+    // Only index finger extended (pointing) -> neither Peace, RockOn, OpenPalm, nor Fist.
+    HandLandmarks h = make_base_hand(cx, cy);
+    extend_finger(h, 5, -6.0f, 96.0f);
     return h;
 }
 
@@ -235,6 +258,249 @@ int main() {
     CHECK(bad_resp.find("400 Bad Request") != std::string::npos);
 
     server.stop();
+
+    // 5. State machine hardening & edge cases
+    {
+        // Mixed two-hand 1-hand fallback is deterministic & order-independent
+        CHECK(detect_reaction_candidate({tu1, pc2}) == detect_reaction_candidate({pc2, tu1}));
+        CHECK(detect_reaction_candidate({td1, pc2}) == detect_reaction_candidate({pc2, td1}));
+        CHECK(detect_reaction_candidate({tu1, td2}) == detect_reaction_candidate({td2, tu1}));
+        CHECK(detect_reaction_candidate({tu1, pc2}) == ReactionKind::ThumbsUp);
+        CHECK(detect_reaction_candidate({td1, pc2}) == ReactionKind::ThumbsDown);
+
+        // Ring/pinky extended must NOT classify as Fist or ThumbsUp
+        HandLandmarks bad_thumb = make_thumbs_up(350.0f, 360.0f);
+        extend_finger(bad_thumb, 17, +14.0f, 95.0f);
+        CHECK(classify_hand_pose(bad_thumb) != HandPose::ThumbsUp);
+        CHECK(classify_hand_pose(bad_thumb) != HandPose::Fist);
+
+        // Demoted 1-hand flicker frame MUST NOT fire a 2-hand reaction until 2 hands are confirmed again
+        ReactionConfig cfg2;
+        cfg2.hold_ms = 500;
+        cfg2.flicker_ms = 250;
+        cfg2.cooldown_ms = 1000;
+        cfg2.release_ms = 300;
+        ReactionTrigger trig2(cfg2);
+
+        trig2.update({tu1, tu2}, 1280, 720, 1000);
+        trig2.update({tu1, tu2}, 1280, 720, 1400);
+        // At t=1550 (held=550 >= 500), only 1 hand is visible (within flicker_ms=250) -> MUST NOT fire Fireworks!
+        auto s_flicker = trig2.update({tu1}, 1280, 720, 1550);
+        CHECK(!s_flicker.active && s_flicker.trigger_id == 0 && s_flicker.candidate_id == "fireworks");
+        // When 2 hands are confirmed again at t=1600 -> fires Fireworks!
+        auto s_confirm = trig2.update({tu1, tu2}, 1280, 720, 1600);
+        CHECK(s_confirm.active && s_confirm.reaction == ReactionKind::Fireworks && s_confirm.trigger_id == 1);
+
+        // pending_ is cleared when a reaction fires so next no-hand frame has candidate_id == "none"
+        auto s_after = trig2.update({}, 1280, 720, 1650);
+        CHECK(s_after.candidate_id == "none");
+
+        // trigger_manual clears pending_ and trigger_manual(None) clears active/reaction/reaction_id
+        ReactionTrigger trig3(cfg2);
+        trig3.update({pc1}, 1280, 720, 100);
+        auto sm1 = trig3.trigger_manual(ReactionKind::Hearts, 200);
+        CHECK(sm1.active && sm1.reaction == ReactionKind::Hearts && sm1.candidate_id == "none" && sm1.hold_progress == 0.0f);
+        auto sm2 = trig3.trigger_manual(ReactionKind::None, 250);
+        CHECK(!sm2.active && sm2.reaction == ReactionKind::None && sm2.reaction_id == "none" &&
+              sm2.candidate_id == "none" && sm2.hold_progress == 0.0f);
+
+        // Release tracking works when starting at timestamp 0 (no 0 sentinel bug)
+        ReactionConfig cfg0;
+        cfg0.hold_ms = 200;
+        cfg0.cooldown_ms = 500;
+        cfg0.release_ms = 200;
+        ReactionTrigger trig0(cfg0);
+        trig0.update({pc1}, 1280, 720, -250);
+        auto sf0 = trig0.update({pc1}, 1280, 720, -20);
+        CHECK(sf0.active && sf0.trigger_id == 1);
+        // Start release tracking right at now_ms == 0
+        trig0.update({}, 1280, 720, 0);
+        trig0.update({}, 1280, 720, 250); // >= release_ms (200)
+        // After cooldown (-20 + 500 = 480), new gesture triggers cleanly
+        trig0.update({tu1}, 1280, 720, 500);
+        auto sf1 = trig0.update({tu1}, 1280, 720, 750);
+        CHECK(sf1.active && sf1.reaction == ReactionKind::ThumbsUp && sf1.trigger_id == 2);
+
+        // reaction_state_to_json sanitizes non-finite floats
+        ReactionState nan_rs{};
+        nan_rs.hold_progress = std::numeric_limits<float>::quiet_NaN();
+        nan_rs.anchor_x = std::numeric_limits<float>::infinity();
+        nan_rs.anchor_y = -std::numeric_limits<float>::infinity();
+        const std::string rs_json = reaction_state_to_json(nan_rs);
+        CHECK(rs_json.find("nan") == std::string::npos);
+        CHECK(rs_json.find("inf") == std::string::npos);
+    }
+
+    // 6. OpenPalm / Fist / Unknown poses, parse_reaction_name, and two-hand heart false-positive rejection
+    {
+        const auto palm = make_open_palm(400.0f, 360.0f);
+        const auto fist = make_fist(400.0f, 360.0f);
+        const auto unk = make_unknown_pose(400.0f, 360.0f);
+
+        CHECK(classify_hand_pose(palm) == HandPose::OpenPalm);
+        CHECK(std::string(hand_pose_name(HandPose::OpenPalm)) == "open_palm");
+        CHECK(classify_hand_pose(fist) == HandPose::Fist);
+        CHECK(std::string(hand_pose_name(HandPose::Fist)) == "fist");
+        CHECK(classify_hand_pose(unk) == HandPose::Unknown);
+        CHECK(std::string(hand_pose_name(HandPose::Unknown)) == "unknown");
+
+        CHECK(detect_reaction_candidate({palm}) == ReactionKind::None);
+        CHECK(detect_reaction_candidate({fist}) == ReactionKind::None);
+        CHECK(detect_reaction_candidate({unk}) == ReactionKind::None);
+        CHECK(detect_reaction_candidate({palm, fist}) == ReactionKind::None);
+
+        // parse_reaction_name aliases & case-insensitivity
+        ReactionKind rk = ReactionKind::None;
+        CHECK(parse_reaction_name("THUMBS_UP", rk) && rk == ReactionKind::ThumbsUp);
+        CHECK(parse_reaction_name("like", rk) && rk == ReactionKind::ThumbsUp);
+        CHECK(parse_reaction_name("dislike", rk) && rk == ReactionKind::ThumbsDown);
+        CHECK(parse_reaction_name("fireworks", rk) && rk == ReactionKind::Fireworks);
+        CHECK(parse_reaction_name("storm", rk) && rk == ReactionKind::Rain);
+        CHECK(parse_reaction_name("peace", rk) && rk == ReactionKind::Balloons);
+        CHECK(parse_reaction_name("confetti", rk) && rk == ReactionKind::Confetti);
+        CHECK(parse_reaction_name("heart", rk) && rk == ReactionKind::Hearts);
+        CHECK(parse_reaction_name("rock", rk) && rk == ReactionKind::Lasers);
+        CHECK(!parse_reaction_name("", rk));
+        CHECK(!parse_reaction_name("none", rk));
+        CHECK(!parse_reaction_name("unknown_reaction", rk));
+
+        // Two-hand heart false-positive rejections:
+        // (a) Wrists too close together
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[0].x = 635.0f;
+            b.points[0].x = 645.0f;
+            CHECK(!is_two_hand_heart(a, b));
+        }
+        // (b) Index tips too far apart
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[8].x = 500.0f;
+            b.points[8].x = 780.0f;
+            CHECK(!is_two_hand_heart(a, b));
+        }
+        // (c) Thumb tips too far apart
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[4].x = 500.0f;
+            b.points[4].x = 780.0f;
+            CHECK(!is_two_hand_heart(a, b));
+        }
+        // (d) Inverted vertical geometry (index tips below thumb tips)
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[8].y = 430.0f;
+            b.points[8].y = 430.0f;
+            a.points[4].y = 330.0f;
+            b.points[4].y = 330.0f;
+            CHECK(!is_two_hand_heart(a, b));
+        }
+        // (e) No arch (index PIPs narrower than touching index tips)
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[8].x = 610.0f;
+            b.points[8].x = 670.0f; // idx_tip_dist = 60
+            a.points[6].x = 630.0f;
+            b.points[6].x = 650.0f; // pip_dx = 20 < 60
+            CHECK(!is_two_hand_heart(a, b));
+        }
+        // (f) Ordinary two open palms / two fists side-by-side
+        CHECK(!is_two_hand_heart(make_open_palm(450.0f, 360.0f), make_open_palm(830.0f, 360.0f)));
+        CHECK(!is_two_hand_heart(make_fist(450.0f, 360.0f), make_fist(830.0f, 360.0f)));
+    }
+
+    // 7. Cooldown enforcement after release, duration_ms expiry, flicker_ms tolerance vs expiry, and JSON output
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 400;
+        cfg.cooldown_ms = 2000;
+        cfg.duration_ms = 1000;
+        cfg.flicker_ms = 250;
+        cfg.release_ms = 300;
+        ReactionTrigger trig(cfg);
+
+        // Flicker tolerance: brief {} dropout <= flicker_ms (250) preserves pending hold
+        auto f0 = trig.update({pc1}, 1280, 720, 1000);
+        CHECK(!f0.active && f0.candidate_id == "balloons");
+        auto f1 = trig.update({pc1}, 1280, 720, 1150);
+        CHECK(!f1.active && f1.hold_progress > 0.3f);
+        auto f_drop = trig.update({}, 1280, 720, 1350); // 1350 - 1150 = 200 <= 250
+        CHECK(!f_drop.active && f_drop.candidate_id == "balloons" && f_drop.hold_progress > 0.8f);
+        auto f_fire = trig.update({pc1}, 1280, 720, 1420); // held = 420 >= 400 -> fires!
+        CHECK(f_fire.active && f_fire.reaction == ReactionKind::Balloons && f_fire.trigger_id == 1);
+
+        // duration_ms expiry: active at 1420 + 900 = 2320, inactive at 1420 + 1000 = 2420
+        // Also test release completes before cooldown expires!
+        // Release starts at 1500, completes at 1850 (>= 300ms), while cooldown_until = 1420 + 2000 = 3420
+        CHECK(trig.update({}, 1280, 720, 1500).active);
+        auto mid_rel = trig.update({}, 1280, 720, 1850); // wait_release_ cleared here!
+        CHECK(mid_rel.active);
+
+        // During cooldown (2000 < 3420), gesture must NOT accumulate hold or fire
+        auto cd1 = trig.update({tu1}, 1280, 720, 2000);
+        CHECK(cd1.active); // still within duration_ms (2000 < 2420)
+        CHECK(cd1.hold_progress == 0.0f && cd1.trigger_id == 1);
+
+        auto cd2 = trig.update({tu1}, 1280, 720, 2500);
+        CHECK(!cd2.active); // duration_ms expired (2500 >= 2420)!
+        CHECK(cd2.hold_progress == 0.0f && cd2.trigger_id == 1);
+
+        auto cd3 = trig.update({tu1}, 1280, 720, 3300);
+        CHECK(!cd3.active && cd3.hold_progress == 0.0f && cd3.trigger_id == 1);
+
+        // Once cooldown expires at 3420, gesture starts holding and fires after 400ms
+        auto post_cd1 = trig.update({tu1}, 1280, 720, 3500);
+        CHECK(!post_cd1.active && post_cd1.candidate_id == "thumbs_up");
+        auto post_cd2 = trig.update({tu1}, 1280, 720, 3920);
+        CHECK(post_cd2.active && post_cd2.reaction == ReactionKind::ThumbsUp && post_cd2.trigger_id == 2);
+
+        // Mid-release gesture flicker resets release timer
+        trig.update({}, 1280, 720, 4000);
+        trig.update({}, 1280, 720, 4200); // 200ms < 300ms
+        trig.update({tu1}, 1280, 720, 4250); // resets release_tracking_
+        trig.update({}, 1280, 720, 4300); // restarts release_start_ms_ = 4300
+        trig.update({}, 1280, 720, 4500); // only 200ms since 4300 -> still wait_release_!
+        // Advance past cooldown (3920 + 2000 = 5920) while still only 200ms into release -> must not arm until 300ms continuous release
+        auto still_locked = trig.update({pc1}, 1280, 720, 6000);
+        CHECK(still_locked.hold_progress == 0.0f && still_locked.trigger_id == 2);
+
+        // Now release continuously for >= 300ms
+        trig.update({}, 1280, 720, 6100);
+        trig.update({}, 1280, 720, 6450);
+
+        // Flicker expiry: dropout > flicker_ms (250) clears pending_ so hold restarts from scratch
+        auto e0 = trig.update({pc1}, 1280, 720, 6500);
+        CHECK(e0.candidate_id == "balloons");
+        auto e1 = trig.update({pc1}, 1280, 720, 6700);
+        CHECK(e1.hold_progress > 0.4f);
+        auto e_exp = trig.update({}, 1280, 720, 7000); // 7000 - 6700 = 300 > 250 -> cleared!
+        CHECK(e_exp.candidate_id == "none" && e_exp.hold_progress == 0.0f);
+        auto e_restart = trig.update({pc1}, 1280, 720, 7050);
+        CHECK(!e_restart.active && e_restart.hold_progress == 0.0f); // fresh hold started at 7050
+
+        // Complete reaction_state_to_json verification (including 2-hand poses & all wire fields)
+        auto two_hand_st = trig.update({tu1, pc2}, 1280, 720, 7100);
+        const std::string json = reaction_state_to_json(two_hand_st);
+        CHECK(json.find("\"enabled\":true") != std::string::npos);
+        CHECK(json.find("\"active\":false") != std::string::npos);
+        CHECK(json.find("\"reaction\":\"thumbs_up\"") != std::string::npos);
+        CHECK(json.find("\"trigger_id\":2") != std::string::npos);
+        CHECK(json.find("\"hands\":2") != std::string::npos);
+        CHECK(json.find("\"poses\":[\"thumbs_up\",\"peace\"]") != std::string::npos);
+        CHECK(json.find("\"candidate\":\"thumbs_up\"") != std::string::npos);
+        CHECK(json.find("\"progress\":") != std::string::npos);
+        CHECK(json.find("\"anchor\":{\"x\":") != std::string::npos);
+        CHECK(json.find("\"ts\":7100") != std::string::npos);
+        CHECK(json.find("\"seq\":") != std::string::npos);
+
+        // Non-finite hand anchor coordinates do not corrupt anchor_x / anchor_y
+        HandLandmarks nan_hand = pc1;
+        nan_hand.cx = std::numeric_limits<float>::quiet_NaN();
+        nan_hand.cy = std::numeric_limits<float>::infinity();
+        auto st_nan_anchor = trig.update({nan_hand}, 1280, 720, 7200);
+        CHECK(std::isfinite(st_nan_anchor.anchor_x) && std::isfinite(st_nan_anchor.anchor_y));
+    }
+
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";
     return 0;
 }

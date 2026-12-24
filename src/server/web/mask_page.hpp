@@ -84,15 +84,24 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   let paletteKey = (params.get("palette") || (style === "fluid" ? "blue" : "fire")).toLowerCase();
   if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = "fire";
 
+  function parseNum(raw, fallback) {
+    if (raw === null || raw === "") return fallback;
+    const v = parseFloat(raw);
+    return Number.isFinite(v) ? v : fallback;
+  }
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
   let mirrorMode = params.get("mirror") === "1";
-  const baseSpeed = Math.max(0.05, Math.min(5.0, parseFloat(params.get("speed") || "1.0") || 1.0));
-  const baseWobble = Math.max(0.0, Math.min(0.25, parseFloat(params.get("wobble") || "0.065") || 0.065));
+  const baseSpeed = clamp(parseNum(params.get("speed"), 1.0), 0.05, 5.0);
+  const baseWobble = clamp(parseNum(params.get("wobble"), 0.065), 0.0, 0.25);
   const defaultRadius = style === "fluid" ? 0.42 : 0.36;
-  const baseRadius = Math.max(0.15, Math.min(0.49, parseFloat(params.get("radius") || String(defaultRadius)) || defaultRadius));
-  const intensity = Math.max(0.2, Math.min(2.5, parseFloat(params.get("intensity") || "1.0") || 1.0));
-  const featherPx = Math.max(0, Math.min(40, parseFloat(params.get("feather") || "0") || 0));
+  const baseRadius = clamp(parseNum(params.get("radius"), defaultRadius), 0.15, 0.49);
+  const intensity = clamp(parseNum(params.get("intensity"), 1.0), 0.2, 2.5);
+  const featherPx = clamp(parseNum(params.get("feather"), 0), 0, 40);
   const motionEnabled = params.get("motion") !== "0";
-  const motionGain = Math.max(0.0, Math.min(3.0, parseFloat(params.get("motionGain") || "1.0") || 1.0));
+  const motionGain = clamp(parseNum(params.get("motionGain"), 1.0), 0.0, 3.0);
   const reactive = params.get("reactive") === "1";
   const preview = params.get("preview") === "1";
   const debug = params.get("debug") === "1";
@@ -143,14 +152,45 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     return `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
   }
 
+  const particleGlowCache = new Map();
+  function getParticleGlowSprite(key) {
+    let spr = particleGlowCache.get(key);
+    if (spr) return spr;
+    const pal = PALETTES[key] || PALETTES.fire;
+    const s = 64;
+    const half = s * 0.5;
+    const c = document.createElement("canvas");
+    c.width = s;
+    c.height = s;
+    const g = c.getContext("2d");
+    const grad = g.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, rgba(pal.core, 1.0));
+    grad.addColorStop(0.45, rgba(pal.inner, 0.7));
+    grad.addColorStop(1.0, rgba(pal.outer, 0.0));
+    g.fillStyle = grad;
+    g.fillRect(0, 0, s, s);
+    particleGlowCache.set(key, c);
+    return c;
+  }
+
   const canvas = document.getElementById("c");
   const ctx = canvas.getContext("2d", { alpha: true });
 
-  // Offscreen layer for hollow ring compositing (keeps center 100% transparent in ring mode)
+  // Offscreen layer for hollow ring compositing (allocated only in ring mode)
   const fxCanvas = document.createElement("canvas");
+  fxCanvas.width = 0;
+  fxCanvas.height = 0;
   const fxCtx = fxCanvas.getContext("2d", { alpha: true });
 
   let w = 0, h = 0, dpr = 1;
+  function syncFxCanvasSize() {
+    const fw = mode === "ring" ? w : 0;
+    const fh = mode === "ring" ? h : 0;
+    if (fxCanvas.width !== fw || fxCanvas.height !== fh) {
+      fxCanvas.width = fw;
+      fxCanvas.height = fh;
+    }
+  }
   function resize() {
     dpr = Math.min(2, window.devicePixelRatio || 1);
     w = Math.max(1, Math.floor(window.innerWidth * dpr));
@@ -158,9 +198,8 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
-      fxCanvas.width = w;
-      fxCanvas.height = h;
     }
+    syncFxCanvasSize();
   }
   resize();
   window.addEventListener("resize", resize);
@@ -184,6 +223,18 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     pointerActive: false, ptrLastX: 0, ptrLastY: 0, ptrLastTs: 0
   };
 
+  function resetMotionInput() {
+    phys.rawVx = 0;
+    phys.rawVy = 0;
+    phys.rawEnergy = 0;
+    phys.prevFaceValid = false;
+  }
+
+  function clearPointer() {
+    phys.pointerActive = false;
+    resetMotionInput();
+  }
+
   // Interactive pointer movement testing (great in ?preview=1 or ?debug=1)
   if (preview || debug) {
     window.addEventListener("pointermove", (e) => {
@@ -195,8 +246,8 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         const vx = Math.tanh(((nx - phys.ptrLastX) / dt) * 0.9);
         const vy = Math.tanh(((ny - phys.ptrLastY) / dt) * 0.9);
         const sp = Math.hypot(vx, vy);
-        phys.rawVx = vx;
-        phys.rawVy = vy;
+        phys.rawVx = clamp(vx, -1.5, 1.5);
+        phys.rawVy = clamp(vy, -1.5, 1.5);
         phys.rawEnergy = Math.min(1.0, sp * 1.15);
       }
       phys.pointerActive = true;
@@ -204,88 +255,115 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       phys.ptrLastY = ny;
       phys.ptrLastTs = now;
     });
-    window.addEventListener("pointerleave", () => {
-      phys.pointerActive = false;
-      phys.rawVx = 0;
-      phys.rawVy = 0;
-      phys.rawEnergy = 0;
-    });
+    document.addEventListener("pointerleave", clearPointer);
+    window.addEventListener("blur", clearPointer);
   }
 
-  // SSE connections (framing movement + optional emotion energy)
-  let frameEs = null, emoEs = null;
-  let connGen = 0;
-  let frameRetry = null, emoRetry = null;
+  // Independent SSE connections (framing movement + optional emotion energy)
+  let frameEs = null, frameGen = 0, frameRetry = null, frameDelayMs = 500;
+  let emoEs = null, emoGen = 0, emoRetry = null, emoDelayMs = 500;
   let destroyed = false;
 
-  function disconnectSse() {
-    connGen += 1;
+  function disconnectFrameSse() {
+    frameGen += 1;
     if (frameRetry !== null) { clearTimeout(frameRetry); frameRetry = null; }
-    if (emoRetry !== null) { clearTimeout(emoRetry); emoRetry = null; }
     if (frameEs) { frameEs.close(); frameEs = null; }
+    if (!phys.pointerActive) resetMotionInput();
+  }
+
+  function disconnectEmoSse() {
+    emoGen += 1;
+    if (emoRetry !== null) { clearTimeout(emoRetry); emoRetry = null; }
     if (emoEs) { emoEs.close(); emoEs = null; }
+    phys.emoTarget = 0;
+  }
+
+  function disconnectSse() {
+    disconnectFrameSse();
+    disconnectEmoSse();
+  }
+
+  function connectFrameSse() {
+    if (!motionEnabled || destroyed || document.hidden || window.location.protocol === "file:") return;
+    disconnectFrameSse();
+    const myGen = frameGen;
+    const fsrc = new EventSource("/api/framing/events");
+    frameEs = fsrc;
+    fsrc.onopen = () => {
+      if (myGen !== frameGen || destroyed || frameEs !== fsrc) { fsrc.close(); return; }
+      frameDelayMs = 500;
+    };
+    fsrc.onmessage = (ev) => {
+      if (myGen !== frameGen || destroyed || frameEs !== fsrc || phys.pointerActive) return;
+      try {
+        const st = JSON.parse(ev.data);
+        if (st && st.motion && typeof st.motion.energy === "number") {
+          const signX = mirrorMode ? -1 : 1;
+          phys.rawVx = clamp((st.motion.vx || 0) * signX * motionGain, -1.5, 1.5);
+          phys.rawVy = clamp((st.motion.vy || 0) * motionGain, -1.5, 1.5);
+          phys.rawEnergy = clamp((st.motion.energy || 0) * motionGain, 0.0, 1.2);
+        } else if (st && st.face && st.face.valid) {
+          const now = st.ts || performance.now();
+          if (phys.prevFaceValid && now > phys.prevFaceTs) {
+            const dt = Math.max(0.01, (now - phys.prevFaceTs) * 0.001);
+            const signX = mirrorMode ? -1 : 1;
+            const rvx = Math.tanh(((st.face.x - phys.prevFaceX) / dt) * 1.4) * signX;
+            const rvy = Math.tanh(((st.face.y - phys.prevFaceY) / dt) * 1.4);
+            phys.rawVx = clamp(rvx * motionGain, -1.5, 1.5);
+            phys.rawVy = clamp(rvy * motionGain, -1.5, 1.5);
+            phys.rawEnergy = clamp(Math.hypot(rvx, rvy) * motionGain, 0.0, 1.2);
+          }
+          phys.prevFaceValid = true;
+          phys.prevFaceX = st.face.x;
+          phys.prevFaceY = st.face.y;
+          phys.prevFaceTs = now;
+        }
+      } catch {}
+    };
+    fsrc.onerror = () => {
+      if (myGen !== frameGen || destroyed || frameEs !== fsrc) return;
+      fsrc.close();
+      frameEs = null;
+      if (!phys.pointerActive) resetMotionInput();
+      if (frameRetry !== null) { clearTimeout(frameRetry); frameRetry = null; }
+      const delay = frameDelayMs;
+      frameDelayMs = Math.min(5000, frameDelayMs * 2);
+      frameRetry = setTimeout(() => { frameRetry = null; connectFrameSse(); }, delay);
+    };
+  }
+
+  function connectEmoSse() {
+    if (!reactive || destroyed || document.hidden || window.location.protocol === "file:") return;
+    disconnectEmoSse();
+    const myGen = emoGen;
+    const esrc = new EventSource("/api/emotion/events");
+    emoEs = esrc;
+    esrc.onopen = () => {
+      if (myGen !== emoGen || destroyed || emoEs !== esrc) { esrc.close(); return; }
+      emoDelayMs = 500;
+    };
+    esrc.onmessage = (ev) => {
+      if (myGen !== emoGen || destroyed || emoEs !== esrc) return;
+      try {
+        const st = JSON.parse(ev.data);
+        phys.emoTarget = (st && st.enabled !== false && st.visible) ? Math.min(1.0, st.confidence || 0.7) : 0.0;
+      } catch {}
+    };
+    esrc.onerror = () => {
+      if (myGen !== emoGen || destroyed || emoEs !== esrc) return;
+      esrc.close();
+      emoEs = null;
+      phys.emoTarget = 0;
+      if (emoRetry !== null) { clearTimeout(emoRetry); emoRetry = null; }
+      const delay = emoDelayMs;
+      emoDelayMs = Math.min(5000, emoDelayMs * 2);
+      emoRetry = setTimeout(() => { emoRetry = null; connectEmoSse(); }, delay);
+    };
   }
 
   function connectSse() {
-    if (destroyed || document.hidden || window.location.protocol === "file:") return;
-    disconnectSse();
-    const myGen = connGen;
-
-    if (motionEnabled) {
-      const fsrc = new EventSource("/api/framing/events");
-      frameEs = fsrc;
-      fsrc.onmessage = (ev) => {
-        if (myGen !== connGen || destroyed || phys.pointerActive) return;
-        try {
-          const st = JSON.parse(ev.data);
-          if (st && st.motion && typeof st.motion.energy === "number") {
-            const signX = mirrorMode ? -1 : 1;
-            phys.rawVx = (st.motion.vx || 0) * signX * motionGain;
-            phys.rawVy = (st.motion.vy || 0) * motionGain;
-            phys.rawEnergy = Math.min(1.2, (st.motion.energy || 0) * motionGain);
-          } else if (st && st.face && st.face.valid) {
-            const now = st.ts || performance.now();
-            if (phys.prevFaceValid && now > phys.prevFaceTs) {
-              const dt = Math.max(0.01, (now - phys.prevFaceTs) * 0.001);
-              const signX = mirrorMode ? -1 : 1;
-              const rvx = Math.tanh(((st.face.x - phys.prevFaceX) / dt) * 1.4) * signX;
-              const rvy = Math.tanh(((st.face.y - phys.prevFaceY) / dt) * 1.4);
-              phys.rawVx = rvx * motionGain;
-              phys.rawVy = rvy * motionGain;
-              phys.rawEnergy = Math.min(1.2, Math.hypot(rvx, rvy) * motionGain);
-            }
-            phys.prevFaceValid = true;
-            phys.prevFaceX = st.face.x;
-            phys.prevFaceY = st.face.y;
-            phys.prevFaceTs = now;
-          }
-        } catch {}
-      };
-      fsrc.onerror = () => {
-        if (myGen !== connGen || destroyed) return;
-        fsrc.close();
-        if (frameEs === fsrc) frameEs = null;
-        frameRetry = setTimeout(() => { frameRetry = null; connectSse(); }, 2000);
-      };
-    }
-
-    if (reactive) {
-      const esrc = new EventSource("/api/emotion/events");
-      emoEs = esrc;
-      esrc.onmessage = (ev) => {
-        if (myGen !== connGen || destroyed) return;
-        try {
-          const st = JSON.parse(ev.data);
-          phys.emoTarget = (st && st.enabled !== false && st.visible) ? Math.min(1.0, st.confidence || 0.7) : 0.0;
-        } catch {}
-      };
-      esrc.onerror = () => {
-        if (myGen !== connGen || destroyed) return;
-        esrc.close();
-        if (emoEs === esrc) emoEs = null;
-        emoRetry = setTimeout(() => { emoRetry = null; connectSse(); }, 2000);
-      };
-    }
+    connectFrameSse();
+    connectEmoSse();
   }
 
   // Particle system for sparks, embers, and fluid micro-droplets
@@ -437,29 +515,34 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     targetCtx.restore();
   }
 
-  function updateAndDrawParticles(targetCtx, pts, r0, dt, t, act, speed, pal, isWhiteMask) {
+  function updateAndDrawParticles(targetCtx, pts, r0, dt, t, act, speed, pal, isWhiteMask, canSpawn = true) {
     // Spawn rate scales smoothly with movement energy & surges
-    const baseRate = style === "fluid" ? (6 + act * 28) : (26 + act * 72 + phys.surge * 90);
-    const toSpawn = Math.floor(baseRate * dt) + (Math.random() < (baseRate * dt) % 1 ? 1 : 0);
+    if (canSpawn) {
+      const baseRate = style === "fluid" ? (6 + act * 28) : (26 + act * 72 + phys.surge * 90);
+      const toSpawn = Math.floor(baseRate * dt) + (Math.random() < (baseRate * dt) % 1 ? 1 : 0);
 
-    for (let s = 0; s < toSpawn; s++) {
-      const idx = Math.floor(Math.random() * pts.length);
-      const p = pts[idx];
-      const nx = Math.cos(p.theta);
-      const ny = Math.sin(p.theta);
+      for (let s = 0; s < toSpawn; s++) {
+        const idx = Math.floor(Math.random() * pts.length);
+        const p = pts[idx];
+        const nx = Math.cos(p.theta);
+        const ny = Math.sin(p.theta);
 
-      if (style === "flame" && ny > 0.45 && Math.random() < 0.72) continue;
+        if (style === "flame" && ny > 0.45 && Math.random() < 0.72) continue;
 
-      const outSpd = r0 * (0.28 + Math.random() * 0.55 + act * 0.75 + phys.surge * 0.7);
-      const windVx = -phys.vx * r0 * (1.2 + Math.random() * 0.9);
-      const windVy = (style === "flame" ? -r0 * (0.85 + Math.random() * 0.7) : -r0 * 0.25) - phys.vy * r0 * 1.1;
-      const vx = nx * outSpd * (style === "fireball" ? 0.9 : 0.45) + windVx;
-      const vy = ny * outSpd * (style === "fireball" ? 0.9 : 0.45) + windVy;
-      const sz = (style === "fluid" ? (2.2 + Math.random() * 3.8) : (1.8 + Math.random() * 4.2)) * dpr * (0.8 + 0.4 * intensity);
-      const life = 0.42 + Math.random() * (style === "fluid" ? 0.55 : 0.78);
-      spawnParticle(p.x, p.y, vx, vy, sz, life, style === "fluid" ? "drop" : "ember");
+        const outSpd = r0 * (0.28 + Math.random() * 0.55 + act * 0.75 + phys.surge * 0.7);
+        const windVx = -phys.vx * r0 * (1.2 + Math.random() * 0.9);
+        const windVy = (style === "flame" ? -r0 * (0.85 + Math.random() * 0.7) : -r0 * 0.25) - phys.vy * r0 * 1.1;
+        const vx = nx * outSpd * (style === "fireball" ? 0.9 : 0.45) + windVx;
+        const vy = ny * outSpd * (style === "fireball" ? 0.9 : 0.45) + windVy;
+        const sz = (style === "fluid" ? (2.2 + Math.random() * 3.8) : (1.8 + Math.random() * 4.2)) * dpr * (0.8 + 0.4 * intensity);
+        const life = 0.42 + Math.random() * (style === "fluid" ? 0.55 : 0.78);
+        spawnParticle(p.x, p.y, vx, vy, sz, life, style === "fluid" ? "drop" : "ember");
+      }
     }
 
+    if (particles.length === 0) return;
+
+    const glowSprite = isWhiteMask ? null : getParticleGlowSprite(paletteKey);
     targetCtx.save();
     if (!isWhiteMask) targetCtx.globalCompositeOperation = "lighter";
 
@@ -486,9 +569,10 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         targetCtx.arc(pt.x, pt.y, rad, 0, Math.PI * 2);
         targetCtx.fill();
       } else {
-        // Glowing spark with short velocity streak
+        // Glowing spark with short velocity streak + cached radial glow sprite
         const tailX = pt.x - pt.vx * 0.032;
         const tailY = pt.y - pt.vy * 0.032;
+        targetCtx.globalAlpha = 1.0;
         targetCtx.strokeStyle = rgba(k < 0.35 ? pal.core : (k < 0.7 ? pal.inner : pal.mid), alpha * 0.9);
         targetCtx.lineWidth = rad * 0.95;
         targetCtx.lineCap = "round";
@@ -497,14 +581,9 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         targetCtx.lineTo(pt.x, pt.y);
         targetCtx.stroke();
 
-        const g = targetCtx.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, rad * 2.4);
-        g.addColorStop(0.0, rgba(pal.core, alpha));
-        g.addColorStop(0.45, rgba(pal.inner, alpha * 0.7));
-        g.addColorStop(1.0, rgba(pal.outer, 0));
-        targetCtx.fillStyle = g;
-        targetCtx.beginPath();
-        targetCtx.arc(pt.x, pt.y, rad * 2.4, 0, Math.PI * 2);
-        targetCtx.fill();
+        const gr = rad * 2.4;
+        targetCtx.globalAlpha = alpha;
+        targetCtx.drawImage(glowSprite, pt.x - gr, pt.y - gr, gr * 2, gr * 2);
       }
     }
 
@@ -519,12 +598,17 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) * 0.001));
     lastTs = now;
 
-    // Decay pointer velocity when pointer stops moving
-    if (phys.pointerActive && now - phys.ptrLastTs > 90) {
-      const dec = Math.exp(-dt * 6.5);
-      phys.rawVx *= dec;
-      phys.rawVy *= dec;
-      phys.rawEnergy *= dec;
+    // Decay pointer velocity when pointer stops moving; auto-clear after >600ms idle so live SSE resumes
+    if (phys.pointerActive) {
+      const idleMs = now - phys.ptrLastTs;
+      if (idleMs > 600) {
+        clearPointer();
+      } else if (idleMs > 90) {
+        const dec = Math.exp(-dt * 6.5);
+        phys.rawVx *= dec;
+        phys.rawVy *= dec;
+        phys.rawEnergy *= dec;
+      }
     }
 
     // Smooth movement physics & detect sudden motion surges
@@ -581,9 +665,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       traceContour(ctx, pts);
       ctx.fillStyle = "#ffffff";
       ctx.fill();
-      if (style !== "fluid" || act > 0.25) {
-        updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, speed, pal, true);
-      }
+      updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, speed, pal, true, style !== "fluid" || act > 0.25);
       ctx.restore();
     } else if (mode === "ring") {
       // Glowing fluid/flame/fireball aura frame with 100% transparent hollow interior
@@ -733,11 +815,16 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   }
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "1") style = "fluid";
-    else if (e.key === "2") style = "flame";
-    else if (e.key === "3") style = "fireball";
-    else if (e.key === "v" || e.key === "V") {
+    if (e.key === "1") {
+      if (style !== "fluid") { style = "fluid"; particles.length = 0; }
+    } else if (e.key === "2") {
+      if (style !== "flame") { style = "flame"; particles.length = 0; }
+    } else if (e.key === "3") {
+      if (style !== "fireball") { style = "fireball"; particles.length = 0; }
+    } else if (e.key === "v" || e.key === "V") {
       mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
+      particles.length = 0;
+      syncFxCanvasSize();
     } else if (e.key === "p" || e.key === "P") {
       paletteKey = PALETTE_KEYS[(PALETTE_KEYS.indexOf(paletteKey) + 1) % PALETTE_KEYS.length];
     } else if (e.key === "m" || e.key === "M") {
@@ -748,6 +835,8 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopLoop();
+      particles.length = 0;
+      clearPointer();
       disconnectSse();
     } else {
       connectSse();

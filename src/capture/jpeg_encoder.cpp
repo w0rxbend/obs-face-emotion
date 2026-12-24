@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <turbojpeg.h>
 
 namespace ofe {
@@ -34,8 +35,10 @@ bool JpegEncoder::encode_rgb(const uint8_t* rgb, int width, int height, int qual
 
     const int q = std::clamp(quality, 30, 98);
     const unsigned long needed = tjBufSize(width, height, TJSAMP_420);
-    if (needed == static_cast<unsigned long>(-1)) {
-        err = "tjBufSize failed for requested dimensions";
+    if (needed == 0 ||
+        needed == static_cast<unsigned long>(-1) ||
+        needed > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+        err = "tjBufSize failed or overflowed for requested dimensions";
         return false;
     }
     if (needed > buf_cap_) {
@@ -54,6 +57,10 @@ bool JpegEncoder::encode_rgb(const uint8_t* rgb, int width, int height, int qual
                     &buf_, &jpeg_size, TJSAMP_420, q,
                     TJFLAG_FASTDCT | TJFLAG_NOREALLOC) != 0) {
         err = std::string("JPEG encode error: ") + tjGetErrorStr2(tj_handle_);
+        return false;
+    }
+    if (jpeg_size == 0) {
+        err = "JPEG encoder produced empty output";
         return false;
     }
 

@@ -1,6 +1,20 @@
 # Generates a zero-copy .rodata assembly bundle (.incbin) and C++ lookup table
 # for all shipped ncnn models when SMARTCAM_EMBED_MODELS=ON.
 
+function(_smartcam_write_if_changed filepath content)
+    set(should_write TRUE)
+    if(EXISTS "${filepath}")
+        file(SHA256 "${filepath}" existing_hash)
+        string(SHA256 new_hash "${content}")
+        if("${existing_hash}" STREQUAL "${new_hash}")
+            set(should_write FALSE)
+        endif()
+    endif()
+    if(should_write)
+        file(WRITE "${filepath}" "${content}")
+    endif()
+endfunction()
+
 function(smartcam_configure_embedded_models target_name)
     set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
     file(MAKE_DIRECTORY "${GEN_DIR}")
@@ -70,7 +84,7 @@ function(smartcam_configure_embedded_models target_name)
                     "         static_cast<size_t>(ofe_model_${sym}_bin_end - ofe_model_${sym}_bin_start)},\n"
                 )
             else()
-                message(WARNING "SMARTCAM_EMBED_MODELS: skipping missing model '${mname}' in models/")
+                message(FATAL_ERROR "SMARTCAM_EMBED_MODELS=ON requires model '${mname}' (${param_file} and ${bin_file})")
             endif()
         endforeach()
     endif()
@@ -104,11 +118,11 @@ function(smartcam_configure_embedded_models target_name)
     endif()
     string(APPEND CPP_CONTENT "\n} // namespace ofe\n")
 
-    file(WRITE "${GEN_CPP}" "${CPP_CONTENT}")
+    _smartcam_write_if_changed("${GEN_CPP}" "${CPP_CONTENT}")
     target_sources(${target_name} PRIVATE "${GEN_CPP}")
 
     if(EMBEDDED_COUNT GREATER 0)
-        file(WRITE "${GEN_ASM}" "${ASM_LINES}")
+        _smartcam_write_if_changed("${GEN_ASM}" "${ASM_LINES}")
         set_source_files_properties("${GEN_ASM}" PROPERTIES
             OBJECT_DEPENDS "${MODEL_DEPS}"
         )

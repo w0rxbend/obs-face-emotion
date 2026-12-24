@@ -93,16 +93,16 @@
         <div class="playground-shell">
           <div class="playground-tabs">
             <div class="tab-group" role="tablist" aria-label="Studio demos">
-              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="reactions">
+              <button type="button" id="tab-reactions" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-reactions" tabindex="0" data-tab="reactions">
                 ✨ Gesture Reactions VFX
               </button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="emotions">
+              <button type="button" id="tab-emotions" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-emotions" tabindex="-1" data-tab="emotions">
                 🎭 3D Animated Emojis
               </button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gimbal">
+              <button type="button" id="tab-gimbal" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-gimbal" tabindex="-1" data-tab="gimbal">
                 🎯 Gimbal Auto-Framing
               </button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="masks">
+              <button type="button" id="tab-masks" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-masks" tabindex="-1" data-tab="masks">
                 🔥 Fluid &amp; Fireball Masks
               </button>
             </div>
@@ -110,7 +110,7 @@
           </div>
 
           <!-- Tab 1: Live 60 FPS Reactions Canvas -->
-          <div id="panel-reactions" class="tab-panel active" role="tabpanel">
+          <div id="panel-reactions" class="tab-panel active" role="tabpanel" aria-labelledby="tab-reactions" tabindex="0">
             <div class="vfx-stage-wrap">
               <div class="stage-overlay-label">
                 <span class="stage-live-dot"></span>
@@ -120,7 +120,7 @@
                 <div class="stage-prompt-title">Click any Apple-style hand gesture below</div>
                 <div class="stage-prompt-sub">Triggers the real multi-layer Canvas particle &amp; vector VFX engine</div>
               </div>
-              <canvas id="vfx-canvas"></canvas>
+              <canvas id="vfx-canvas" role="img" aria-label="Interactive hand gesture reactions 60 FPS VFX preview canvas"></canvas>
             </div>
 
             <div class="vfx-controls">
@@ -160,7 +160,7 @@
           </div>
 
           <!-- Tab 2: Custom 3D Animated SVG Emotions -->
-          <div id="panel-emotions" class="tab-panel" role="tabpanel">
+          <div id="panel-emotions" class="tab-panel" role="tabpanel" aria-labelledby="tab-emotions" tabindex="0" hidden>
             <div class="emotion-playground">
               <div class="emotion-stage">
                 <div id="emotion-aura" class="emotion-aura"></div>
@@ -170,41 +170,41 @@
                   <span id="emotion-conf" class="conf">94%</span>
                 </div>
                 <div class="emotion-stage-toggles">
-                  <button type="button" id="toggle-label" class="chip-toggle on">Label Pill</button>
-                  <button type="button" id="toggle-aura" class="chip-toggle on">Ambient Aura</button>
+                  <button type="button" id="toggle-label" class="chip-toggle on" aria-pressed="true">Label Pill</button>
+                  <button type="button" id="toggle-aura" class="chip-toggle on" aria-pressed="true">Ambient Aura</button>
                 </div>
               </div>
 
               <div class="emotion-grid">
-                <button type="button" class="emotion-card active" data-emotion="Happiness">
+                <button type="button" class="emotion-card active" aria-pressed="true" data-emotion="Happiness">
                   <img src="./assets/emojis/Happiness.svg" alt="Happiness" />
                   <span>Happiness</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Surprise">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Surprise">
                   <img src="./assets/emojis/Surprise.svg" alt="Surprise" />
                   <span>Surprise</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Anger">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Anger">
                   <img src="./assets/emojis/Anger.svg" alt="Anger" />
                   <span>Anger</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Sadness">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Sadness">
                   <img src="./assets/emojis/Sadness.svg" alt="Sadness" />
                   <span>Sadness</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Fear">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Fear">
                   <img src="./assets/emojis/Fear.svg" alt="Fear" />
                   <span>Fear</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Disgust">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Disgust">
                   <img src="./assets/emojis/Disgust.svg" alt="Disgust" />
                   <span>Disgust</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Contempt">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Contempt">
                   <img src="./assets/emojis/Contempt.svg" alt="Contempt" />
                   <span>Contempt</span>
                 </button>
-                <button type="button" class="emotion-card" data-emotion="Neutral">
+                <button type="button" class="emotion-card" aria-pressed="false" data-emotion="Neutral">
                   <img src="./assets/emojis/Neutral.svg" alt="Neutral" />
                   <span>Neutral</span>
                 </button>
@@ -213,23 +213,23 @@
           </div>
 
           <!-- Tab 3: Interactive Gimbal Auto-Framing Simulator -->
-          <div id="panel-gimbal" class="tab-panel" role="tabpanel">
+          <div id="panel-gimbal" class="tab-panel" role="tabpanel" aria-labelledby="tab-gimbal" tabindex="0" hidden>
             <div class="gimbal-layout">
               <div class="gimbal-canvas-box">
-                <canvas id="gimbal-sensor" width="640" height="360"></canvas>
+                <canvas id="gimbal-sensor" width="640" height="360" role="img" aria-label="Simulated V4L2 camera sensor canvas; move pointer to steer tracked face"></canvas>
               </div>
 
               <div class="gimbal-side">
                 <div class="gimbal-canvas-box">
-                  <canvas id="gimbal-output" width="420" height="236"></canvas>
+                  <canvas id="gimbal-output" width="420" height="236" role="img" aria-label="Auto-framed OBS camera output preview canvas"></canvas>
                 </div>
 
                 <div class="gimbal-controls">
-                  <button type="button" class="chip-toggle on" data-gimbal-shape="rect">16:9 Frame</button>
-                  <button type="button" class="chip-toggle" data-gimbal-shape="circle">Circle</button>
-                  <button type="button" class="chip-toggle" data-gimbal-shape="fluid">Fluid</button>
-                  <button type="button" class="chip-toggle" data-gimbal-shape="flame">Flame</button>
-                  <button type="button" class="chip-toggle" data-gimbal-shape="fireball">Fireball</button>
+                  <button type="button" class="chip-toggle on" aria-pressed="true" data-gimbal-shape="rect">16:9 Frame</button>
+                  <button type="button" class="chip-toggle" aria-pressed="false" data-gimbal-shape="circle">Circle</button>
+                  <button type="button" class="chip-toggle" aria-pressed="false" data-gimbal-shape="fluid">Fluid</button>
+                  <button type="button" class="chip-toggle" aria-pressed="false" data-gimbal-shape="flame">Flame</button>
+                  <button type="button" class="chip-toggle" aria-pressed="false" data-gimbal-shape="fireball">Fireball</button>
                   <button type="button" id="gimbal-recenter" class="chip-toggle">Recenter</button>
                 </div>
 
@@ -249,43 +249,43 @@
           </div>
 
           <!-- Tab 4: Movement-Reactive Fluid, Flame & Fireball Masks -->
-          <div id="panel-masks" class="tab-panel" role="tabpanel">
+          <div id="panel-masks" class="tab-panel" role="tabpanel" aria-labelledby="tab-masks" tabindex="0" hidden>
             <div class="mask-playground">
               <div class="mask-stage-box">
                 <div class="stage-overlay-label">
                   <span class="stage-live-dot"></span>
                   <span id="mask-stage-status">Move cursor fast to whip flames &amp; liquid slosh</span>
                 </div>
-                <canvas id="mask-demo-canvas" width="560" height="420"></canvas>
+                <canvas id="mask-demo-canvas" width="560" height="420" role="img" aria-label="Interactive movement-reactive fluid, flame, and fireball mask preview canvas"></canvas>
               </div>
 
               <div class="mask-controls-panel">
                 <div>
                   <div class="builder-group-label">Mask Style</div>
                   <div class="mask-btn-row">
-                    <button type="button" class="chip-toggle on" data-mask-style="fireball">☄️ Fireball</button>
-                    <button type="button" class="chip-toggle" data-mask-style="flame">🔥 Flame</button>
-                    <button type="button" class="chip-toggle" data-mask-style="fluid">🫧 Fluid Organic</button>
+                    <button type="button" class="chip-toggle on" aria-pressed="true" data-mask-style="fireball">☄️ Fireball</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-style="flame">🔥 Flame</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-style="fluid">🫧 Fluid Organic</button>
                   </div>
                 </div>
 
                 <div>
                   <div class="builder-group-label">Render View</div>
                   <div class="mask-btn-row">
-                    <button type="button" class="chip-toggle on" data-mask-view="camera">Camera + Aura</button>
-                    <button type="button" class="chip-toggle" data-mask-view="ring">Hollow Fire Ring</button>
-                    <button type="button" class="chip-toggle" data-mask-view="mask">OBS Alpha Mask</button>
+                    <button type="button" class="chip-toggle on" aria-pressed="true" data-mask-view="camera">Camera + Aura</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-view="ring">Hollow Fire Ring</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-view="mask">OBS Alpha Mask</button>
                   </div>
                 </div>
 
                 <div>
                   <div class="builder-group-label">Color Palette</div>
                   <div class="mask-btn-row">
-                    <button type="button" class="chip-toggle on" data-mask-palette="fire">Fire</button>
-                    <button type="button" class="chip-toggle" data-mask-palette="blue">Arcane Blue</button>
-                    <button type="button" class="chip-toggle" data-mask-palette="plasma">Plasma</button>
-                    <button type="button" class="chip-toggle" data-mask-palette="emerald">Emerald</button>
-                    <button type="button" class="chip-toggle" data-mask-palette="void">Void</button>
+                    <button type="button" class="chip-toggle on" aria-pressed="true" data-mask-palette="fire">Fire</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-palette="blue">Arcane Blue</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-palette="plasma">Plasma</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-palette="emerald">Emerald</button>
+                    <button type="button" class="chip-toggle" aria-pressed="false" data-mask-palette="void">Void</button>
                   </div>
                 </div>
 
@@ -535,19 +535,19 @@
           <div>
             <div class="builder-group-label">1. Choose OBS Layer</div>
             <div class="route-picker">
-              <button type="button" class="route-opt active" data-route="/camera">
+              <button type="button" class="route-opt active" aria-pressed="true" data-route="/camera">
                 <code>/camera</code>
                 <span>Auto-framed webcam</span>
               </button>
-              <button type="button" class="route-opt" data-route="/reactions">
+              <button type="button" class="route-opt" aria-pressed="false" data-route="/reactions">
                 <code>/reactions</code>
                 <span>60 FPS gesture VFX</span>
               </button>
-              <button type="button" class="route-opt" data-route="/emotion">
+              <button type="button" class="route-opt" aria-pressed="false" data-route="/emotion">
                 <code>/emotion</code>
                 <span>3D animated emoji</span>
               </button>
-              <button type="button" class="route-opt" data-route="/mask">
+              <button type="button" class="route-opt" aria-pressed="false" data-route="/mask">
                 <code>/mask</code>
                 <span>Fluid, flame &amp; fireball</span>
               </button>
@@ -597,11 +597,11 @@
           <div class="panel-card">
             <div class="builder-group-label">CLI Launch Presets</div>
             <div class="preset-tabs">
-              <button type="button" class="preset-tab active" data-preset="full">Full Studio</button>
-              <button type="button" class="preset-tab" data-preset="camera">Camera Only</button>
-              <button type="button" class="preset-tab" data-preset="reactions">Cam + Reactions</button>
-              <button type="button" class="preset-tab" data-preset="square">1:1 Square</button>
-              <button type="button" class="preset-tab" data-preset="emotion">Emotion Only</button>
+              <button type="button" class="preset-tab active" aria-pressed="true" data-preset="full">Full Studio</button>
+              <button type="button" class="preset-tab" aria-pressed="false" data-preset="camera">Camera Only</button>
+              <button type="button" class="preset-tab" aria-pressed="false" data-preset="reactions">Cam + Reactions</button>
+              <button type="button" class="preset-tab" aria-pressed="false" data-preset="square">1:1 Square</button>
+              <button type="button" class="preset-tab" aria-pressed="false" data-preset="emotion">Emotion Only</button>
             </div>
             <div class="code-block">
               <pre id="cli-preset-code">./obs-smartcam --device 0 --quiet</pre>

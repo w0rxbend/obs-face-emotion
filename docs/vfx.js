@@ -6,14 +6,24 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
   let W = 960;
   let H = 540;
   let DPR = 1;
+  let paused = false;
 
   function resize() {
-    DPR = Math.min(2, window.devicePixelRatio || 1);
     const rect = canvas.getBoundingClientRect();
-    W = Math.max(1, Math.round(rect.width || canvas.clientWidth || 960));
-    H = Math.max(1, Math.round(rect.height || canvas.clientHeight || 540));
-    canvas.width = Math.floor(W * DPR);
-    canvas.height = Math.floor(H * DPR);
+    const nextW = Math.round(rect.width || canvas.clientWidth || 0);
+    const nextH = Math.round(rect.height || canvas.clientHeight || 0);
+    if (nextW <= 0 || nextH <= 0) return;
+    const nextDpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.floor(nextW * nextDpr);
+    const targetH = Math.floor(nextH * nextDpr);
+    if (W === nextW && H === nextH && DPR === nextDpr && canvas.width === targetW && canvas.height === targetH) {
+      return;
+    }
+    W = nextW;
+    H = nextH;
+    DPR = nextDpr;
+    canvas.width = targetW;
+    canvas.height = targetH;
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   }
   resize();
@@ -1436,7 +1446,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
       effects[i].render(dt);
       if (effects[i].age >= effects[i].dur) effects.splice(i, 1);
     }
-    if (effects.length > 0 && !document.hidden && !destroyed) {
+    if (effects.length > 0 && !document.hidden && !destroyed && !paused) {
       rafId = requestAnimationFrame(draw);
     } else {
       rafId = null;
@@ -1445,7 +1455,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
   }
 
   function startLoop() {
-    if (rafId !== null || destroyed || document.hidden || effects.length === 0) return;
+    if (rafId !== null || destroyed || document.hidden || paused || effects.length === 0) return;
     lastTs = performance.now();
     rafId = requestAnimationFrame(draw);
   }
@@ -1459,12 +1469,22 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
 
   function onVis() {
     if (document.hidden) stopLoop();
-    else startLoop();
+    else if (!paused) startLoop();
   }
   document.addEventListener("visibilitychange", onVis);
 
   return {
     resize,
+    pause() {
+      paused = true;
+      stopLoop();
+    },
+    resume() {
+      if (destroyed) return;
+      paused = false;
+      resize();
+      startLoop();
+    },
     trigger(kind, anchor) {
       resize();
       if (kind === "hearts") spawnHearts();

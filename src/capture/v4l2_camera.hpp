@@ -27,6 +27,11 @@ std::vector<VideoDeviceInfo> list_video_devices();
 // Decode a JPEG image file from disk into RGB24 (useful for offline --image testing).
 bool load_jpeg_file(const std::string& path, FrameRGB& out, std::string& err);
 
+// Decode a packed YUYV 4:2:2 frame with explicit row stride (bytesperline) into RGB24.
+// Returns false if dimensions are invalid or len < height * max(bytesperline, width * 2).
+bool decode_yuyv_frame(const uint8_t* src, size_t len, int width, int height,
+                       size_t bytesperline, FrameRGB& out);
+
 class V4L2Camera {
 public:
     V4L2Camera() = default;
@@ -44,6 +49,8 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
     int fps() const { return fps_; }
+    size_t bytesperline() const { return bytesperline_; }
+    bool disconnected() const { return disconnected_; }
     std::string pixel_format() const { return pixfmt_str_; }
 
 private:
@@ -53,7 +60,7 @@ private:
     };
 
     bool decode_mjpeg(const uint8_t* src, size_t len, FrameRGB& out, std::string& err);
-    void decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) const;
+    bool decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) const;
 
     int fd_ = -1;
     int width_ = 0;
@@ -61,7 +68,9 @@ private:
     int fps_ = 30;
     uint32_t pixfmt_ = 0;
     std::string pixfmt_str_;
+    size_t bytesperline_ = 0;
     bool streaming_ = false;
+    bool disconnected_ = false;
     std::vector<MmapBuffer> buffers_;
     void* tj_handle_ = nullptr;
 };

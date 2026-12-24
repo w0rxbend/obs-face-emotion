@@ -96,6 +96,7 @@ private:
     int64_t active_until_ms_ = 0;
     int64_t cooldown_until_ms_ = 0;
     int64_t release_start_ms_ = 0;
+    bool release_tracking_ = false;
     bool wait_release_ = false;
 };
 

@@ -118,7 +118,7 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 | **Auto-Framed Webcam** | `http://127.0.0.1:8787/camera?mirror=1` | `1280×720` or `600×600` | `?shape=circle` · `?shape=rounded&radius=28` · `?shape=fluid` · `?shape=flame` · `?shape=fireball` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?border=0\|1` · `?debug=1` |
 | **Gesture Reactions VFX** | `http://127.0.0.1:8787/reactions?mirror=1` | `1280×720` *(match canvas)* | `?debug=1` *(shows hands, detected poses, hold bar; keys `1`–`8` preview all 8 VFX)* |
 | **Emotion Emoji Overlay** | `http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1` | `1280×720` *(over `/camera`)* or `400×400` *(fixed badge)* | `?label=1` · `?style=unicode` · `?debug=1` *(keys `1`–`8` preview, `0` hide, `c` calibrate)* |
-| **Fluid, Flame & Fireball Mask** | `http://127.0.0.1:8787/mask?style=fireball&mode=ring&mirror=1` | `600×600` | `?style=fluid\|flame\|fireball` · `?mode=mask\|ring\|fire` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?motion=1` · `?reactive=1` · `?intensity=1.0` · `?preview=1` |
+| **Fluid, Flame & Fireball Mask** | `http://127.0.0.1:8787/mask?style=fireball&mode=ring&mirror=1` | `600×600` | `?style=fluid\|flame\|fireball` · `?mode=mask\|ring\|fire` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?motion=0\|1` · `?reactive=1` · `?intensity=1.0` · `?preview=1` |
 
 **Interactive Controls (OBS Right-Click → *Interact*):**
 - On `/camera`: **`r`** recenter framing · **`m`** toggle mirror · **`s`** cycle shapes (`rect → circle → rounded → fluid → flame → fireball`) · **`p`** cycle color palette

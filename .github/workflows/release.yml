@@ -33,9 +33,15 @@ jobs:
           - arch: arm64
             runner: ubuntu-22.04-arm
 
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: 1
+      CCACHE_MAXSIZE: 1G
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build & packaging dependencies
         run: |
@@ -54,7 +60,7 @@ jobs:
 
       - name: Cache ncnn source (20261020)
         id: cache-ncnn
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: third_party/ncnn
           key: ncnn-full-source-20261020
@@ -62,16 +68,20 @@ jobs:
       - name: Fetch ncnn source if not cached
         if: steps.cache-ncnn.outputs.cache-hit != 'true'
         run: |
+          NCNN_URL="https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip"
+          NCNN_SHA256="699d9acc67489eee0993a551ca1ebc247bbf0f4e33babe1dec810e6a9a52b988"
+          TMP_ZIP="$(mktemp "${RUNNER_TEMP:-/tmp}/ncnn-20261020.XXXXXX.zip")"
+          trap 'rm -f -- "${TMP_ZIP}"' EXIT
           mkdir -p third_party/ncnn
-          curl -fL -o /tmp/ncnn.zip \
-            https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip
-          unzip -q /tmp/ncnn.zip -d third_party/ncnn
-          rm -f /tmp/ncnn.zip
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
+            -o "${TMP_ZIP}" "${NCNN_URL}"
+          printf '%s  %s\n' "${NCNN_SHA256}" "${TMP_ZIP}" | sha256sum -c -
+          unzip -q "${TMP_ZIP}" -d third_party/ncnn
 
       - name: Cache ccache (${{ matrix.arch }})
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.ccache
+          path: ${{ runner.temp }}/ccache
           key: ccache-v1-${{ matrix.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**') }}
           restore-keys: |
             ccache-v1-${{ matrix.arch }}-
@@ -84,7 +94,6 @@ jobs:
           VERSION_OVERRIDE: ${{ inputs.version_override }}
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
-          CCACHE_MAXSIZE: 1G
         run: |
           if [[ -n "${VERSION_OVERRIDE}" ]]; then
             export SMARTCAM_VERSION="${VERSION_OVERRIDE#v}"
@@ -93,6 +102,22 @@ jobs:
           fi
           bash ./scripts/package.sh
           ccache -s || true
+
+      - name: Run ASan+UBSan unit tests
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSMARTCAM_SANITIZERS=ON \
+            -DSMARTCAM_EMBED_MODELS=OFF \
+            -DSMARTCAM_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-asan -j"${JOBS}"
+          ctest --test-dir build-asan --output-on-failure
 
       - name: Verify standalone binary from empty directory (zero external files)
         env:
@@ -113,13 +138,13 @@ jobs:
           ldd "${EMPTY_DIR}/obs-smartcam"
 
           echo "--- Max GLIBC symbol versions ---"
-          readelf --version-info "${EMPTY_DIR}/obs-smartcam" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+          LC_ALL=C readelf --version-info "${EMPTY_DIR}/obs-smartcam" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
 
           echo "--- Non-executable GNU_STACK hardening check ---"
-          STACK_FLAGS="$(readelf -W -l "${EMPTY_DIR}/obs-smartcam" | awk '/GNU_STACK/ { print $7 }')"
+          STACK_FLAGS="$(LC_ALL=C readelf -W -l "${EMPTY_DIR}/obs-smartcam" | awk '$1 == "GNU_STACK" { print $7 }')"
           echo "GNU_STACK flags: ${STACK_FLAGS}"
-          if [[ "${STACK_FLAGS}" == *E* ]]; then
-            echo "ERROR: Binary has executable stack!" >&2
+          if [[ "${STACK_FLAGS}" != "RW" ]]; then
+            echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'!" >&2
             exit 1
           fi
 
@@ -128,7 +153,8 @@ jobs:
           echo "${VER_OUT}"
           [[ "${VER_OUT}" == *"self-contained, 7 embedded models"* ]]
 
-          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --help | head -n 6)
+          HELP_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --help)"
+          printf '%s\n' "${HELP_OUT}" | sed -n '1,6p'
           (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-smartcam --list-devices)
 
           # Test 1: default embedded scrfd_10g_kps + enet_b0_8_best_vgaf + palm_full + hand_full
@@ -155,7 +181,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload build artifacts (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-linux-${{ matrix.arch }}
           path: |
@@ -167,7 +193,7 @@ jobs:
 
   release:
     name: Attest & Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -177,7 +203,7 @@ jobs:
 
     steps:
       - name: Download all architecture artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: dist-linux-*
           path: release-assets
@@ -195,7 +221,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Generate Sigstore SLSA build provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             release-assets/obs-smartcam-linux-*
@@ -261,7 +287,7 @@ jobs:
           EOF
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ steps.notes.outputs.prerelease == 'true' }}
           generate_release_notes: true

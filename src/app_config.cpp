@@ -1,5 +1,7 @@
 #include "app_config.hpp"
 
+#include "features/format_utils.hpp"
+
 #include <algorithm>
 #include <iostream>
 #include <thread>
@@ -74,6 +76,7 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
     cfg.threads = std::min(8, static_cast<int>(std::max(1u, std::thread::hardware_concurrency())));
 
     std::string emotions_csv;
+    bool has_emotions_arg = false;
     bool include_neutral = false;
     std::string frame_aspect = "auto";
     std::string frame_size = "auto";
@@ -88,146 +91,142 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
             out = argv[++i];
             return true;
         };
-
-        try {
+        auto parse_int_arg = [&](const std::string& flag, int& target) -> bool {
             std::string val;
-            if (a == "-h" || a == "--help") {
-                cfg.show_help = true;
-                return true;
-            } else if (a == "-v" || a == "--version") {
-                cfg.show_version = true;
-                return true;
-            } else if (a == "-l" || a == "--list-devices") {
-                cfg.list_devices = true;
-            } else if (a == "--emotion") {
-                cfg.enable_emotion = true;
-            } else if (a == "--no-emotion") {
-                cfg.enable_emotion = false;
-            } else if (a == "--camera") {
-                cfg.enable_camera = true;
-            } else if (a == "--no-camera") {
-                cfg.enable_camera = false;
-            } else if (a == "--reactions") {
-                cfg.enable_reactions = true;
-            } else if (a == "--no-reactions") {
-                cfg.enable_reactions = false;
-            } else if (a == "--auto-frame") {
-                cfg.framing.enabled = true;
-            } else if (a == "--no-auto-frame") {
-                cfg.framing.enabled = false;
-            } else if (a == "-d" || a == "--device") {
-                if (!need_val(a, cfg.device)) return false;
-            } else if (a == "--image") {
-                if (!need_val(a, cfg.image_path)) return false;
-            } else if (a == "--models-dir") {
-                if (!need_val(a, cfg.models_dir)) return false;
-            } else if (a == "-m" || a == "--model") {
-                if (!need_val(a, cfg.emotion_model)) return false;
-            } else if (a == "-t" || a == "--threshold") {
-                if (!need_val(a, val)) return false;
-                cfg.trigger.threshold = std::stof(val);
-            } else if (a == "--hysteresis") {
-                if (!need_val(a, val)) return false;
-                cfg.trigger.hysteresis = std::stof(val);
-            } else if (a == "--hold-ms") {
-                if (!need_val(a, val)) return false;
-                cfg.trigger.hold_ms = std::stoll(val);
-            } else if (a == "--smooth") {
-                if (!need_val(a, val)) return false;
-                cfg.trigger.smooth_alpha = std::stof(val);
-            } else if (a == "--emotions") {
-                if (!need_val(a, emotions_csv)) return false;
-            } else if (a == "--include-neutral") {
-                include_neutral = true;
-            } else if (a == "--calibrate") {
-                cfg.calibrate = true;
-            } else if (a == "--calibrate-ms") {
-                if (!need_val(a, val)) return false;
-                cfg.calibrate_ms = std::stoll(val);
-                cfg.calibrate = true;
-            } else if (a == "--neutral-bias") {
-                if (!need_val(a, val)) return false;
-                cfg.neutral_bias = std::stof(val);
-            } else if (a == "--face-model") {
-                if (!need_val(a, cfg.face_model)) return false;
-            } else if (a == "--face-size") {
-                if (!need_val(a, val)) return false;
-                cfg.face_input_size = std::stoi(val);
-            } else if (a == "--face-conf") {
-                if (!need_val(a, val)) return false;
-                cfg.face_conf = std::stof(val);
-            } else if (a == "--frame-aspect") {
-                if (!need_val(a, frame_aspect)) return false;
-            } else if (a == "--frame-size") {
-                if (!need_val(a, frame_size)) return false;
-            } else if (a == "--frame-fill") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.face_fill = std::stof(val);
-            } else if (a == "--frame-headroom") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.headroom = std::stof(val);
-            } else if (a == "--frame-min-zoom") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.min_zoom = std::stof(val);
-            } else if (a == "--frame-max-zoom") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.max_zoom = std::stof(val);
-            } else if (a == "--frame-smooth") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.smooth_tau_sec = std::stof(val);
-            } else if (a == "--frame-deadzone") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.deadzone = std::stof(val);
-            } else if (a == "--frame-lost-ms") {
-                if (!need_val(a, val)) return false;
-                cfg.framing.lost_hold_ms = std::stoll(val);
-            } else if (a == "--jpeg-quality") {
-                if (!need_val(a, val)) return false;
-                cfg.jpeg_quality = std::stoi(val);
-            } else if (a == "--reaction-hold-ms") {
-                if (!need_val(a, val)) return false;
-                cfg.reactions.hold_ms = std::stoll(val);
-            } else if (a == "--reaction-cooldown-ms") {
-                if (!need_val(a, val)) return false;
-                cfg.reactions.cooldown_ms = std::stoll(val);
-            } else if (a == "--hand-conf") {
-                if (!need_val(a, val)) return false;
-                cfg.hand_conf = std::stof(val);
-            } else if (a == "--hand-skip") {
-                if (!need_val(a, val)) return false;
-                cfg.hand_skip = std::max(1, std::stoi(val));
-            } else if (a == "--host") {
-                if (!need_val(a, cfg.host)) return false;
-            } else if (a == "-p" || a == "--port") {
-                if (!need_val(a, val)) return false;
-                cfg.port = std::stoi(val);
-            } else if (a == "--out-svg") {
-                if (!need_val(a, cfg.out_svg)) return false;
-            } else if (a == "--width") {
-                if (!need_val(a, val)) return false;
-                cfg.width = std::stoi(val);
-            } else if (a == "--height") {
-                if (!need_val(a, val)) return false;
-                cfg.height = std::stoi(val);
-            } else if (a == "--fps") {
-                if (!need_val(a, val)) return false;
-                cfg.fps = std::stoi(val);
-            } else if (a == "--cpu") {
-                cfg.use_vulkan = false;
-            } else if (a == "--threads") {
-                if (!need_val(a, val)) return false;
-                cfg.threads = std::stoi(val);
-            } else if (a == "--max-frames") {
-                if (!need_val(a, val)) return false;
-                cfg.max_frames = std::stoi(val);
-            } else if (a == "-q" || a == "--quiet") {
-                cfg.quiet = true;
-            } else {
-                err = "Unknown option: " + a + " (use --help)";
+            if (!need_val(flag, val)) return false;
+            if (!parse_strict_int(val, target)) {
+                err = "Invalid integer value for " + flag + ": '" + val + "'";
                 return false;
             }
-        } catch (...) {
-            err = "Invalid numeric value for " + a;
+            return true;
+        };
+        auto parse_i64_arg = [&](const std::string& flag, int64_t& target) -> bool {
+            std::string val;
+            if (!need_val(flag, val)) return false;
+            if (!parse_strict_int64(val, target)) {
+                err = "Invalid integer value for " + flag + ": '" + val + "'";
+                return false;
+            }
+            return true;
+        };
+        auto parse_float_arg = [&](const std::string& flag, float& target) -> bool {
+            std::string val;
+            if (!need_val(flag, val)) return false;
+            if (!parse_strict_float(val, target)) {
+                err = "Invalid numeric value for " + flag + ": '" + val + "'";
+                return false;
+            }
+            return true;
+        };
+
+        if (a == "-h" || a == "--help") {
+            cfg.show_help = true;
+            return true;
+        } else if (a == "-v" || a == "--version") {
+            cfg.show_version = true;
+            return true;
+        } else if (a == "-l" || a == "--list-devices") {
+            cfg.list_devices = true;
+        } else if (a == "--emotion") {
+            cfg.enable_emotion = true;
+        } else if (a == "--no-emotion") {
+            cfg.enable_emotion = false;
+        } else if (a == "--camera") {
+            cfg.enable_camera = true;
+        } else if (a == "--no-camera") {
+            cfg.enable_camera = false;
+        } else if (a == "--reactions") {
+            cfg.enable_reactions = true;
+        } else if (a == "--no-reactions") {
+            cfg.enable_reactions = false;
+        } else if (a == "--auto-frame") {
+            cfg.framing.enabled = true;
+        } else if (a == "--no-auto-frame") {
+            cfg.framing.enabled = false;
+        } else if (a == "-d" || a == "--device") {
+            if (!need_val(a, cfg.device)) return false;
+        } else if (a == "--image") {
+            if (!need_val(a, cfg.image_path)) return false;
+        } else if (a == "--models-dir") {
+            if (!need_val(a, cfg.models_dir)) return false;
+        } else if (a == "-m" || a == "--model") {
+            if (!need_val(a, cfg.emotion_model)) return false;
+        } else if (a == "-t" || a == "--threshold") {
+            if (!parse_float_arg(a, cfg.trigger.threshold)) return false;
+        } else if (a == "--hysteresis") {
+            if (!parse_float_arg(a, cfg.trigger.hysteresis)) return false;
+        } else if (a == "--hold-ms") {
+            if (!parse_i64_arg(a, cfg.trigger.hold_ms)) return false;
+        } else if (a == "--smooth") {
+            if (!parse_float_arg(a, cfg.trigger.smooth_alpha)) return false;
+        } else if (a == "--emotions") {
+            if (!need_val(a, emotions_csv)) return false;
+            has_emotions_arg = true;
+        } else if (a == "--include-neutral") {
+            include_neutral = true;
+        } else if (a == "--calibrate") {
+            cfg.calibrate = true;
+        } else if (a == "--calibrate-ms") {
+            if (!parse_i64_arg(a, cfg.calibrate_ms)) return false;
+            cfg.calibrate = true;
+        } else if (a == "--neutral-bias") {
+            if (!parse_float_arg(a, cfg.neutral_bias)) return false;
+        } else if (a == "--face-model") {
+            if (!need_val(a, cfg.face_model)) return false;
+        } else if (a == "--face-size") {
+            if (!parse_int_arg(a, cfg.face_input_size)) return false;
+        } else if (a == "--face-conf") {
+            if (!parse_float_arg(a, cfg.face_conf)) return false;
+        } else if (a == "--frame-aspect") {
+            if (!need_val(a, frame_aspect)) return false;
+        } else if (a == "--frame-size") {
+            if (!need_val(a, frame_size)) return false;
+        } else if (a == "--frame-fill") {
+            if (!parse_float_arg(a, cfg.framing.face_fill)) return false;
+        } else if (a == "--frame-headroom") {
+            if (!parse_float_arg(a, cfg.framing.headroom)) return false;
+        } else if (a == "--frame-min-zoom") {
+            if (!parse_float_arg(a, cfg.framing.min_zoom)) return false;
+        } else if (a == "--frame-max-zoom") {
+            if (!parse_float_arg(a, cfg.framing.max_zoom)) return false;
+        } else if (a == "--frame-smooth") {
+            if (!parse_float_arg(a, cfg.framing.smooth_tau_sec)) return false;
+        } else if (a == "--frame-deadzone") {
+            if (!parse_float_arg(a, cfg.framing.deadzone)) return false;
+        } else if (a == "--frame-lost-ms") {
+            if (!parse_i64_arg(a, cfg.framing.lost_hold_ms)) return false;
+        } else if (a == "--jpeg-quality") {
+            if (!parse_int_arg(a, cfg.jpeg_quality)) return false;
+        } else if (a == "--reaction-hold-ms") {
+            if (!parse_i64_arg(a, cfg.reactions.hold_ms)) return false;
+        } else if (a == "--reaction-cooldown-ms") {
+            if (!parse_i64_arg(a, cfg.reactions.cooldown_ms)) return false;
+        } else if (a == "--hand-conf") {
+            if (!parse_float_arg(a, cfg.hand_conf)) return false;
+        } else if (a == "--hand-skip") {
+            if (!parse_int_arg(a, cfg.hand_skip)) return false;
+        } else if (a == "--host") {
+            if (!need_val(a, cfg.host)) return false;
+        } else if (a == "-p" || a == "--port") {
+            if (!parse_int_arg(a, cfg.port)) return false;
+        } else if (a == "--out-svg") {
+            if (!need_val(a, cfg.out_svg)) return false;
+        } else if (a == "--width") {
+            if (!parse_int_arg(a, cfg.width)) return false;
+        } else if (a == "--height") {
+            if (!parse_int_arg(a, cfg.height)) return false;
+        } else if (a == "--fps") {
+            if (!parse_int_arg(a, cfg.fps)) return false;
+        } else if (a == "--cpu") {
+            cfg.use_vulkan = false;
+        } else if (a == "--threads") {
+            if (!parse_int_arg(a, cfg.threads)) return false;
+        } else if (a == "--max-frames") {
+            if (!parse_int_arg(a, cfg.max_frames)) return false;
+        } else if (a == "-q" || a == "--quiet") {
+            cfg.quiet = true;
+        } else {
+            err = "Unknown option: " + a + " (use --help)";
             return false;
         }
     }
@@ -241,13 +240,118 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         return false;
     }
 
-    if (include_neutral) {
-        cfg.trigger.enabled[5] = true;
+    if (cfg.port < 1 || cfg.port > 65535) {
+        err = "Invalid --port (expected 1..65535)";
+        return false;
     }
-    if (!emotions_csv.empty()) {
+    if (cfg.width < 64 || cfg.height < 64) {
+        err = "Invalid capture dimensions (--width and --height must be >= 64)";
+        return false;
+    }
+    if (cfg.fps < 1) {
+        err = "Invalid --fps (must be >= 1)";
+        return false;
+    }
+    if (cfg.threads < 1) {
+        err = "Invalid --threads (must be >= 1)";
+        return false;
+    }
+    if (cfg.face_input_size < 64) {
+        err = "Invalid --face-size (must be >= 64)";
+        return false;
+    }
+    if (cfg.jpeg_quality < 30 || cfg.jpeg_quality > 98) {
+        err = "Invalid --jpeg-quality (expected 30..98)";
+        return false;
+    }
+    if (cfg.hand_skip < 1) {
+        err = "Invalid --hand-skip (must be >= 1)";
+        return false;
+    }
+    if (cfg.max_frames < 0) {
+        err = "Invalid --max-frames (must be >= 0)";
+        return false;
+    }
+    if (cfg.face_conf < 0.0f || cfg.face_conf > 1.0f) {
+        err = "Invalid --face-conf (expected 0..1)";
+        return false;
+    }
+    if (cfg.hand_conf < 0.0f || cfg.hand_conf > 1.0f) {
+        err = "Invalid --hand-conf (expected 0..1)";
+        return false;
+    }
+    if (cfg.trigger.threshold < 0.0f || cfg.trigger.threshold > 1.0f) {
+        err = "Invalid --threshold (expected 0..1)";
+        return false;
+    }
+    if (cfg.trigger.hysteresis < 0.0f || cfg.trigger.hysteresis > 1.0f) {
+        err = "Invalid --hysteresis (expected 0..1)";
+        return false;
+    }
+    if (cfg.trigger.smooth_alpha < 0.0f || cfg.trigger.smooth_alpha > 0.95f) {
+        err = "Invalid --smooth (expected 0..0.95)";
+        return false;
+    }
+    if (cfg.trigger.hold_ms < 0) {
+        err = "Invalid --hold-ms (must be >= 0)";
+        return false;
+    }
+    if (cfg.calibrate_ms < 0) {
+        err = "Invalid --calibrate-ms (must be >= 0)";
+        return false;
+    }
+    if (cfg.neutral_bias < 0.0f) {
+        err = "Invalid --neutral-bias (must be >= 0)";
+        return false;
+    }
+    if (cfg.framing.face_fill < 0.12f || cfg.framing.face_fill > 0.85f) {
+        err = "Invalid --frame-fill (expected 0.12..0.85)";
+        return false;
+    }
+    if (cfg.framing.headroom < 0.18f || cfg.framing.headroom > 0.65f) {
+        err = "Invalid --frame-headroom (expected 0.18..0.65)";
+        return false;
+    }
+    if (cfg.framing.min_zoom < 1.0f || cfg.framing.min_zoom > 6.0f) {
+        err = "Invalid --frame-min-zoom (expected 1..6)";
+        return false;
+    }
+    if (cfg.framing.max_zoom < 1.0f || cfg.framing.max_zoom > 6.0f) {
+        err = "Invalid --frame-max-zoom (expected 1..6)";
+        return false;
+    }
+    if (cfg.framing.min_zoom > cfg.framing.max_zoom) {
+        err = "Invalid zoom range (--frame-min-zoom must be <= --frame-max-zoom)";
+        return false;
+    }
+    if (cfg.framing.smooth_tau_sec < 0.0f) {
+        err = "Invalid --frame-smooth (must be >= 0)";
+        return false;
+    }
+    if (cfg.framing.deadzone < 0.0f || cfg.framing.deadzone > 0.35f) {
+        err = "Invalid --frame-deadzone (expected 0..0.35)";
+        return false;
+    }
+    if (cfg.framing.lost_hold_ms < 0) {
+        err = "Invalid --frame-lost-ms (must be >= 0)";
+        return false;
+    }
+    if (cfg.reactions.hold_ms < 0) {
+        err = "Invalid --reaction-hold-ms (must be >= 0)";
+        return false;
+    }
+    if (cfg.reactions.cooldown_ms < 0) {
+        err = "Invalid --reaction-cooldown-ms (must be >= 0)";
+        return false;
+    }
+
+    if (has_emotions_arg) {
         if (!parse_emotion_list(emotions_csv, cfg.trigger.enabled, err)) {
             return false;
         }
+    }
+    if (include_neutral) {
+        cfg.trigger.enabled[5] = true;
     }
 
     if (cfg.face_model == "scrfd_10g_kps" || cfg.face_model == "scrfd_10g") {
@@ -281,7 +385,13 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         return false;
     }
     if (cfg.req_frame_width > 0 && cfg.req_frame_height > 0 && cfg.framing.target_aspect <= 0.0f) {
-        cfg.framing.target_aspect = static_cast<float>(cfg.req_frame_width) / static_cast<float>(cfg.req_frame_height);
+        const float derived_aspect =
+            static_cast<float>(cfg.req_frame_width) / static_cast<float>(cfg.req_frame_height);
+        if (!std::isfinite(derived_aspect) || derived_aspect < 0.2f || derived_aspect > 5.0f) {
+            err = "Derived aspect ratio from --frame-size is out of supported range [0.2, 5.0]: " + frame_size;
+            return false;
+        }
+        cfg.framing.target_aspect = derived_aspect;
     }
 
     return true;

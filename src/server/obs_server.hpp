@@ -6,14 +6,30 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace ofe {
+
+struct HttpRequestLine {
+    std::string_view method;
+    std::string_view target;
+    std::string_view query;
+    std::string_view version;
+};
+
+// Pure HTTP parsing and validation helpers (exposed for unit testing).
+bool parse_http_request_line(std::string_view raw, HttpRequestLine& out);
+std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key);
+bool is_loopback_origin(std::string_view origin);
 
 struct ServerConfig {
     std::string host = "127.0.0.1";
@@ -52,16 +68,55 @@ public:
     ReactionKind take_manual_reaction_request();
 
     int video_client_count() const { return active_mjpeg_clients_.load(); }
+    size_t sse_client_count() const;
     std::string base_url() const;
 
 private:
+    class SseChannel {
+    public:
+        void reset(std::string initial_json);
+        std::string snapshot() const;
+        void publish(std::string json);
+        bool attach(int client_fd, std::string_view origin);
+        void prune_disconnected();
+        void close_all();
+        size_t client_count() const;
+
+    private:
+        struct Client {
+            int fd = -1;
+            std::string pending;
+            size_t pending_offset = 0;
+            int stall_count = 0;
+        };
+
+        static bool flush_pending_locked(Client& c);
+        static bool send_frame_locked(Client& c, const std::string& sse_msg);
+        void prune_disconnected_locked();
+
+        mutable std::mutex mu_;
+        std::string latest_json_;
+        std::vector<Client> clients_;
+        bool closed_ = false;
+    };
+
     struct MjpegClient {
         int fd = -1;
+        std::string origin;
         std::atomic<bool> done{false};
         std::thread worker;
     };
 
+    enum class HttpReadStatus {
+        Ok,
+        ClosedOrTimeout,
+        Malformed,
+        HeadersTooLarge,
+    };
+
     void accept_loop();
+    void http_worker_loop();
+    HttpReadStatus read_http_request(int client_fd, std::string& out) const;
     void handle_client(int client_fd);
     void mjpeg_client_loop(MjpegClient* client);
     void reap_finished_mjpeg_clients();
@@ -69,9 +124,11 @@ private:
     std::string status_json() const;
 
     ServerConfig cfg_{};
+    std::mutex svg_mu_;
     std::string last_svg_emotion_ = "__init__";
 
     int listen_fd_ = -1;
+    int wake_fd_ = -1;
     std::atomic<bool> running_{false};
     std::atomic<bool> calibrate_req_{false};
     std::atomic<bool> calibrate_reset_req_{false};
@@ -81,20 +138,17 @@ private:
     std::atomic<int> pending_snapshots_{0};
     std::thread accept_thread_;
 
-    // Independent emotion SSE channel
-    std::mutex emotion_mu_;
-    std::string latest_emotion_json_;
-    std::vector<int> emotion_sse_clients_;
+    // Bounded worker pool for short HTTP requests (prevents accept_loop HOL blocking)
+    std::mutex http_queue_mu_;
+    std::condition_variable http_queue_cv_;
+    std::deque<int> http_client_queue_;
+    bool http_stopping_ = false;
+    std::vector<std::thread> http_workers_;
 
-    // Independent framing SSE channel
-    std::mutex framing_mu_;
-    std::string latest_framing_json_;
-    std::vector<int> framing_sse_clients_;
-
-    // Independent reactions SSE channel
-    std::mutex reaction_mu_;
-    std::string latest_reaction_json_;
-    std::vector<int> reaction_sse_clients_;
+    // Independent SSE channels
+    SseChannel emotion_sse_;
+    SseChannel framing_sse_;
+    SseChannel reaction_sse_;
 
     // Independent MJPEG video broadcaster
     std::mutex video_mu_;

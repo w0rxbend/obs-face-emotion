@@ -5,9 +5,14 @@
 #include "server/obs_server.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -23,30 +28,77 @@ public:
     AsyncVideoWorker(const AsyncVideoWorker&) = delete;
     AsyncVideoWorker& operator=(const AsyncVideoWorker&) = delete;
 
-    void start(ObsServer* server, int out_w, int out_h, int jpeg_quality) {
+    bool start(ObsServer* server, int out_w, int out_h, int jpeg_quality) {
         stop();
+        if (!server || out_w <= 0 || out_h <= 0) {
+            server_ = nullptr;
+            out_w_ = 0;
+            out_h_ = 0;
+            return false;
+        }
+        const size_t uw = static_cast<size_t>(out_w);
+        const size_t uh = static_cast<size_t>(out_h);
+        if (uw > std::numeric_limits<size_t>::max() / 3 / uh) {
+            server_ = nullptr;
+            out_w_ = 0;
+            out_h_ = 0;
+            return false;
+        }
         server_ = server;
         out_w_ = out_w;
         out_h_ = out_h;
         quality_ = jpeg_quality;
-        framed_rgb_.resize(static_cast<size_t>(out_w_) * static_cast<size_t>(out_h_) * 3);
-        running_.store(true);
+        framed_rgb_.resize(uw * uh * 3);
+        staging_rgb_.clear();
+        encode_error_count_.store(0, std::memory_order_relaxed);
+        last_err_log_time_ = std::chrono::steady_clock::time_point{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_rgb_.clear();
+            pending_w_ = 0;
+            pending_h_ = 0;
+            pending_crop_ = CropRect{};
+            has_pending_ = false;
+            running_.store(true, std::memory_order_release);
+        }
         worker_ = std::thread(&AsyncVideoWorker::loop, this);
+        return true;
     }
 
     void stop() {
-        running_.store(false);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            running_.store(false, std::memory_order_release);
+            has_pending_ = false;
+            pending_rgb_.clear();
+            pending_w_ = 0;
+            pending_h_ = 0;
+        }
         cv_.notify_all();
         if (worker_.joinable()) {
             worker_.join();
         }
     }
 
+    bool is_running() const { return running_.load(std::memory_order_acquire); }
+    uint64_t encode_error_count() const { return encode_error_count_.load(std::memory_order_relaxed); }
+
     // Submit the latest RGB frame + crop rect; overwrites any unconsumed previous slot immediately.
     void submit(const std::vector<uint8_t>& rgb, int src_w, int src_h, const CropRect& crop) {
+        if (!running_.load(std::memory_order_acquire)) return;
+        if (src_w <= 0 || src_h <= 0) return;
+        const size_t uw = static_cast<size_t>(src_w);
+        const size_t uh = static_cast<size_t>(src_h);
+        if (uw > std::numeric_limits<size_t>::max() / 3 / uh) return;
+        const size_t required_bytes = uw * uh * 3;
+        if (rgb.size() < required_bytes) return;
+
+        // Copy into producer-owned staging buffer outside mu_, then swap O(1) under mu_.
+        staging_rgb_.assign(rgb.data(), rgb.data() + required_bytes);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            pending_rgb_ = rgb;
+            if (!running_.load(std::memory_order_relaxed)) return;
+            pending_rgb_.swap(staging_rgb_);
             pending_w_ = src_w;
             pending_h_ = src_h;
             pending_crop_ = crop;
@@ -58,26 +110,38 @@ public:
 private:
     void loop() {
         std::vector<uint8_t> work_rgb;
-        while (running_.load()) {
+        while (running_.load(std::memory_order_acquire)) {
             int sw = 0, sh = 0;
             CropRect crop{};
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return !running_.load() || has_pending_; });
-                if (!running_.load()) break;
+                cv_.wait(lk, [&] { return !running_.load(std::memory_order_acquire) || has_pending_; });
+                if (!running_.load(std::memory_order_acquire)) break;
                 work_rgb.swap(pending_rgb_);
                 sw = pending_w_;
                 sh = pending_h_;
                 crop = pending_crop_;
                 has_pending_ = false;
             }
-            if (work_rgb.empty() || sw <= 0 || sh <= 0) continue;
+            if (sw <= 0 || sh <= 0) continue;
+            const size_t usw = static_cast<size_t>(sw);
+            const size_t ush = static_cast<size_t>(sh);
+            if (usw > std::numeric_limits<size_t>::max() / 3 / ush) continue;
+            if (work_rgb.size() < usw * ush * 3) continue;
 
             crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
             std::vector<uint8_t> jpeg_bytes;
             std::string jerr;
             if (encoder_.encode_rgb(framed_rgb_.data(), out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
                 server_->publish_video(std::move(jpeg_bytes));
+            } else {
+                const uint64_t errs = encode_error_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+                const auto now = std::chrono::steady_clock::now();
+                if (errs == 1 || (now - last_err_log_time_) >= std::chrono::seconds(5)) {
+                    last_err_log_time_ = now;
+                    std::fprintf(stderr, "AsyncVideoWorker: JPEG encode failed (#%llu): %s\n",
+                                 static_cast<unsigned long long>(errs), jerr.c_str());
+                }
             }
         }
     }
@@ -87,11 +151,14 @@ private:
     int out_h_ = 0;
     int quality_ = 85;
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> encode_error_count_{0};
+    std::chrono::steady_clock::time_point last_err_log_time_{};
     std::thread worker_;
 
     std::mutex mu_;
     std::condition_variable cv_;
     bool has_pending_ = false;
+    std::vector<uint8_t> staging_rgb_;
     std::vector<uint8_t> pending_rgb_;
     int pending_w_ = 0;
     int pending_h_ = 0;

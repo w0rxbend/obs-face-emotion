@@ -2086,17 +2086,20 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
       }
     }
     if (st.enabled === false) return;
-    const tid = Number(st.trigger_id || 0);
-    if (lastTriggerId === -1) {
+    const rawTid = Number(st.trigger_id);
+    const tid = Number.isFinite(rawTid) ? rawTid : 0;
+    if (lastTriggerId === -1 || tid < lastTriggerId) {
       lastTriggerId = tid;
       if (st.active && st.reaction && st.reaction !== "none") {
         triggerEffect(st.reaction, st.anchor);
       }
       return;
     }
-    if (tid > lastTriggerId && st.reaction && st.reaction !== "none") {
+    if (tid > lastTriggerId) {
       lastTriggerId = tid;
-      triggerEffect(st.reaction, st.anchor);
+      if (st.active && st.reaction && st.reaction !== "none") {
+        triggerEffect(st.reaction, st.anchor);
+      }
     }
   }
 
@@ -2113,17 +2116,18 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
     const src = new EventSource("/api/reactions/events");
     es = src;
     src.onopen = () => {
-      if (myGen !== connGen || destroyed) { src.close(); return; }
+      if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       retryDelayMs = 500;
     };
     src.onmessage = (ev) => {
-      if (myGen !== connGen || destroyed) return;
+      if (myGen !== connGen || destroyed || es !== src) return;
       try { applyState(JSON.parse(ev.data)); } catch {}
     };
     src.onerror = () => {
-      if (myGen !== connGen || destroyed) return;
+      if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
-      if (es === src) es = null;
+      es = null;
+      if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
       const delay = retryDelayMs;
       retryDelayMs = Math.min(5000, retryDelayMs * 2);
       retryTimer = setTimeout(() => { retryTimer = null; connect(); }, delay);
@@ -2133,6 +2137,9 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopLoop();
+      effects.length = 0;
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.clearRect(0, 0, W, H);
       disconnect();
     } else {
       connect();
@@ -2143,12 +2150,14 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   window.addEventListener("pagehide", () => { destroyed = true; stopLoop(); disconnect(); });
   window.addEventListener("beforeunload", () => { destroyed = true; stopLoop(); disconnect(); });
 
-  const PREVIEW = ["thumbs_up", "thumbs_down", "balloons", "confetti", "fireworks", "rain", "hearts", "lasers"];
-  window.addEventListener("keydown", (e) => {
-    if (e.key >= "1" && e.key <= "8") {
-      triggerEffect(PREVIEW[Number(e.key) - 1], { x: 0.5, y: 0.5 });
-    }
-  });
+  if (debugMode) {
+    const PREVIEW = ["thumbs_up", "thumbs_down", "balloons", "confetti", "fireworks", "rain", "hearts", "lasers"];
+    window.addEventListener("keydown", (e) => {
+      if (e.key >= "1" && e.key <= "8") {
+        triggerEffect(PREVIEW[Number(e.key) - 1], { x: 0.5, y: 0.5 });
+      }
+    });
+  }
 
   connect();
 })();

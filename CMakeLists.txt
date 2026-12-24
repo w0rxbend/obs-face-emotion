@@ -10,6 +10,7 @@ endif()
 
 option(SMARTCAM_EMBED_MODELS "Embed ncnn AI models directly in .rodata for a single self-contained binary" ON)
 option(SMARTCAM_STATIC_TURBOJPEG "Statically link libturbojpeg.a when available for a self-contained binary" ON)
+option(SMARTCAM_SANITIZERS "Enable ASan+UBSan on obs_smartcam_core, obs-smartcam, and test targets" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,8 +29,11 @@ set(SMARTCAM_TURBOJPEG_TARGET PkgConfig::TURBOJPEG)
 if(SMARTCAM_STATIC_TURBOJPEG)
     find_library(TURBOJPEG_STATIC_LIB
         NAMES libturbojpeg.a
-        PATHS
+        HINTS
+            "${TURBOJPEG_LIBDIR}"
             ${TURBOJPEG_LIBRARY_DIRS}
+            "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}"
+        PATHS
             /usr/lib/x86_64-linux-gnu
             /usr/lib/aarch64-linux-gnu
             /usr/lib64
@@ -41,11 +45,19 @@ if(SMARTCAM_STATIC_TURBOJPEG)
         find_library(TURBOJPEG_STATIC_LIB NAMES libturbojpeg.a)
     endif()
     if(TURBOJPEG_STATIC_LIB)
+        set(SMARTCAM_TURBOJPEG_INCLUDE_DIRS "${TURBOJPEG_INCLUDE_DIRS}")
+        if(NOT SMARTCAM_TURBOJPEG_INCLUDE_DIRS AND TURBOJPEG_INCLUDEDIR)
+            set(SMARTCAM_TURBOJPEG_INCLUDE_DIRS "${TURBOJPEG_INCLUDEDIR}")
+        endif()
         add_library(smartcam_turbojpeg STATIC IMPORTED)
         set_target_properties(smartcam_turbojpeg PROPERTIES
             IMPORTED_LOCATION "${TURBOJPEG_STATIC_LIB}"
-            INTERFACE_INCLUDE_DIRECTORIES "${TURBOJPEG_INCLUDE_DIRS}"
         )
+        if(SMARTCAM_TURBOJPEG_INCLUDE_DIRS)
+            set_target_properties(smartcam_turbojpeg PROPERTIES
+                INTERFACE_INCLUDE_DIRECTORIES "${SMARTCAM_TURBOJPEG_INCLUDE_DIRS}"
+            )
+        endif()
         set(SMARTCAM_TURBOJPEG_TARGET smartcam_turbojpeg)
         message(STATUS "obs-smartcam: statically linking ${TURBOJPEG_STATIC_LIB}")
     else()
@@ -66,6 +78,7 @@ set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
 set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NCNN_PYTHON OFF CACHE BOOL "" FORCE)
 set(NCNN_DISABLE_RTTI OFF CACHE BOOL "" FORCE)
+set(ENABLE_RTTI ON CACHE BOOL "" FORCE)
 set(NCNN_DISABLE_EXCEPTION OFF CACHE BOOL "" FORCE)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn/CMakeLists.txt")
@@ -109,11 +122,16 @@ target_link_libraries(obs-smartcam PRIVATE
     Threads::Threads
 )
 target_link_options(obs-smartcam PRIVATE
-    -static-libstdc++
-    -static-libgcc
     -Wl,--as-needed
     -Wl,-z,relro,-z,now
+    -Wl,-z,noexecstack
 )
+if(NOT SMARTCAM_SANITIZERS)
+    target_link_options(obs-smartcam PRIVATE
+        -static-libstdc++
+        -static-libgcc
+    )
+endif()
 target_compile_definitions(obs-smartcam PRIVATE SMARTCAM_VERSION="${SMARTCAM_VERSION}")
 target_compile_options(obs-smartcam PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -138,3 +156,102 @@ add_executable(reactions_test tests/reactions_test.cpp)
 target_link_libraries(reactions_test PRIVATE obs_smartcam_core)
 target_compile_options(reactions_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME reactions_test COMMAND reactions_test)
+
+add_executable(capture_vision_test
+    tests/capture_vision_test.cpp
+    src/capture/v4l2_camera.cpp
+    src/capture/jpeg_encoder.cpp
+    src/vision/face_detector.cpp
+    src/vision/hand_detector.cpp
+    src/vision/emotion.cpp
+)
+target_include_directories(capture_vision_test PRIVATE src)
+target_link_libraries(capture_vision_test PRIVATE
+    obs_smartcam_core
+    ncnn
+    ${SMARTCAM_TURBOJPEG_TARGET}
+    Threads::Threads
+)
+target_compile_definitions(capture_vision_test PRIVATE
+    SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+)
+target_compile_options(capture_vision_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME capture_vision_test COMMAND capture_vision_test)
+
+add_executable(main_cli_test
+    tests/main_cli_test.cpp
+    src/capture/jpeg_encoder.cpp
+)
+target_include_directories(main_cli_test PRIVATE src)
+target_link_libraries(main_cli_test PRIVATE
+    ${SMARTCAM_TURBOJPEG_TARGET}
+)
+target_compile_definitions(main_cli_test PRIVATE
+    SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+)
+target_compile_options(main_cli_test PRIVATE -Wall -Wextra -Wpedantic)
+add_dependencies(main_cli_test obs-smartcam)
+add_test(NAME main_cli_test COMMAND main_cli_test $<TARGET_FILE:obs-smartcam>)
+
+add_executable(obs_server_test tests/obs_server_test.cpp)
+target_link_libraries(obs_server_test PRIVATE obs_smartcam_core)
+target_compile_options(obs_server_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME obs_server_test COMMAND obs_server_test)
+
+add_executable(app_config_test tests/app_config_test.cpp)
+target_link_libraries(app_config_test PRIVATE obs_smartcam_core)
+target_compile_options(app_config_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME app_config_test COMMAND app_config_test)
+
+add_executable(server_test tests/server_test.cpp)
+target_link_libraries(server_test PRIVATE obs_smartcam_core)
+target_compile_options(server_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME server_test COMMAND server_test)
+
+add_executable(vision_test
+    tests/vision_test.cpp
+    src/vision/face_detector.cpp
+    src/vision/hand_detector.cpp
+    src/vision/emotion.cpp
+)
+target_include_directories(vision_test PRIVATE src)
+target_link_libraries(vision_test PRIVATE
+    obs_smartcam_core
+    ncnn
+    Threads::Threads
+)
+target_compile_definitions(vision_test PRIVATE
+    SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+)
+target_compile_options(vision_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME vision_test COMMAND vision_test)
+
+if(SMARTCAM_SANITIZERS)
+    target_compile_options(obs_smartcam_core PRIVATE
+        -fsanitize=address,undefined
+        -fno-omit-frame-pointer
+    )
+    target_link_options(obs_smartcam_core PUBLIC
+        -fsanitize=address,undefined
+    )
+    foreach(_san_target IN ITEMS
+        obs-smartcam
+        trigger_test
+        auto_framer_test
+        reactions_test
+        obs_server_test
+        capture_vision_test
+        main_cli_test
+        app_config_test
+        server_test
+        vision_test
+    )
+        target_compile_options(${_san_target} PRIVATE
+            -fsanitize=address,undefined
+            -fno-omit-frame-pointer
+        )
+        target_link_options(${_san_target} PRIVATE
+            -fsanitize=address,undefined
+        )
+    endforeach()
+endif()

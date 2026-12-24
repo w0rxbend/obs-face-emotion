@@ -1,30 +1,49 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build}"
 DIST_DIR="${DIST_DIR:-${ROOT_DIR}/dist}"
 
 detect_arch() {
-    case "$(uname -m)" in
+    local machine
+    machine="$(uname -m)"
+    case "${machine}" in
         x86_64|amd64)  echo "amd64" ;;
         aarch64|arm64) echo "arm64" ;;
         *)
-            echo "Unsupported architecture: $(uname -m)" >&2
+            echo "Unsupported architecture: ${machine}" >&2
             exit 1
             ;;
     esac
 }
 
-ARCH="${TARGET_ARCH:-$(detect_arch)}"
-VERSION="${SMARTCAM_VERSION:-$(awk -F'VERSION ' '/project\(obs-smartcam VERSION/ { split($2, a, " "); print a[1]; exit }' "${ROOT_DIR}/CMakeLists.txt")}"
+if [[ -n "${TARGET_ARCH:-}" ]]; then
+    ARCH="${TARGET_ARCH}"
+else
+    ARCH="$(detect_arch)"
+fi
+
+if [[ -n "${SMARTCAM_VERSION:-}" ]]; then
+    VERSION="${SMARTCAM_VERSION}"
+else
+    VERSION="$(awk -F'VERSION ' '/project\(obs-smartcam VERSION/ { split($2, a, " "); print a[1]; exit }' "${ROOT_DIR}/CMakeLists.txt")"
+fi
 VERSION="${VERSION#v}"
 
 PKG_BASE="obs-smartcam-linux-${ARCH}"
 STANDALONE_BIN="${DIST_DIR}/${PKG_BASE}"
 STAGE_DIR="${DIST_DIR}/${PKG_BASE}-stage"
+DEB_ROOT="${DIST_DIR}/deb-stage-${ARCH}"
 ARCHIVE="${DIST_DIR}/${PKG_BASE}.tar.gz"
 DEB_PKG="${DIST_DIR}/obs-smartcam_${VERSION}_${ARCH}.deb"
+CHECKSUMS_FILE="${DIST_DIR}/SHA256SUMS-${ARCH}.txt"
+
+cleanup() {
+    rm -rf -- "${STAGE_DIR}" "${DEB_ROOT}"
+}
+trap cleanup EXIT
 
 cd "${ROOT_DIR}"
 
@@ -35,11 +54,12 @@ cmake -S . -B "${BUILD_DIR}" -G Ninja \
     -DSMARTCAM_EMBED_MODELS=ON \
     -DSMARTCAM_STATIC_TURBOJPEG=ON
 
-cmake --build "${BUILD_DIR}" -j"$(nproc)"
+JOBS="$(nproc)"
+cmake --build "${BUILD_DIR}" -j"${JOBS}"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
 mkdir -p "${DIST_DIR}"
-rm -rf "${STAGE_DIR}" "${STANDALONE_BIN}" "${ARCHIVE}" "${DEB_PKG}" "${DIST_DIR}/${PKG_BASE}.sha256"
+rm -rf -- "${STAGE_DIR}" "${DEB_ROOT}" "${STANDALONE_BIN}" "${ARCHIVE}" "${DEB_PKG}" "${CHECKSUMS_FILE}"
 
 # 1. Standalone single-file binary (zero external libs/models needed)
 cp "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
@@ -48,7 +68,12 @@ chmod 0755 "${STANDALONE_BIN}"
 
 # 2. Strict DT_NEEDED audit: only core glibc libraries are allowed
 echo "==> Auditing ELF DT_NEEDED dependencies (${STANDALONE_BIN})"
-NEEDED="$(readelf -d "${STANDALONE_BIN}" | awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $5); print $5 }')"
+READELF_DYNAMIC="$(LC_ALL=C readelf -d "${STANDALONE_BIN}")"
+NEEDED="$(awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $NF); print $NF }' <<< "${READELF_DYNAMIC}")"
+if [[ -z "${NEEDED}" ]]; then
+    echo "ERROR: Failed to parse any DT_NEEDED entries from ${STANDALONE_BIN}" >&2
+    exit 1
+fi
 echo "${NEEDED}"
 BAD_DEPS=()
 while IFS= read -r lib; do
@@ -68,6 +93,22 @@ if (( ${#BAD_DEPS[@]} > 0 )); then
     exit 1
 fi
 echo "==> Dependency audit passed: 100% self-contained (glibc base only)"
+
+echo "==> Auditing GNU_STACK flags (${STANDALONE_BIN})"
+READELF_SEGMENTS="$(LC_ALL=C readelf -W -l "${STANDALONE_BIN}")"
+STACK_FLAGS="$(awk '$1 == "GNU_STACK" { print $7 }' <<< "${READELF_SEGMENTS}")"
+if [[ "${STACK_FLAGS}" != "RW" ]]; then
+    echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'" >&2
+    exit 1
+fi
+
+echo "==> Auditing embedded models metadata (${STANDALONE_BIN})"
+VER_OUT="$("${STANDALONE_BIN}" --version)"
+echo "${VER_OUT}"
+if [[ "${VER_OUT}" != *"7 embedded models"* ]]; then
+    echo "ERROR: Expected '7 embedded models' in --version output, got: ${VER_OUT}" >&2
+    exit 1
+fi
 
 # 3. Portable tarball (contains the single binary + docs + license)
 mkdir -p "${STAGE_DIR}/${PKG_BASE}"
@@ -114,8 +155,7 @@ rm -rf "${STAGE_DIR}"
 
 # 4. Debian / Ubuntu .deb package (when dpkg-deb is available)
 if command -v dpkg-deb >/dev/null 2>&1; then
-    DEB_ROOT="${DIST_DIR}/deb-stage-${ARCH}"
-    rm -rf "${DEB_ROOT}"
+    rm -rf -- "${DEB_ROOT}"
     mkdir -p "${DEB_ROOT}/DEBIAN" \
              "${DEB_ROOT}/usr/bin" \
              "${DEB_ROOT}/usr/share/doc/obs-smartcam"
@@ -126,7 +166,20 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         cp "${ROOT_DIR}/LICENSE" "${DEB_ROOT}/usr/share/doc/obs-smartcam/copyright"
     fi
 
-    INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{ print $1 }')"
+    DU_OUT="$(du -sk "${DEB_ROOT}/usr")"
+    INSTALLED_KB="$(awk '{ print $1 }' <<< "${DU_OUT}")"
+    READELF_VERINFO="$(LC_ALL=C readelf --version-info "${STANDALONE_BIN}")"
+    GLIBC_VERSIONS="$(awk '
+        {
+            line = $0
+            while (match(line, /GLIBC_[0-9]+(\.[0-9]+)+/)) {
+                print substr(line, RSTART + 6, RLENGTH - 6)
+                line = substr(line, RSTART + RLENGTH)
+            }
+        }
+    ' <<< "${READELF_VERINFO}")"
+    MIN_GLIBC="$(printf '2.35\n%s\n' "${GLIBC_VERSIONS}" | awk '/^[0-9]+(\.[0-9]+)+$/' | sort -V | tail -n 1)"
+
     cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: obs-smartcam
 Version: ${VERSION}
@@ -134,7 +187,7 @@ Section: video
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6 (>= 2.35)
+Depends: libc6 (>= ${MIN_GLIBC})
 Maintainer: worxbend <https://github.com/worxbend/obs-smartcam>
 Homepage: https://worxbend.github.io/obs-smartcam/
 Description: Headless Linux AI webcam studio for OBS Studio
@@ -145,15 +198,16 @@ Description: Headless Linux AI webcam studio for OBS Studio
 EOF
 
     dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PKG}"
-    rm -rf "${DEB_ROOT}"
+    rm -rf -- "${DEB_ROOT}"
 fi
 
 # 5. Per-architecture SHA-256 checksums
 (
     cd "${DIST_DIR}"
     FILES=("${PKG_BASE}" "${PKG_BASE}.tar.gz")
-    if [[ -f "$(basename "${DEB_PKG}")" ]]; then
-        FILES+=("$(basename "${DEB_PKG}")")
+    DEB_BASENAME="$(basename "${DEB_PKG}")"
+    if [[ -f "${DEB_BASENAME}" ]]; then
+        FILES+=("${DEB_BASENAME}")
     fi
     sha256sum "${FILES[@]}" > "SHA256SUMS-${ARCH}.txt"
 )

@@ -42,6 +42,12 @@ public:
     bool load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
               bool use_vulkan, int cpu_threads, std::string& err, int target_size = 480);
 
+    // Load model from in-memory buffers (e.g. embedded .rodata models).
+    // Preconditions:
+    // - param_mem must be NUL-terminated plain ncnn param text.
+    // - bin_mem must remain valid for the entire lifetime of this FaceDetector (ncnn
+    //   references weights zero-copy in place; static storage is recommended) and must
+    //   be at least 4-byte aligned ((reinterpret_cast<uintptr_t>(bin_mem) % 4) == 0).
     bool load_from_memory(FaceModelKind kind, const char* param_mem,
                           const unsigned char* bin_mem, size_t bin_size,
                           bool use_vulkan, int cpu_threads, std::string& err, int target_size = 480);
@@ -49,11 +55,12 @@ public:
     std::vector<FaceBox> detect_rgb(const uint8_t* rgb, int width, int height,
                                     float conf_thres = 0.45f, float nms_thres = 0.4f);
 
+    bool is_loaded() const { return loaded_; }
     std::string model_name() const { return model_name_; }
     std::string backend_label() const { return backend_label_; }
 
 private:
-    void configure_net(FaceModelKind kind, bool use_vulkan, int cpu_threads, int target_size);
+    void prepare_metadata(FaceModelKind kind, int target_size);
     void warmup();
     std::vector<FaceBox> detect_scrfd(const uint8_t* rgb, int width, int height,
                                       float conf_thres, float nms_thres);
@@ -62,6 +69,7 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    bool loaded_ = false;
     FaceModelKind kind_ = FaceModelKind::Scrfd10gKps;
     int scrfd_target_size_ = 480;
     std::string model_name_;
