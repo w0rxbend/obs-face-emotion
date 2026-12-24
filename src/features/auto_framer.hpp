@@ -38,6 +38,9 @@ struct FramingState {
     float w = 1.0f; // normalized (0, 1] width
     float h = 1.0f; // normalized (0, 1] height
     float zoom = 1.0f;
+    float motion_vx = 0.0f;     // smoothed horizontal motion velocity [-1, 1] (sensor space)
+    float motion_vy = 0.0f;     // smoothed vertical motion velocity [-1, 1] (sensor space)
+    float motion_energy = 0.0f; // normalized movement intensity [0, 1] (face + frame motion)
     NormalizedBox face{};     // tracked face in full sensor coordinates [0, 1]
     NormalizedBox face_rel{}; // tracked face in cropped frame coordinates [0, 1]
     int64_t timestamp_ms = 0;
@@ -85,6 +88,7 @@ public:
 
 private:
     int select_face(const std::vector<FaceBox>& faces, int src_w, int src_h, int64_t now_ms) const;
+    void update_motion(bool has_face, float nx, float ny, float nh, int64_t now_ms, FramingState& state);
 
     AutoFrameConfig cfg_;
     bool initialized_ = false;
@@ -118,6 +122,16 @@ private:
     float last_face_cx_ = 0.0f;
     float last_face_cy_ = 0.0f;
     int64_t last_face_ms_ = 0;
+
+    // Movement telemetry (drives fluid/flame/fireball reactive masks)
+    bool has_motion_prev_ = false;
+    float motion_prev_x_ = 0.5f;
+    float motion_prev_y_ = 0.5f;
+    float motion_prev_h_ = 0.25f;
+    int64_t motion_prev_ms_ = 0;
+    float motion_vx_ = 0.0f;
+    float motion_vy_ = 0.0f;
+    float motion_energy_ = 0.0f;
 };
 
 // Serialize FramingState to compact single-line JSON (for /api/framing/state and /api/framing/events).

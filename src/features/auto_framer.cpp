@@ -105,6 +105,60 @@ void AutoFramer::reset() {
     face_x_filter_.reset();
     face_y_filter_.reset();
     face_scale_filter_.reset();
+    has_motion_prev_ = false;
+    motion_vx_ = 0.0f;
+    motion_vy_ = 0.0f;
+    motion_energy_ = 0.0f;
+}
+
+void AutoFramer::update_motion(bool has_face, float nx, float ny, float nh,
+                               int64_t now_ms, FramingState& state) {
+    const float dt = has_motion_prev_
+                         ? std::clamp(static_cast<float>(now_ms - motion_prev_ms_) * 0.001f, 0.0f, 0.5f)
+                         : 0.0f;
+    if (has_face && has_motion_prev_ && dt >= 0.004f && dt < 0.35f) {
+        auto deadband = [](float v, float db) {
+            if (std::abs(v) <= db) return 0.0f;
+            return (v > 0.0f) ? (v - db) : (v + db);
+        };
+        const float rvx = deadband((nx - motion_prev_x_) / dt, 0.03f);
+        const float rvy = deadband((ny - motion_prev_y_) / dt, 0.03f);
+        const float rvz = deadband((nh - motion_prev_h_) / dt, 0.025f);
+
+        const float goal_vx = std::tanh(rvx * 1.45f);
+        const float goal_vy = std::tanh(rvy * 1.45f);
+        const float raw_speed = std::hypot(rvx, rvy) * 1.25f + std::abs(rvz) * 2.2f;
+        const float goal_energy = std::clamp(std::tanh(raw_speed * 0.95f), 0.0f, 1.0f);
+
+        const float a_vel = 1.0f - std::exp(-dt / 0.08f);
+        const float a_e = 1.0f - std::exp(-dt / (goal_energy > motion_energy_ ? 0.06f : 0.28f));
+        motion_vx_ += (goal_vx - motion_vx_) * a_vel;
+        motion_vy_ += (goal_vy - motion_vy_) * a_vel;
+        motion_energy_ += (goal_energy - motion_energy_) * a_e;
+    } else if (dt > 0.0f) {
+        const float decay = std::exp(-dt / 0.22f);
+        motion_vx_ *= decay;
+        motion_vy_ *= decay;
+        motion_energy_ *= decay;
+    }
+
+    if (has_face) {
+        motion_prev_x_ = nx;
+        motion_prev_y_ = ny;
+        motion_prev_h_ = nh;
+        has_motion_prev_ = true;
+    } else if (dt >= 0.35f) {
+        has_motion_prev_ = false;
+    }
+    motion_prev_ms_ = now_ms;
+
+    if (std::abs(motion_vx_) < 1e-4f) motion_vx_ = 0.0f;
+    if (std::abs(motion_vy_) < 1e-4f) motion_vy_ = 0.0f;
+    if (motion_energy_ < 1e-4f) motion_energy_ = 0.0f;
+
+    state.motion_vx = std::clamp(motion_vx_, -1.0f, 1.0f);
+    state.motion_vy = std::clamp(motion_vy_, -1.0f, 1.0f);
+    state.motion_energy = std::clamp(motion_energy_, 0.0f, 1.0f);
 }
 
 int AutoFramer::select_face(const std::vector<FaceBox>& faces, int src_w, int src_h, int64_t now_ms) const {
@@ -190,6 +244,7 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
         res.state.timestamp_ms = now_ms;
         res.state.seq = ++seq_;
         populate_face_boxes(res.crop_px);
+        update_motion(has_face, res.state.face.x, res.state.face.y, res.state.face.h, now_ms, res.state);
         return res;
     }
 
@@ -396,6 +451,12 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
     res.state.timestamp_ms = now_ms;
     res.state.seq = ++seq_;
     populate_face_boxes(res.crop_px);
+    update_motion(has_face,
+                  has_face ? (last_face_cx_ / sw) : 0.5f,
+                  has_face ? (last_face_cy_ / sh) : 0.5f,
+                  has_face ? res.state.face.h : 0.25f,
+                  now_ms,
+                  res.state);
 
     return res;
 }
@@ -419,6 +480,11 @@ std::string framing_state_to_json(const FramingState& st) {
     write_box_json(os, st.face);
     os << ",\"face_rel\":";
     write_box_json(os, st.face_rel);
+    os << ",\"motion\":{"
+       << "\"vx\":" << st.motion_vx << ","
+       << "\"vy\":" << st.motion_vy << ","
+       << "\"energy\":" << st.motion_energy
+       << "}";
     os << ",\"ts\":" << st.timestamp_ms << ","
        << "\"seq\":" << st.seq
        << "}";

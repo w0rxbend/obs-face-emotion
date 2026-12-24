@@ -11,6 +11,7 @@
 #include "vision/hand_detector.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -497,6 +498,90 @@ int main(int argc, char** argv) {
     double det_ms_ema = 0.0;
     double emo_ms_ema = 0.0;
     double hand_ms_ema = 0.0;
+    // Lightweight 32x18 grid frame-motion meter (detects hand waves, body movement, nods
+    // in <0.05 ms/frame to drive reactive fluid/flame/fireball masks even when face is still).
+    struct FrameMotionMeter {
+        enum : int { kGW = 32, kGH = 18 };
+        std::array<float, kGW * kGH> prev{};
+        bool initialized = false;
+        float smooth_energy = 0.0f;
+        float prev_cx = 0.5f;
+        float prev_cy = 0.5f;
+        bool has_centroid = false;
+        float smooth_vx = 0.0f;
+        float smooth_vy = 0.0f;
+        int64_t last_ms = 0;
+
+        void update(const uint8_t* rgb, int w, int h, int64_t now_ms,
+                    float& out_energy, float& out_vx, float& out_vy) {
+            if (!rgb || w < kGW || h < kGH) {
+                out_energy = 0.0f;
+                out_vx = 0.0f;
+                out_vy = 0.0f;
+                return;
+            }
+            const float dt = initialized
+                                 ? std::clamp(static_cast<float>(now_ms - last_ms) * 0.001f, 0.005f, 0.25f)
+                                 : 0.033f;
+            float diff_sum = 0.0f;
+            float cx_num = 0.0f;
+            float cy_num = 0.0f;
+            float w_sum = 0.0f;
+            for (int gy = 0; gy < kGH; ++gy) {
+                const int sy = (gy * h + h / 2) / kGH;
+                const uint8_t* row = rgb + static_cast<size_t>(sy) * static_cast<size_t>(w) * 3;
+                for (int gx = 0; gx < kGW; ++gx) {
+                    const int sx = (gx * w + w / 2) / kGW;
+                    const uint8_t* p = row + static_cast<size_t>(sx) * 3;
+                    const float luma = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) * (1.0f / 255.0f);
+                    const int idx = gy * kGW + gx;
+                    if (initialized) {
+                        const float d = std::abs(luma - prev[idx]);
+                        // Gate out low-level webcam sensor noise
+                        const float gated = std::max(0.0f, d - 0.038f);
+                        diff_sum += gated;
+                        if (gated > 0.0f) {
+                            cx_num += (static_cast<float>(gx) + 0.5f) / static_cast<float>(kGW) * gated;
+                            cy_num += (static_cast<float>(gy) + 0.5f) / static_cast<float>(kGH) * gated;
+                            w_sum += gated;
+                        }
+                    }
+                    prev[idx] = luma;
+                }
+            }
+            const float mean_diff = diff_sum / static_cast<float>(kGW * kGH);
+            const float raw_e = initialized ? std::clamp(std::tanh(mean_diff * 24.0f), 0.0f, 1.0f) : 0.0f;
+            const float a_e = 1.0f - std::exp(-dt / (raw_e > smooth_energy ? 0.055f : 0.26f));
+            smooth_energy += (raw_e - smooth_energy) * a_e;
+
+            if (initialized && w_sum > 0.15f) {
+                const float cx = cx_num / w_sum;
+                const float cy = cy_num / w_sum;
+                if (has_centroid) {
+                    const float rvx = std::tanh(((cx - prev_cx) / dt) * 0.9f);
+                    const float rvy = std::tanh(((cy - prev_cy) / dt) * 0.9f);
+                    const float av = 1.0f - std::exp(-dt / 0.10f);
+                    smooth_vx += (rvx - smooth_vx) * av;
+                    smooth_vy += (rvy - smooth_vy) * av;
+                }
+                prev_cx = cx;
+                prev_cy = cy;
+                has_centroid = true;
+            } else {
+                const float dec = std::exp(-dt / 0.20f);
+                smooth_vx *= dec;
+                smooth_vy *= dec;
+                if (smooth_energy < 0.03f) has_centroid = false;
+            }
+
+            initialized = true;
+            last_ms = now_ms;
+            out_energy = smooth_energy;
+            out_vx = smooth_vx;
+            out_vy = smooth_vy;
+        }
+    } frame_motion;
+
     int64_t last_print_ms = 0;
     ofe::ReactionState last_reaction_state{};
 
@@ -542,16 +627,37 @@ int main(int argc, char** argv) {
         const auto t1 = std::chrono::steady_clock::now();
         const int64_t now_ms = steady_now_ms();
 
-        // 1. Face tracking & auto-framing (also supplies primary face index for emotion!)
+        // 1. Face tracking, auto-framing & motion telemetry
+        float body_motion_energy = 0.0f;
+        float body_motion_vx = 0.0f;
+        float body_motion_vy = 0.0f;
+        frame_motion.update(frame.data.data(), frame.width, frame.height, now_ms,
+                            body_motion_energy, body_motion_vx, body_motion_vy);
+
         ofe::FramingResult framing{};
         if (detector) {
             framing = auto_framer.update(faces, frame.width, frame.height, now_ms);
-            if (cfg.enable_camera) {
-                server.publish_framing(framing.state);
-                if (server.wants_video_frame()) {
-                    video_worker.submit(frame.data, frame.width, frame.height, framing.crop_px);
-                }
+            framing.state.camera_enabled = cfg.enable_camera;
+            framing.state.motion_energy = std::clamp(
+                std::max(framing.state.motion_energy, body_motion_energy), 0.0f, 1.0f);
+            if (std::hypot(framing.state.motion_vx, framing.state.motion_vy) < 0.08f &&
+                body_motion_energy > 0.12f) {
+                framing.state.motion_vx = std::clamp(body_motion_vx * body_motion_energy, -1.0f, 1.0f);
+                framing.state.motion_vy = std::clamp(body_motion_vy * body_motion_energy, -1.0f, 1.0f);
             }
+            server.publish_framing(framing.state);
+            if (cfg.enable_camera && server.wants_video_frame()) {
+                video_worker.submit(frame.data, frame.width, frame.height, framing.crop_px);
+            }
+        } else {
+            ofe::FramingState mstate{};
+            mstate.camera_enabled = cfg.enable_camera;
+            mstate.auto_frame = false;
+            mstate.motion_vx = body_motion_vx;
+            mstate.motion_vy = body_motion_vy;
+            mstate.motion_energy = body_motion_energy;
+            mstate.timestamp_ms = now_ms;
+            server.publish_framing(mstate);
         }
 
         // 2. Optional emotion recognition & overlay

@@ -28,7 +28,7 @@ On Linux, opening a V4L2 webcam from an AI tool normally locks OBS Studio out of
 | **Gimbal Auto-Framing** | `/camera`, `/video` | **SCRFD_10G_KPS** 5-point landmark face tracking + 1-Euro filter + 2nd-order critically-damped gimbal spring + async TurboJPEG MJPEG streaming. Zero mouth-movement zoom pump, circle/rounded/fluid shapes, mirror mode, debug minimap. | `--camera` / `--no-camera`<br>`--auto-frame` / `--no-auto-frame` |
 | **Apple-Style Gesture Reactions** | `/reactions` | **MediaPipe Hands** (BlazePalm + 21-point 3D landmarks for up to 2 hands) driving **8 cinema-HQ 60 FPS Canvas VFX** (hearts, balloons, confetti cannons, chrysanthemum/willow fireworks, storm rain + lightning, volumetric concert lasers, frosted glass thumbs bubbles). | `--reactions` / `--no-reactions` |
 | **Animated Emotion Overlays** | `/emotion` *(alias `/`)* | **EmotiEffLib** 8-class facial expression classifier with neutral baseline calibration, hysteresis + hold smoothing, and **custom glossy 3D animated vector SVGs** with ambient aura halos and glassmorphic label pills. | `--emotion` / `--no-emotion` |
-| **Fluid Organic Mask** | `/mask` | Smooth multi-harmonic animated organic blob mask for circular/fluid OBS webcam framing, with optional `?reactive=1` emotion reactivity. | Always available |
+| **Fluid, Flame & Fireball Masks** | `/mask`, `/camera` | Movement-reactive **Fluid Organic**, **Flame**, and **360° Comet Fireball** masks driven at 30 FPS by real-time face velocity + body motion — sloshing liquid ripples, wind-sheared flames, trailing meteor sparks, and 5 color palettes (`fire`, `blue`, `plasma`, `emerald`, `void`). | Always available |
 
 > Every module is independently toggleable — disabling `--no-emotion` or `--no-reactions` skips loading those neural networks completely.
 
@@ -115,13 +115,14 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 
 | Layer | Browser Source URL | Recommended Size | Useful Query Options |
 |---|---|---|---|
-| **Auto-Framed Webcam** | `http://127.0.0.1:8787/camera?mirror=1` | `1280×720` or `600×600` | `?shape=circle` · `?shape=rounded&radius=28` · `?shape=fluid` · `?fit=contain` · `?debug=1` |
+| **Auto-Framed Webcam** | `http://127.0.0.1:8787/camera?mirror=1` | `1280×720` or `600×600` | `?shape=circle` · `?shape=rounded&radius=28` · `?shape=fluid` · `?shape=flame` · `?shape=fireball` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?border=0\|1` · `?debug=1` |
 | **Gesture Reactions VFX** | `http://127.0.0.1:8787/reactions?mirror=1` | `1280×720` *(match canvas)* | `?debug=1` *(shows hands, detected poses, hold bar; keys `1`–`8` preview all 8 VFX)* |
 | **Emotion Emoji Overlay** | `http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1` | `1280×720` *(over `/camera`)* or `400×400` *(fixed badge)* | `?label=1` · `?style=unicode` · `?debug=1` *(keys `1`–`8` preview, `0` hide, `c` calibrate)* |
-| **Fluid Circle Mask** | `http://127.0.0.1:8787/mask` | `600×600` | `?speed=1.0` · `?wobble=0.065` · `?feather=4` · `?reactive=1` · `?preview=1` |
+| **Fluid, Flame & Fireball Mask** | `http://127.0.0.1:8787/mask?style=fireball&mode=ring&mirror=1` | `600×600` | `?style=fluid\|flame\|fireball` · `?mode=mask\|ring\|fire` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?motion=1` · `?reactive=1` · `?intensity=1.0` · `?preview=1` |
 
 **Interactive Controls (OBS Right-Click → *Interact*):**
-- On `/camera`: **`r`** recenter framing · **`m`** toggle mirror
+- On `/camera`: **`r`** recenter framing · **`m`** toggle mirror · **`s`** cycle shapes (`rect → circle → rounded → fluid → flame → fireball`) · **`p`** cycle color palette
+- On `/mask`: **`1`** fluid · **`2`** flame · **`3`** fireball · **`v`** cycle mode (`mask / ring / fire`) · **`p`** cycle palette · **`m`** toggle mirror *(move mouse in `?preview=1` or `?debug=1` to test movement reactivity)*
 - On `/reactions?debug=1`: **`1`–`8`** preview all 8 animations live
 - On `/emotion?debug=1`: **`1`–`8`** preview all 8 animated 3D SVGs · **`0`** hide · **`c`** calibrate resting neutral baseline
 

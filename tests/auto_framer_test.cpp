@@ -393,6 +393,47 @@ int main() {
         server.stop();
     }
 
+    // 13. Movement telemetry tracks directional face velocity and decays cleanly at rest
+    {
+        auto mk_face = [](float cx, float cy, float w, float h) {
+            FaceBox f{};
+            f.x1 = cx - w * 0.5f;
+            f.y1 = cy - h * 0.5f;
+            f.x2 = cx + w * 0.5f;
+            f.y2 = cy + h * 0.5f;
+            f.score = 0.95f;
+            return f;
+        };
+        AutoFrameConfig cfg;
+        AutoFramer framer(cfg);
+        std::vector<FaceBox> faces = {mk_face(400.0f, 360.0f, 160.0f, 180.0f)};
+        int64_t t = 1000;
+        auto r0 = framer.update(faces, 1280, 720, t);
+        CHECK(r0.state.motion_energy == 0.0f);
+
+        // Move face briskly to the right over 300ms
+        FramingResult last_move{};
+        for (int i = 1; i <= 10; ++i) {
+            t += 30;
+            faces[0] = mk_face(400.0f + i * 32.0f, 360.0f, 160.0f, 180.0f);
+            last_move = framer.update(faces, 1280, 720, t);
+        }
+        CHECK(last_move.state.motion_vx > 0.25f);
+        CHECK(last_move.state.motion_energy > 0.30f);
+        const std::string mjson = framing_state_to_json(last_move.state);
+        CHECK(mjson.find("\"motion\":{") != std::string::npos);
+        CHECK(mjson.find("\"energy\":") != std::string::npos);
+
+        // Hold face steady for 1.5s -> motion decays toward zero
+        FramingResult rested{};
+        for (int i = 0; i < 50; ++i) {
+            t += 30;
+            rested = framer.update(faces, 1280, 720, t);
+        }
+        CHECK(std::abs(rested.state.motion_vx) < 0.05f);
+        CHECK(rested.state.motion_energy < 0.05f);
+    }
+
     std::cout << "All auto-framer, CLI, JPEG, and decoupled ObsServer tests passed!\n";
     return 0;
 }

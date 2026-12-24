@@ -40,6 +40,7 @@
   const tabBtns = document.querySelectorAll(".tab-btn");
   const tabPanels = document.querySelectorAll(".tab-panel");
   let gimbalActive = false;
+  let maskDemoActive = false;
 
   function activateTab(tabId) {
     tabBtns.forEach((b) => {
@@ -55,6 +56,8 @@
     }
     gimbalActive = tabId === "gimbal";
     if (gimbalActive) startGimbalLoop();
+    maskDemoActive = tabId === "masks";
+    if (maskDemoActive) startMaskDemoLoop();
   }
 
   tabBtns.forEach((b) => b.addEventListener("click", () => activateTab(b.dataset.tab)));
@@ -406,23 +409,54 @@
 
       // Draw cropped & framed OBS output preview
       octx.save();
-      if (gimbalShape === "circle") {
+      const maskCenterY = gimbalShape === "flame" ? oh * 0.54 : oh * 0.5;
+      const traceGimbalMask = (rScale) => {
+        const t = now * 0.0022;
+        const rad = Math.min(ow, oh) * (gimbalShape === "fluid" ? 0.43 : 0.37) * rScale;
+        const gvx = clampVal(sim.vx * 2.5, -1, 1);
+        const gvy = clampVal(sim.vy * 2.5, -1, 1);
+        const gsp = Math.hypot(gvx, gvy);
+        const gang = Math.atan2(gvy, gvx);
         octx.beginPath();
-        octx.arc(ow * 0.5, oh * 0.5, Math.min(ow, oh) * 0.45, 0, Math.PI * 2);
-        octx.clip();
-      } else if (gimbalShape === "fluid") {
-        const t = now * 0.0018;
-        const rad = Math.min(ow, oh) * 0.43;
-        octx.beginPath();
-        for (let i = 0; i <= 72; i++) {
-          const a = (i / 72) * Math.PI * 2;
-          const r = rad * (1 + 0.055 * Math.sin(3 * a + t * 1.4) + 0.032 * Math.cos(5 * a - t * 1.9));
+        for (let i = 0; i <= 84; i++) {
+          const a = (i / 84) * Math.PI * 2;
+          let r = rad;
+          if (gimbalShape === "fluid") {
+            const sl = Math.cos(a) * gvx + Math.sin(a) * gvy;
+            r = rad * (1 + 0.055 * Math.sin(3 * a + t * 1.4) + 0.032 * Math.cos(5 * a - t * 1.9) - sl * 0.09);
+          } else if (gimbalShape === "flame") {
+            const up = Math.max(0, -Math.sin(a) - Math.cos(a) * gvx * 0.55);
+            const fl = 0.5 + 0.5 * Math.sin(4 * a - t * 3.8);
+            r = rad * (1 + Math.pow(up, 1.5) * (0.2 + gsp * 0.22) * (0.65 + 0.55 * fl) + 0.03 * Math.sin(7 * a + t * 4.5));
+          } else if (gimbalShape === "fireball") {
+            const tail = gsp > 0.05 ? Math.pow(Math.max(0, Math.cos(a - (gang + Math.PI))), 2.0) * gsp * 0.26 : 0;
+            const spk = 0.5 + 0.5 * Math.sin(6 * a - t * 4.8);
+            r = rad * (1 + (0.06 + gsp * 0.1) * spk + tail);
+          }
           const px = ow * 0.5 + Math.cos(a) * r;
-          const py = oh * 0.5 + Math.sin(a) * r;
+          const py = maskCenterY + Math.sin(a) * r;
           if (i === 0) octx.moveTo(px, py);
           else octx.lineTo(px, py);
         }
         octx.closePath();
+      };
+
+      if (gimbalShape === "flame" || gimbalShape === "fireball") {
+        // Outer fire glow behind clipped preview
+        const fg = octx.createRadialGradient(ow * 0.5, maskCenterY, Math.min(ow, oh) * 0.28, ow * 0.5, maskCenterY, Math.min(ow, oh) * 0.54);
+        fg.addColorStop(0, "rgba(255, 204, 64, 0.55)");
+        fg.addColorStop(0.55, "rgba(255, 102, 20, 0.32)");
+        fg.addColorStop(1, "rgba(214, 28, 18, 0)");
+        octx.fillStyle = fg;
+        octx.fillRect(0, 0, ow, oh);
+      }
+
+      if (gimbalShape === "circle") {
+        octx.beginPath();
+        octx.arc(ow * 0.5, oh * 0.5, Math.min(ow, oh) * 0.45, 0, Math.PI * 2);
+        octx.clip();
+      } else if (gimbalShape === "fluid" || gimbalShape === "flame" || gimbalShape === "fireball") {
+        traceGimbalMask(1.0);
         octx.clip();
       }
 
@@ -445,6 +479,15 @@
         octx.beginPath();
         octx.arc(ow * 0.5, oh * 0.5, Math.min(ow, oh) * 0.45, 0, Math.PI * 2);
         octx.stroke();
+      } else if (gimbalShape === "flame" || gimbalShape === "fireball") {
+        octx.save();
+        traceGimbalMask(1.0);
+        octx.shadowColor = "rgba(255, 82, 20, 0.9)";
+        octx.shadowBlur = 14;
+        octx.strokeStyle = "rgba(255, 196, 64, 0.9)";
+        octx.lineWidth = 3.2;
+        octx.stroke();
+        octx.restore();
       }
     }
 
@@ -471,7 +514,417 @@
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && gimbalActive) startGimbalLoop();
+    if (!document.hidden && maskDemoActive) startMaskDemoLoop();
   });
+
+  // ---------------------------------------------------------------------------
+  // 5b. Interactive Fluid, Flame & Fireball Mask Playground (Tab 4)
+  // ---------------------------------------------------------------------------
+  const maskCanvas = document.getElementById("mask-demo-canvas");
+  const maskEnergyVal = document.getElementById("mask-energy-val");
+  const maskEnergyBar = document.getElementById("mask-energy-bar");
+  const maskIntensitySlider = document.getElementById("mask-intensity");
+  const maskStyleBtns = document.querySelectorAll("[data-mask-style]");
+  const maskViewBtns = document.querySelectorAll("[data-mask-view]");
+  const maskPaletteBtns = document.querySelectorAll("[data-mask-palette]");
+
+  const MASK_PALETTES = {
+    fire: { core: [255, 250, 224], inner: [255, 204, 64], mid: [255, 102, 20], outer: [214, 28, 18], glow: [255, 72, 16] },
+    blue: { core: [232, 252, 255], inner: [104, 226, 255], mid: [36, 134, 255], outer: [26, 48, 198], glow: [56, 189, 248] },
+    plasma: { core: [255, 238, 255], inner: [250, 128, 255], mid: [168, 62, 255], outer: [88, 22, 196], glow: [192, 92, 255] },
+    emerald: { core: [236, 255, 232], inner: [110, 255, 152], mid: [18, 206, 114], outer: [8, 116, 78], glow: [52, 211, 153] },
+    void: { core: [244, 240, 255], inner: [184, 152, 255], mid: [108, 68, 232], outer: [52, 24, 136], glow: [139, 92, 246] }
+  };
+
+  function mRgba(c, a) {
+    return `rgba(${c[0]},${c[1]},${c[2]},${clampVal(a, 0, 1).toFixed(3)})`;
+  }
+
+  let maskStyle = "fireball";
+  let maskView = "camera";
+  let maskPalette = "fire";
+  let maskIntensity = 1.1;
+  let maskRaf = null;
+  let maskLast = performance.now();
+  let maskPhase = 0;
+
+  const mp = {
+    rawVx: 0, rawVy: 0, rawE: 0,
+    vx: 0, vy: 0, energy: 0, surge: 0,
+    sloshX: 0, sloshY: 0, sloshVx: 0, sloshVy: 0,
+    ptrOn: false, lx: 0.5, ly: 0.5, lts: 0,
+    faceX: 0.5, faceY: 0.5
+  };
+  const maskParticles = [];
+  const maskRingBuf = document.createElement("canvas");
+  const maskRingCtx = maskRingBuf.getContext("2d");
+
+  maskStyleBtns.forEach((b) => b.addEventListener("click", () => {
+    maskStyle = b.dataset.maskStyle;
+    maskStyleBtns.forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  maskViewBtns.forEach((b) => b.addEventListener("click", () => {
+    maskView = b.dataset.maskView;
+    maskViewBtns.forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  maskPaletteBtns.forEach((b) => b.addEventListener("click", () => {
+    maskPalette = b.dataset.maskPalette;
+    maskPaletteBtns.forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  if (maskIntensitySlider) {
+    maskIntensitySlider.addEventListener("input", () => {
+      maskIntensity = parseFloat(maskIntensitySlider.value) || 1.0;
+    });
+  }
+
+  if (maskCanvas) {
+    const onPtr = (e) => {
+      const r = maskCanvas.getBoundingClientRect();
+      const nx = clampVal((e.clientX - r.left) / Math.max(1, r.width), 0, 1);
+      const ny = clampVal((e.clientY - r.top) / Math.max(1, r.height), 0, 1);
+      const now = performance.now();
+      if (mp.ptrOn) {
+        const dt = Math.max(0.008, (now - mp.lts) * 0.001);
+        const vx = Math.tanh(((nx - mp.lx) / dt) * 0.85);
+        const vy = Math.tanh(((ny - mp.ly) / dt) * 0.85);
+        mp.rawVx = vx;
+        mp.rawVy = vy;
+        mp.rawE = Math.min(1.15, Math.hypot(vx, vy) * 1.1);
+      }
+      mp.ptrOn = true;
+      mp.lx = nx;
+      mp.ly = ny;
+      mp.faceX = 0.5 + (nx - 0.5) * 0.16;
+      mp.faceY = 0.5 + (ny - 0.5) * 0.14;
+      mp.lts = now;
+    };
+    maskCanvas.addEventListener("pointermove", onPtr);
+    maskCanvas.addEventListener("pointerdown", onPtr);
+    maskCanvas.addEventListener("pointerleave", () => {
+      mp.ptrOn = false;
+      mp.rawVx = 0;
+      mp.rawVy = 0;
+      mp.rawE = 0;
+    });
+  }
+
+  function maskFbm(a, t) {
+    return (
+      0.52 * Math.sin(a * 3.0 + t * 2.7 + 0.4) +
+      0.28 * Math.sin(a * 5.0 - t * 4.3 + 1.9) +
+      0.14 * Math.sin(a * 8.0 + t * 6.1 + 3.2) +
+      0.06 * Math.sin(a * 13.0 - t * 8.9 + 5.1)
+    );
+  }
+
+  function renderMaskDemo(now) {
+    if (!maskCanvas) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - maskLast) * 0.001));
+    maskLast = now;
+
+    if (!mp.ptrOn) {
+      // Gentle idle figure-eight motion showcase when user hasn't moved cursor yet
+      const tt = now * 0.0011;
+      const sx = Math.cos(tt) * 0.38;
+      const sy = Math.cos(tt * 2.0) * 0.14;
+      mp.rawVx = sx;
+      mp.rawVy = sy;
+      mp.rawE = Math.min(0.75, Math.hypot(sx, sy) * 1.15);
+      mp.faceX = 0.5 + Math.sin(tt) * 0.05;
+      mp.faceY = 0.5 + Math.sin(tt * 2.0) * 0.025;
+    } else if (now - mp.lts > 85) {
+      const dec = Math.exp(-dt * 6.5);
+      mp.rawVx *= dec;
+      mp.rawVy *= dec;
+      mp.rawE *= dec;
+    }
+
+    const prevE = mp.energy;
+    const av = 1 - Math.exp(-dt / 0.075);
+    const ae = 1 - Math.exp(-dt / (mp.rawE > mp.energy ? 0.055 : 0.28));
+    mp.vx += (mp.rawVx - mp.vx) * av;
+    mp.vy += (mp.rawVy - mp.vy) * av;
+    mp.energy += (mp.rawE - mp.energy) * ae;
+    mp.surge = Math.min(1.3, mp.surge * Math.exp(-dt / 0.32) + Math.max(0, mp.energy - prevE) * 2.8);
+
+    mp.sloshVx += ((mp.vx * 0.9 - mp.sloshX) * 28 - mp.sloshVx * 6.2) * dt;
+    mp.sloshVy += ((mp.vy * 0.9 - mp.sloshY) * 28 - mp.sloshVy * 6.2) * dt;
+    mp.sloshX = clampVal(mp.sloshX + mp.sloshVx * dt, -1, 1);
+    mp.sloshY = clampVal(mp.sloshY + mp.sloshVy * dt, -1, 1);
+
+    const act = Math.min(1.3, mp.energy);
+    const speed = Math.hypot(mp.vx, mp.vy);
+    const moveAngle = Math.atan2(mp.vy, mp.vx);
+    maskPhase += dt * (1.0 + act * 1.15);
+
+    const mw = maskCanvas.width;
+    const mh = maskCanvas.height;
+    if (maskRingBuf.width !== mw || maskRingBuf.height !== mh) {
+      maskRingBuf.width = mw;
+      maskRingBuf.height = mh;
+    }
+    const mc = maskCanvas.getContext("2d");
+    mc.clearRect(0, 0, mw, mh);
+
+    const cx = mw * 0.5;
+    const cy = mh * (maskStyle === "flame" ? 0.55 : 0.5);
+    const r0 = Math.min(mw, mh) * (maskStyle === "fluid" ? 0.37 : 0.32);
+    const pal = MASK_PALETTES[maskPalette] || MASK_PALETTES.fire;
+
+    const steps = 128;
+    const pts = new Array(steps);
+    for (let i = 0; i < steps; i++) {
+      const th = (i / steps) * Math.PI * 2;
+      const ct = Math.cos(th), st = Math.sin(th);
+      let r = r0;
+      if (maskStyle === "fluid") {
+        const d =
+          0.42 * Math.sin(2 * th + maskPhase * 0.72 + 0.3) +
+          0.30 * Math.sin(3 * th - maskPhase * 1.13 + 1.7) +
+          0.16 * Math.sin(4 * th + maskPhase * 1.61 + 3.1) +
+          0.08 * Math.sin(5 * th - maskPhase * 2.07 + 4.8);
+        const sd = ct * mp.sloshX + st * mp.sloshY;
+        const qs = (sd * sd - 0.35 * (mp.sloshX * mp.sloshX + mp.sloshY * mp.sloshY)) * 0.24;
+        const rip = act * 0.036 * Math.sin(8 * th - maskPhase * 6.8 + sd * 5);
+        r = r0 * (1 + 0.068 * (1 + act * 0.9) * d - sd * 0.14 + qs + rip);
+      } else if (maskStyle === "flame") {
+        const wx = -mp.vx * 0.85, wy = -1.0 - mp.vy * 0.35;
+        const wl = Math.hypot(wx, wy) || 1;
+        const crown = Math.pow(Math.max(0, ct * (wx / wl) + st * (wy / wl)), 1.55);
+        const tb = maskFbm(th - (wx / wl) * 0.45, maskPhase * (1.55 + act * 1.15));
+        const tg = Math.pow(Math.max(0, 0.5 + 0.5 * Math.sin(th * 4 + Math.sin(maskPhase * 2.4) * 1.2 - maskPhase * 3.1)), 1.6);
+        const rise = crown * (0.17 + 0.20 * act + 0.12 * mp.surge) * maskIntensity * (0.62 + 0.55 * tg + 0.35 * tb);
+        r = r0 * (1 + 0.03 * (1 + act) * maskFbm(th * 1.4, maskPhase * 2.1) + rise);
+      } else {
+        const ta = moveAngle + Math.PI;
+        const tail = speed > 0.02 ? Math.pow(Math.max(0, Math.cos(th - ta)), 2.1) * Math.min(1, speed * 1.15) * (0.28 + 0.16 * mp.surge) * maskIntensity : 0;
+        const bow = speed > 0.02 ? Math.pow(Math.max(0, Math.cos(th - moveAngle)), 2.0) * Math.min(0.08, speed * 0.065) : 0;
+        const tb = maskFbm(th, maskPhase * (1.9 + act * 1.4));
+        const spk = Math.pow(Math.max(0, 0.5 + 0.5 * Math.sin(th * 6 - maskPhase * 4.5 + tb * 1.6)), 2.2);
+        const radF = (0.06 + 0.11 * act + 0.09 * mp.surge) * maskIntensity * (0.45 + 0.55 * spk + 0.35 * tb);
+        r = r0 * (1 - bow + radF + tail * (0.72 + 0.45 * Math.sin(th * 7 - maskPhase * 7.5 + tb * 2)));
+      }
+      pts[i] = { th, r, x: cx + ct * r, y: cy + st * r };
+    }
+
+    const tracePts = (c) => {
+      c.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        if (i === 0) c.moveTo(pts[i].x, pts[i].y);
+        else c.lineTo(pts[i].x, pts[i].y);
+      }
+      c.closePath();
+    };
+
+    const drawTongues = (c) => {
+      const cnt = maskStyle === "fireball" ? 30 : 22;
+      const stp = Math.max(1, Math.floor(pts.length / cnt));
+      const wx = -mp.vx * 0.95;
+      const wy = maskStyle === "flame" ? (-1.05 - mp.vy * 0.45) : (-0.38 - mp.vy * 0.95);
+      c.save();
+      c.globalCompositeOperation = "lighter";
+      for (let i = 0; i < pts.length; i += stp) {
+        const p = pts[i];
+        const nx = Math.cos(p.th), ny = Math.sin(p.th);
+        const wt = maskStyle === "flame"
+          ? 0.25 + 1.05 * Math.pow(Math.max(0, -ny), 1.1)
+          : 0.58 + 0.95 * Math.pow(speed > 0.02 ? Math.max(0, -(nx * mp.vx + ny * mp.vy) / Math.max(0.15, speed)) : 0, 1.5) * Math.min(1, speed * 1.2);
+        const fl = 0.55 + 0.45 * Math.sin(p.th * 5 + maskPhase * 5.8 + i * 1.7) * Math.cos(maskPhase * 3.1 - i * 0.9);
+        const len = r0 * (0.17 + 0.25 * act + 0.16 * mp.surge) * maskIntensity * wt * fl;
+        if (len < 3) continue;
+        const bh = r0 * (0.09 + 0.03 * fl);
+        const tx = -ny, ty = nx;
+        const dx = nx * (maskStyle === "fireball" ? 0.65 : 0.42) + wx * (maskStyle === "fireball" ? 0.75 : 0.95);
+        const dy = ny * (maskStyle === "fireball" ? 0.65 : 0.42) + wy * (maskStyle === "fireball" ? 0.75 : 0.95);
+        const dl = Math.hypot(dx, dy) || 1;
+        const ux = dx / dl, uy = dy / dl;
+        const sw = Math.sin(maskPhase * 7.2 + i * 2.3) * len * 0.22;
+        const tipX = p.x + ux * len + tx * sw, tipY = p.y + uy * len + ty * sw;
+        const midX = p.x + ux * len * 0.52 - tx * sw * 0.4, midY = p.y + uy * len * 0.52 - ty * sw * 0.4;
+        const g = c.createLinearGradient(p.x, p.y, tipX, tipY);
+        g.addColorStop(0, mRgba(pal.core, 0.45 + 0.25 * act));
+        g.addColorStop(0.3, mRgba(pal.inner, 0.58 + 0.2 * act));
+        g.addColorStop(0.7, mRgba(pal.mid, 0.34 + 0.16 * act));
+        g.addColorStop(1, mRgba(pal.outer, 0));
+        c.fillStyle = g;
+        c.beginPath();
+        c.moveTo(p.x - tx * bh, p.y - ty * bh);
+        c.quadraticCurveTo(midX - tx * bh * 0.55, midY - ty * bh * 0.55, tipX, tipY);
+        c.quadraticCurveTo(midX + tx * bh * 0.55, midY + ty * bh * 0.55, p.x + tx * bh, p.y + ty * bh);
+        c.closePath();
+        c.fill();
+      }
+      c.restore();
+    };
+
+    // Update & render particles
+    const rate = maskStyle === "fluid" ? (6 + act * 26) : (26 + act * 68 + mp.surge * 80);
+    const nSpawn = Math.floor(rate * dt) + (Math.random() < (rate * dt) % 1 ? 1 : 0);
+    for (let s = 0; s < nSpawn; s++) {
+      const p = pts[Math.floor(Math.random() * pts.length)];
+      const nx = Math.cos(p.th), ny = Math.sin(p.th);
+      if (maskStyle === "flame" && ny > 0.45 && Math.random() < 0.72) continue;
+      const out = r0 * (0.28 + Math.random() * 0.55 + act * 0.75 + mp.surge * 0.65);
+      const vx = nx * out * (maskStyle === "fireball" ? 0.9 : 0.45) - mp.vx * r0 * (1.2 + Math.random() * 0.8);
+      const vy = ny * out * (maskStyle === "fireball" ? 0.9 : 0.45) + (maskStyle === "flame" ? -r0 * (0.85 + Math.random() * 0.65) : -r0 * 0.25) - mp.vy * r0 * 1.1;
+      if (maskParticles.length >= 130) maskParticles.shift();
+      maskParticles.push({ x: p.x, y: p.y, vx, vy, sz: (1.8 + Math.random() * 3.6) * maskIntensity, age: 0, life: 0.4 + Math.random() * 0.7, seed: Math.random() * 6.28 });
+    }
+
+    const drawParticles = (c, whiteOnly) => {
+      c.save();
+      if (!whiteOnly) c.globalCompositeOperation = "lighter";
+      for (let i = maskParticles.length - 1; i >= 0; i--) {
+        const pt = maskParticles[i];
+        pt.age += dt;
+        if (pt.age >= pt.life) { maskParticles.splice(i, 1); continue; }
+        const k = pt.age / pt.life;
+        const dg = Math.exp(-dt * 1.4);
+        pt.vx = pt.vx * dg + Math.sin(maskPhase * 6 + pt.seed) * r0 * 0.35 * dt - mp.vx * r0 * 0.75 * dt;
+        pt.vy = pt.vy * dg + (maskStyle === "fluid" ? 0 : -r0 * 0.52 * dt) - mp.vy * r0 * 0.6 * dt;
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        const al = Math.sin(Math.min(1, k * 4) * Math.PI * 0.5) * Math.pow(1 - k, 1.35);
+        const rd = Math.max(0.8, pt.sz * (1 - k * 0.65));
+        if (whiteOnly) {
+          c.fillStyle = `rgba(255,255,255,${al.toFixed(3)})`;
+          c.beginPath();
+          c.arc(pt.x, pt.y, rd, 0, Math.PI * 2);
+          c.fill();
+        } else {
+          c.strokeStyle = mRgba(k < 0.35 ? pal.core : (k < 0.7 ? pal.inner : pal.mid), al * 0.9);
+          c.lineWidth = rd * 0.95;
+          c.lineCap = "round";
+          c.beginPath();
+          c.moveTo(pt.x - pt.vx * 0.032, pt.y - pt.vy * 0.032);
+          c.lineTo(pt.x, pt.y);
+          c.stroke();
+          const g = c.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, rd * 2.2);
+          g.addColorStop(0, mRgba(pal.core, al));
+          g.addColorStop(0.5, mRgba(pal.inner, al * 0.65));
+          g.addColorStop(1, mRgba(pal.outer, 0));
+          c.fillStyle = g;
+          c.beginPath();
+          c.arc(pt.x, pt.y, rd * 2.2, 0, Math.PI * 2);
+          c.fill();
+        }
+      }
+      c.restore();
+    };
+
+    if (maskView === "mask") {
+      mc.save();
+      tracePts(mc);
+      mc.fillStyle = "#ffffff";
+      mc.fill();
+      if (maskStyle !== "fluid" || act > 0.25) drawParticles(mc, true);
+      mc.restore();
+    } else if (maskView === "ring") {
+      maskRingCtx.clearRect(0, 0, mw, mh);
+      const bg = maskRingCtx.createRadialGradient(cx, cy, r0 * 0.78, cx, cy, r0 * (1.45 + 0.25 * act));
+      bg.addColorStop(0, mRgba(pal.inner, 0));
+      bg.addColorStop(0.35, mRgba(pal.mid, (maskStyle === "fluid" ? 0.26 : 0.44) * maskIntensity));
+      bg.addColorStop(0.75, mRgba(pal.outer, 0.18 * maskIntensity));
+      bg.addColorStop(1, mRgba(pal.outer, 0));
+      maskRingCtx.fillStyle = bg;
+      maskRingCtx.fillRect(0, 0, mw, mh);
+      if (maskStyle !== "fluid") drawTongues(maskRingCtx);
+      maskRingCtx.save();
+      tracePts(maskRingCtx);
+      maskRingCtx.shadowColor = mRgba(pal.glow, 0.9);
+      maskRingCtx.shadowBlur = 16 + 16 * act;
+      maskRingCtx.strokeStyle = mRgba(pal.mid, 0.85);
+      maskRingCtx.lineWidth = (maskStyle === "fluid" ? 6.5 : 9) * maskIntensity;
+      maskRingCtx.stroke();
+      maskRingCtx.strokeStyle = mRgba(pal.core, 0.95);
+      maskRingCtx.lineWidth = 2.2;
+      maskRingCtx.stroke();
+      maskRingCtx.restore();
+      maskRingCtx.save();
+      maskRingCtx.globalCompositeOperation = "destination-out";
+      maskRingCtx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const ir = Math.max(0, pts[i].r - 4);
+        const ix = cx + Math.cos(pts[i].th) * ir;
+        const iy = cy + Math.sin(pts[i].th) * ir;
+        if (i === 0) maskRingCtx.moveTo(ix, iy);
+        else maskRingCtx.lineTo(ix, iy);
+      }
+      maskRingCtx.closePath();
+      maskRingCtx.fillStyle = "#000";
+      maskRingCtx.fill();
+      maskRingCtx.restore();
+      drawParticles(maskRingCtx, false);
+      mc.drawImage(maskRingBuf, 0, 0);
+    } else {
+      // Camera + Aura preview (clipped stylized presenter + roaring fire/liquid aura)
+      mc.save();
+      mc.globalCompositeOperation = "lighter";
+      const bg = mc.createRadialGradient(cx, cy, r0 * 0.7, cx, cy, r0 * (1.48 + 0.26 * act));
+      bg.addColorStop(0, mRgba(pal.inner, (maskStyle === "fluid" ? 0.25 : 0.55) * maskIntensity));
+      bg.addColorStop(0.5, mRgba(pal.mid, (maskStyle === "fluid" ? 0.16 : 0.4) * maskIntensity));
+      bg.addColorStop(1, mRgba(pal.outer, 0));
+      mc.fillStyle = bg;
+      mc.fillRect(0, 0, mw, mh);
+      mc.restore();
+
+      if (maskStyle !== "fluid") drawTongues(mc);
+
+      mc.save();
+      tracePts(mc);
+      mc.clip();
+      const camBg = mc.createLinearGradient(0, 0, mw, mh);
+      camBg.addColorStop(0, "#172554");
+      camBg.addColorStop(1, "#0b1120");
+      mc.fillStyle = camBg;
+      mc.fillRect(0, 0, mw, mh);
+      drawStylizedPerson(mc, mp.faceX * mw, mp.faceY * mh + (maskStyle === "flame" ? 16 : 0), r0 * 0.92, false);
+      mc.restore();
+
+      mc.save();
+      mc.globalCompositeOperation = "lighter";
+      tracePts(mc);
+      mc.shadowColor = mRgba(pal.glow, 0.92);
+      mc.shadowBlur = 16 + 16 * act;
+      mc.strokeStyle = mRgba(pal.mid, maskStyle === "fluid" ? 0.65 : 0.85);
+      mc.lineWidth = (maskStyle === "fluid" ? 5.5 : 8) * maskIntensity;
+      mc.stroke();
+      mc.shadowBlur = 6;
+      mc.strokeStyle = mRgba(pal.inner, 0.9);
+      mc.lineWidth = 3.5;
+      mc.stroke();
+      mc.strokeStyle = mRgba(pal.core, 0.95);
+      mc.lineWidth = 1.6;
+      mc.stroke();
+      if (maskStyle === "fireball" && speed > 0.15) {
+        mc.strokeStyle = mRgba(pal.core, Math.min(0.85, speed * 0.85));
+        mc.lineWidth = 3.5 + speed * 3.5;
+        mc.lineCap = "round";
+        mc.beginPath();
+        mc.arc(cx, cy, r0 * 0.98, moveAngle - 0.68, moveAngle + 0.68);
+        mc.stroke();
+      }
+      mc.restore();
+
+      drawParticles(mc, false);
+    }
+
+    const pct = Math.round(clampVal(mp.energy, 0, 1) * 100);
+    if (maskEnergyVal) maskEnergyVal.textContent = `${pct}%`;
+    if (maskEnergyBar) maskEnergyBar.style.width = `${pct}%`;
+
+    if (maskDemoActive && !document.hidden) {
+      maskRaf = requestAnimationFrame(renderMaskDemo);
+    } else {
+      maskRaf = null;
+    }
+  }
+
+  function startMaskDemoLoop() {
+    if (maskRaf !== null || !maskDemoActive || document.hidden) return;
+    maskLast = performance.now();
+    maskRaf = requestAnimationFrame(renderMaskDemo);
+  }
 
   // ---------------------------------------------------------------------------
   // 6. Interactive OBS Browser Source URL Builder
@@ -486,11 +939,13 @@
   const ROUTE_CONFIG = {
     "/camera": {
       size: "1280 × 720 (or 600 × 600)",
-      mode: "MJPEG + Framing SSE",
-      tip: "Tip: Right-click in OBS → Interact, then press R to recenter or M to flip mirror.",
+      mode: "MJPEG + Motion/Framing SSE",
+      tip: "Tip: Try shape=fireball, flame, or fluid for movement-reactive camera masks with live fire/liquid aura! Press S to cycle shapes or P to cycle palettes in OBS Interact.",
       options: [
         { key: "mirror", label: "mirror=1 (selfie flip)", type: "bool", def: true },
-        { key: "shape", label: "shape", type: "select", choices: ["", "circle", "rounded", "fluid"], def: "" },
+        { key: "shape", label: "shape", type: "select", choices: ["", "circle", "rounded", "fluid", "flame", "fireball"], def: "" },
+        { key: "palette", label: "palette", type: "select", choices: ["", "fire", "blue", "plasma", "emerald", "void"], def: "" },
+        { key: "border", label: "border=1 (glowing aura)", type: "bool", def: false },
         { key: "fit", label: "fit", type: "select", choices: ["", "cover", "contain"], def: "" },
         { key: "debug", label: "debug=1 (minimap HUD)", type: "bool", def: false }
       ]
@@ -519,11 +974,15 @@
     },
     "/mask": {
       size: "600 × 600",
-      mode: "Fluid Organic Mask",
-      tip: "Tip: Enable reactive=1 to subtly pulse wobble speed & intensity with live emotions.",
+      mode: "Movement-Reactive Mask / Fire Ring",
+      tip: "Tip: Reacts live to face & body movement! Use mode=mask for white OBS Alpha/Color Mask, or mode=ring to layer a hollow glowing fireball/flame frame over any camera.",
       options: [
-        { key: "reactive", label: "reactive=1 (emotion-reactive)", type: "bool", def: true },
-        { key: "preview", label: "preview=1 (visible outline)", type: "bool", def: false }
+        { key: "style", label: "style", type: "select", choices: ["", "fluid", "flame", "fireball"], def: "fireball" },
+        { key: "mode", label: "mode", type: "select", choices: ["", "mask", "ring", "fire"], def: "ring" },
+        { key: "palette", label: "palette", type: "select", choices: ["", "fire", "blue", "plasma", "emerald", "void"], def: "" },
+        { key: "mirror", label: "mirror=1 (match selfie flip)", type: "bool", def: true },
+        { key: "reactive", label: "reactive=1 (also emotion-reactive)", type: "bool", def: false },
+        { key: "preview", label: "preview=1 (mouse test + grid)", type: "bool", def: false }
       ]
     }
   };

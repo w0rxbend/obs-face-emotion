@@ -102,6 +102,9 @@
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gimbal">
                 🎯 Gimbal Auto-Framing
               </button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="masks">
+                🔥 Fluid &amp; Fireball Masks
+              </button>
             </div>
             <span class="tab-hint">Zero-dependency HTML5 Canvas &amp; SVG</span>
           </div>
@@ -224,7 +227,9 @@
                 <div class="gimbal-controls">
                   <button type="button" class="chip-toggle on" data-gimbal-shape="rect">16:9 Frame</button>
                   <button type="button" class="chip-toggle" data-gimbal-shape="circle">Circle</button>
-                  <button type="button" class="chip-toggle" data-gimbal-shape="fluid">Fluid Mask</button>
+                  <button type="button" class="chip-toggle" data-gimbal-shape="fluid">Fluid</button>
+                  <button type="button" class="chip-toggle" data-gimbal-shape="flame">Flame</button>
+                  <button type="button" class="chip-toggle" data-gimbal-shape="fireball">Fireball</button>
                   <button type="button" id="gimbal-recenter" class="chip-toggle">Recenter</button>
                 </div>
 
@@ -238,6 +243,68 @@
                   <div>Crop: <strong>882×496</strong></div>
                   <div>Anchor: <strong>(0.50, 0.46)</strong></div>
                   <div>Spring: <strong>Crit. Damped</strong></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 4: Movement-Reactive Fluid, Flame & Fireball Masks -->
+          <div id="panel-masks" class="tab-panel" role="tabpanel">
+            <div class="mask-playground">
+              <div class="mask-stage-box">
+                <div class="stage-overlay-label">
+                  <span class="stage-live-dot"></span>
+                  <span id="mask-stage-status">Move cursor fast to whip flames &amp; liquid slosh</span>
+                </div>
+                <canvas id="mask-demo-canvas" width="560" height="420"></canvas>
+              </div>
+
+              <div class="mask-controls-panel">
+                <div>
+                  <div class="builder-group-label">Mask Style</div>
+                  <div class="mask-btn-row">
+                    <button type="button" class="chip-toggle on" data-mask-style="fireball">☄️ Fireball</button>
+                    <button type="button" class="chip-toggle" data-mask-style="flame">🔥 Flame</button>
+                    <button type="button" class="chip-toggle" data-mask-style="fluid">🫧 Fluid Organic</button>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="builder-group-label">Render View</div>
+                  <div class="mask-btn-row">
+                    <button type="button" class="chip-toggle on" data-mask-view="camera">Camera + Aura</button>
+                    <button type="button" class="chip-toggle" data-mask-view="ring">Hollow Fire Ring</button>
+                    <button type="button" class="chip-toggle" data-mask-view="mask">OBS Alpha Mask</button>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="builder-group-label">Color Palette</div>
+                  <div class="mask-btn-row">
+                    <button type="button" class="chip-toggle on" data-mask-palette="fire">Fire</button>
+                    <button type="button" class="chip-toggle" data-mask-palette="blue">Arcane Blue</button>
+                    <button type="button" class="chip-toggle" data-mask-palette="plasma">Plasma</button>
+                    <button type="button" class="chip-toggle" data-mask-palette="emerald">Emerald</button>
+                    <button type="button" class="chip-toggle" data-mask-palette="void">Void</button>
+                  </div>
+                </div>
+
+                <label class="slider-row">
+                  <span>Flame / Slosh Intensity</span>
+                  <input id="mask-intensity" type="range" min="0.5" max="1.8" step="0.05" value="1.1" />
+                </label>
+
+                <div class="mask-telemetry">
+                  <div class="mask-meter-head">
+                    <span>Live Movement Energy</span>
+                    <strong id="mask-energy-val">0%</strong>
+                  </div>
+                  <div class="mask-meter-track">
+                    <div id="mask-energy-bar" class="mask-meter-fill"></div>
+                  </div>
+                  <p class="mask-hint">
+                    In OBS, driven automatically at 30 FPS by real-time <strong>face velocity + body motion</strong> over <code>/api/framing/events</code>. Move left/right to shear flames &amp; stream comet tails!
+                  </p>
                 </div>
               </div>
             </div>
@@ -308,17 +375,17 @@
 
           <article class="feature-card">
             <div class="feature-top">
-              <div class="feature-icon">🫧</div>
-              <span class="route-badge">/mask</span>
+              <div class="feature-icon">🔥</div>
+              <span class="route-badge">/mask · /camera</span>
             </div>
-            <h3>Fluid Organic Mask</h3>
+            <h3>Fluid, Flame &amp; Fireball Masks</h3>
             <p>
-              Multi-harmonic animated blob mask built for circular or fluid-framed OBS webcam scenes. Supports customizable wobble speed, feathering, and live <code>?reactive=1</code> emotion modulation.
+              Movement-reactive <strong>Fluid Organic</strong>, <strong>Flame</strong>, and <strong>360° Comet Fireball</strong> masks driven by live face velocity &amp; body motion — sloshing liquid ripples, wind-sheared flame tongues, trailing meteor sparks, and 5 color palettes.
             </p>
             <div class="feature-tags">
-              <span class="tag">?reactive=1</span>
-              <span class="tag">?wobble=0.065</span>
-              <span class="tag">?feather=4</span>
+              <span class="tag">?shape=fireball|flame|fluid</span>
+              <span class="tag">?palette=fire|blue|plasma</span>
+              <span class="tag">Motion-Reactive</span>
             </div>
           </article>
         </div>
@@ -482,7 +549,7 @@
               </button>
               <button type="button" class="route-opt" data-route="/mask">
                 <code>/mask</code>
-                <span>Fluid organic mask</span>
+                <span>Fluid, flame &amp; fireball</span>
               </button>
             </div>
 
