@@ -219,6 +219,9 @@ jobs:
           dpkg-deb --info "${DEB_FILE}"
           dpkg-deb --contents "${DEB_FILE}"
 
+          echo "--- Verify per-architecture SHA-256 checksums ---"
+          (cd "${GITHUB_WORKSPACE}/dist" && sha256sum -c "SHA256SUMS-${ARCH}.txt")
+
           {
             echo "### Build Summary — \`linux-${ARCH}\`"
             echo "- **Version**: \`${VER_OUT}\`"

@@ -1083,7 +1083,7 @@
         const tb = maskFbm(th - (wx / wl) * 0.45, maskPhase * (1.55 + act * 1.15));
         const tg = Math.pow(Math.max(0, 0.5 + 0.5 * Math.sin(th * 4 + Math.sin(maskPhase * 2.4) * 1.2 - maskPhase * 3.1)), 1.6);
         const rise = crown * (0.17 + 0.20 * act + 0.12 * mp.surge) * maskIntensity * (0.62 + 0.55 * tg + 0.35 * tb);
-        r = r0 * (1 + 0.03 * (1 + act) * maskFbm(th * 1.4, maskPhase * 2.1) + rise);
+        r = r0 * (1 + 0.03 * (1 + act) * maskFbm(th * 2.0 + 1.4, maskPhase * 2.1) + rise);
       } else {
         const ta = moveAngle + Math.PI;
         const tail = speed > 0.02 ? Math.pow(Math.max(0, Math.cos(th - ta)), 2.1) * Math.min(1, speed * 1.15) * (0.28 + 0.16 * mp.surge) * maskIntensity : 0;
@@ -1106,13 +1106,13 @@
     };
 
     const drawTongues = (c) => {
-      const cnt = maskStyle === "fireball" ? 30 : 22;
-      const stp = Math.max(1, Math.floor(pts.length / cnt));
+      const cnt = maskStyle === "fireball" ? 32 : 24;
       const wx = -mp.vx * 0.95;
       const wy = maskStyle === "flame" ? (-1.05 - mp.vy * 0.45) : (-0.38 - mp.vy * 0.95);
       c.save();
       c.globalCompositeOperation = "lighter";
-      for (let i = 0; i < pts.length; i += stp) {
+      for (let k = 0; k < cnt; k++) {
+        const i = Math.floor((k * pts.length) / cnt);
         const p = pts[i];
         const nx = Math.cos(p.th), ny = Math.sin(p.th);
         const wt = maskStyle === "flame"

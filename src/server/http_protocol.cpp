@@ -382,6 +382,7 @@ std::string_view extract_sec_fetch_site(std::string_view header_block) {
 bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
                                    std::string_view host_header, std::string_view bind_host,
                                    int bind_port) {
+    if (bind_port < 1 || bind_port > 65535) return false;
     if (!sec_fetch_site.empty() &&
         !ascii_iequals(sec_fetch_site, "same-origin") &&
         !ascii_iequals(sec_fetch_site, "same-site") &&

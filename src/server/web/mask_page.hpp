@@ -456,7 +456,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
 
       const turb = fbm(theta - wx * 0.45, t * (1.55 + act * 1.15));
       const tongue = Math.pow(Math.max(0.0, 0.5 + 0.5 * Math.sin(theta * 4.0 + Math.sin(t * 2.4) * 1.2 - t * 3.1)), 1.6);
-      const sideFlicker = 0.035 * (1.0 + act * 1.1) * fbm(theta * 1.4, t * 2.1);
+      const sideFlicker = 0.035 * (1.0 + act * 1.1) * fbm(theta * 2.0 + 1.4, t * 2.1);
       const rise = crown * (0.17 + 0.20 * act + 0.12 * phys.surge) * intensity * (0.62 + 0.55 * tongue + 0.35 * turb);
       // Slight rounded hearth pinch at very bottom so it reads as a living flame silhouette
       const baseBreath = 0.018 * Math.sin(t * 2.6 + upRaw * 2.0) + 0.03 * phys.surge;

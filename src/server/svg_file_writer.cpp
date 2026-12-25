@@ -22,6 +22,53 @@ constexpr auto kSvgRetryBackoff = std::chrono::seconds(1);
 
 } // namespace
 
+bool validate_svg_output_path(const std::string& path, int& out_errno, std::string* err_msg) {
+    out_errno = 0;
+    if (path.empty()) {
+        return true;
+    }
+    const bool is_dir_ref =
+        path.back() == '/' ||
+        path == "." || path == ".." ||
+        (path.size() >= 2 && path.compare(path.size() - 2, 2, "/.") == 0) ||
+        (path.size() >= 3 && path.compare(path.size() - 3, 3, "/..") == 0);
+    if (is_dir_ref) {
+        out_errno = EISDIR;
+        if (err_msg != nullptr) {
+            *err_msg = "Invalid --out-svg path (must name a file, not a directory): '" + path + "'";
+        }
+        return false;
+    }
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            out_errno = EISDIR;
+            if (err_msg != nullptr) {
+                *err_msg = "Invalid --out-svg path (target is an existing directory): '" + path + "'";
+            }
+            return false;
+        }
+        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+            out_errno = EINVAL;
+            if (err_msg != nullptr) {
+                *err_msg = "Invalid --out-svg path (target must be a regular file or symlink): '" + path + "'";
+            }
+            return false;
+        }
+    } else {
+        const int err_no = errno;
+        if (err_no != ENOENT) {
+            out_errno = err_no;
+            if (err_msg != nullptr) {
+                *err_msg = "Invalid --out-svg path ('" + path + "'): " +
+                           std::generic_category().message(err_no);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 void SvgFileWriter::reset(std::string out_path) {
     std::lock_guard<std::mutex> lk(mu_);
     out_path_ = std::move(out_path);
@@ -63,18 +110,9 @@ void SvgFileWriter::write(const EmotionState& state,
         }
     };
 
-    struct stat st{};
-    if (::lstat(out_path_.c_str(), &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            record_svg_failure("lstat", EISDIR);
-            return;
-        }
-        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-            record_svg_failure("lstat", EINVAL);
-            return;
-        }
-    } else if (errno != ENOENT) {
-        record_svg_failure("lstat", errno);
+    int out_errno = 0;
+    if (!validate_svg_output_path(out_path_, out_errno)) {
+        record_svg_failure("lstat", out_errno);
         return;
     }
 

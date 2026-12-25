@@ -414,7 +414,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
 
       const turb = fbm(theta - wx * 0.45, t * (1.55 + act * 1.15));
       const tongue = Math.pow(Math.max(0.0, 0.5 + 0.5 * Math.sin(theta * 4.0 + Math.sin(t * 2.4) * 1.2 - t * 3.1)), 1.6);
-      const sideFlicker = 0.03 * (1.0 + act * 1.0) * fbm(theta * 1.4, t * 2.1);
+      const sideFlicker = 0.03 * (1.0 + act * 1.0) * fbm(theta * 2.0 + 1.4, t * 2.1);
       const rise = crown * (0.14 + 0.17 * act + 0.10 * phys.surge) * fxIntensity * (0.62 + 0.55 * tongue + 0.32 * turb);
       return r0 * (1.0 + 0.015 * Math.sin(t * 2.6) + 0.025 * phys.surge + sideFlicker + rise);
     }

@@ -1,15 +1,13 @@
 #include "app_config.hpp"
 
 #include "features/format_utils.hpp"
+#include "server/svg_file_writer.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
-#include <cerrno>
 #include <cmath>
 #include <iostream>
 #include <netinet/in.h>
-#include <sys/stat.h>
-#include <system_error>
 #include <thread>
 
 namespace ofe {
@@ -44,34 +42,8 @@ bool validate_out_svg_path(const std::string& out_svg, std::string& err) {
     if (out_svg.empty()) {
         return true;
     }
-    const bool is_dir_ref =
-        out_svg.back() == '/' ||
-        out_svg == "." || out_svg == ".." ||
-        (out_svg.size() >= 2 && out_svg.compare(out_svg.size() - 2, 2, "/.") == 0) ||
-        (out_svg.size() >= 3 && out_svg.compare(out_svg.size() - 3, 3, "/..") == 0);
-    if (is_dir_ref) {
-        err = "Invalid --out-svg path (must name a file, not a directory): '" + out_svg + "'";
-        return false;
-    }
-    struct stat st{};
-    if (::lstat(out_svg.c_str(), &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            err = "Invalid --out-svg path (target is an existing directory): '" + out_svg + "'";
-            return false;
-        }
-        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-            err = "Invalid --out-svg path (target must be a regular file or symlink): '" + out_svg + "'";
-            return false;
-        }
-    } else {
-        const int err_no = errno;
-        if (err_no != ENOENT) {
-            err = "Invalid --out-svg path ('" + out_svg + "'): " +
-                  std::generic_category().message(err_no);
-            return false;
-        }
-    }
-    return true;
+    int out_errno = 0;
+    return validate_svg_output_path(out_svg, out_errno, &err);
 }
 
 bool validate_server_and_runtime(const AppConfig& cfg, std::string& err) {

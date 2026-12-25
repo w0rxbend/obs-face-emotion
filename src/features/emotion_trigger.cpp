@@ -17,6 +17,12 @@ EmotionTrigger::EmotionTrigger(const TriggerConfig& cfg) : cfg_(cfg) {
 }
 
 EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const NormalizedBox& box, int64_t now_ms) {
+    if (has_last_ms_ && now_ms < last_ms_) {
+        return state_;
+    }
+    has_last_ms_ = true;
+    last_ms_ = now_ms;
+
     const float pred_valence = sanitize_finite(pred.valence, 0.0f);
     const float pred_arousal = sanitize_finite(pred.arousal, 0.0f);
 
@@ -99,6 +105,12 @@ EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
 }
 
 EmotionState EmotionTrigger::update_no_face(int64_t now_ms) {
+    if (has_last_ms_ && now_ms < last_ms_) {
+        return state_;
+    }
+    has_last_ms_ = true;
+    last_ms_ = now_ms;
+
     has_ema_ = false;
     if (!state_.visible || now_ms >= hold_until_ms_) {
         state_.visible = false;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <limits>
 #include <poll.h>
 #include <sys/socket.h>
@@ -11,6 +12,11 @@ namespace ofe {
 namespace {
 
 constexpr size_t kGracefulDrainMaxBytes = 16 * 1024;
+#if defined(IOV_MAX) && (IOV_MAX > 0)
+constexpr size_t kMaxSendMsgIov = static_cast<size_t>(IOV_MAX);
+#else
+constexpr size_t kMaxSendMsgIov = 1024;
+#endif
 
 } // namespace
 
@@ -88,7 +94,7 @@ bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext&
         }
         msghdr msg{};
         msg.msg_iov = iov + idx;
-        msg.msg_iovlen = iov_count - idx;
+        msg.msg_iovlen = std::min<size_t>(iov_count - idx, kMaxSendMsgIov);
         const ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
             size_t rem = static_cast<size_t>(n);

@@ -157,7 +157,7 @@ cp -- "${BUILD_DIR}/obs-smartcam" "${STAGED_BIN}"
 strip --strip-unneeded -- "${STAGED_BIN}"
 chmod 0755 -- "${STAGED_BIN}"
 
-# 2. Strict ELF architecture, DT_NEEDED, hardening, and version audits on staged binary
+# 2. Strict ELF architecture, DT_NEEDED, GLIBC symbol-version, hardening, and version audits on staged binary
 echo "==> Auditing ELF Machine header (${STAGED_BIN})"
 READELF_HEADER="$(LC_ALL=C readelf -h -- "${STAGED_BIN}")"
 ELF_MACHINE="$(awk '/^[[:space:]]*Machine:/ { sub(/^[[:space:]]*Machine:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' <<< "${READELF_HEADER}")"
@@ -168,8 +168,8 @@ if [[ "${ELF_MACHINE}" != "${EXPECTED_ELF_MACHINE}" ]]; then
 fi
 
 echo "==> Auditing ELF DT_NEEDED dependencies (${STAGED_BIN})"
-READELF_DYNAMIC="$(LC_ALL=C readelf -d -- "${STAGED_BIN}")"
-NEEDED="$(awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $NF); print $NF }' <<< "${READELF_DYNAMIC}")"
+READELF_DYNAMIC="$(LC_ALL=C readelf -W -d -- "${STAGED_BIN}")"
+NEEDED="$(awk '$2 == "(NEEDED)" { gsub(/[][]/, "", $NF); print $NF }' <<< "${READELF_DYNAMIC}")"
 if [[ -z "${NEEDED}" ]]; then
     echo "ERROR: Failed to parse any DT_NEEDED entries from ${STAGED_BIN}" >&2
     exit 1
@@ -193,6 +193,28 @@ if (( ${#BAD_DEPS[@]} > 0 )); then
     exit 1
 fi
 echo "==> Dependency audit passed: 100% self-contained (glibc base only)"
+
+echo "==> Auditing ELF GLIBC symbol versions (${STAGED_BIN})"
+READELF_VERINFO="$(LC_ALL=C readelf --version-info -- "${STAGED_BIN}")"
+if [[ "${READELF_VERINFO}" == *GLIBC_PRIVATE* ]]; then
+    echo "ERROR: Binary ${STAGED_BIN} references unsupported GLIBC_PRIVATE symbol version(s)" >&2
+    exit 1
+fi
+GLIBC_VERSIONS="$(awk '
+    {
+        line = $0
+        while (match(line, /GLIBC_[0-9]+(\.[0-9]+)+/)) {
+            print substr(line, RSTART + 6, RLENGTH - 6)
+            line = substr(line, RSTART + RLENGTH)
+        }
+    }
+' <<< "${READELF_VERINFO}")"
+if [[ -z "${GLIBC_VERSIONS}" ]]; then
+    echo "ERROR: Failed to parse any GLIBC symbol versions from ${STAGED_BIN}" >&2
+    exit 1
+fi
+MIN_GLIBC="$(printf '2.35\n%s\n' "${GLIBC_VERSIONS}" | awk '/^[0-9]+(\.[0-9]+)+$/' | sort -V | tail -n 1)"
+echo "==> GLIBC symbol version audit passed: no GLIBC_PRIVATE (min libc6 >= ${MIN_GLIBC})"
 
 echo "==> Auditing ELF hardening (GNU_STACK, PIE, Full RELRO, no RPATH/RUNPATH) (${STAGED_BIN})"
 READELF_SEGMENTS="$(LC_ALL=C readelf -W -l -- "${STAGED_BIN}")"
@@ -329,25 +351,6 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 
     DU_OUT="$(du -sk -- "${DEB_PKG_ROOT}/usr")"
     INSTALLED_KB="$(awk '{ print $1 }' <<< "${DU_OUT}")"
-    READELF_VERINFO="$(LC_ALL=C readelf --version-info -- "${STANDALONE_BIN}")"
-    if [[ "${READELF_VERINFO}" == *GLIBC_PRIVATE* ]]; then
-        echo "ERROR: Binary ${STANDALONE_BIN} references unsupported GLIBC_PRIVATE symbol version(s)" >&2
-        exit 1
-    fi
-    GLIBC_VERSIONS="$(awk '
-        {
-            line = $0
-            while (match(line, /GLIBC_[0-9]+(\.[0-9]+)+/)) {
-                print substr(line, RSTART + 6, RLENGTH - 6)
-                line = substr(line, RSTART + RLENGTH)
-            }
-        }
-    ' <<< "${READELF_VERINFO}")"
-    if [[ -z "${GLIBC_VERSIONS}" ]]; then
-        echo "ERROR: Failed to parse any GLIBC symbol versions from ${STANDALONE_BIN}" >&2
-        exit 1
-    fi
-    MIN_GLIBC="$(printf '2.35\n%s\n' "${GLIBC_VERSIONS}" | awk '/^[0-9]+(\.[0-9]+)+$/' | sort -V | tail -n 1)"
     # Debian treats '-' as a revision separator (0.2.0-rc1 > 0.2.0);
     # '~' sorts strictly before the final release (0.2.0~rc1 < 0.2.0).
     DEB_VERSION="${VERSION/-/\~}"

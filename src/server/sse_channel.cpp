@@ -5,7 +5,6 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
-#include <unistd.h>
 #include <utility>
 
 namespace ofe {
@@ -18,15 +17,24 @@ constexpr int kMaxSseStalls = 16;
 
 } // namespace
 
+SseChannel::SseChannel() {
+    clients_.reserve(kMaxSseClients);
+}
+
+void SseChannel::close_client(Client& c) noexcept {
+    if (c.fd.valid()) {
+        ::shutdown(c.fd.get(), SHUT_RDWR);
+        c.fd.reset();
+    }
+}
+
 void SseChannel::reset(std::string initial_json) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& c : clients_) {
-        if (c.fd >= 0) {
-            ::shutdown(c.fd, SHUT_RDWR);
-            ::close(c.fd);
-        }
+        close_client(c);
     }
     clients_.clear();
+    clients_.reserve(kMaxSseClients);
     latest_json_ = std::move(initial_json);
     closed_ = false;
 }
@@ -36,11 +44,11 @@ std::string SseChannel::snapshot() const {
     return latest_json_;
 }
 
-bool SseChannel::flush_pending_locked(Client& c) {
+bool SseChannel::flush_pending_locked(int fd, Client& c) {
     while (c.pending_offset < c.pending.size()) {
         const char* ptr = c.pending.data() + c.pending_offset;
         const size_t rem = c.pending.size() - c.pending_offset;
-        const ssize_t n = ::send(c.fd, ptr, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
+        const ssize_t n = ::send(fd, ptr, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
             c.pending_offset += static_cast<size_t>(n);
             c.stall_count = 0;
@@ -60,9 +68,9 @@ bool SseChannel::flush_pending_locked(Client& c) {
     return true;
 }
 
-bool SseChannel::send_frame_locked(Client& c, const std::string& sse_msg) {
+bool SseChannel::send_frame_locked(int fd, Client& c, const std::string& sse_msg) {
     if (c.pending_offset < c.pending.size()) {
-        if (!flush_pending_locked(c)) {
+        if (!flush_pending_locked(fd, c)) {
             return false;
         }
         // Still draining an in-progress frame tail: mark dirty so latest_json_ is resynced once drained.
@@ -74,7 +82,7 @@ bool SseChannel::send_frame_locked(Client& c, const std::string& sse_msg) {
 
     size_t sent = 0;
     while (sent < sse_msg.size()) {
-        const ssize_t n = ::send(c.fd, sse_msg.data() + sent, sse_msg.size() - sent,
+        const ssize_t n = ::send(fd, sse_msg.data() + sent, sse_msg.size() - sent,
                                  MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
             sent += static_cast<size_t>(n);
@@ -112,15 +120,14 @@ void SseChannel::prune_disconnected_locked() {
     std::string resync_msg;
     auto it = clients_.begin();
     while (it != clients_.end()) {
-        if (peer_disconnected(it->fd)) {
-            ::shutdown(it->fd, SHUT_RDWR);
-            ::close(it->fd);
+        if (peer_disconnected(it->fd.get())) {
+            close_client(*it);
             it = clients_.erase(it);
             continue;
         }
-        if (it->pending_offset < it->pending.size() && !flush_pending_locked(*it)) {
-            ::shutdown(it->fd, SHUT_RDWR);
-            ::close(it->fd);
+        if (it->pending_offset < it->pending.size() &&
+            !flush_pending_locked(it->fd.get(), *it)) {
+            close_client(*it);
             it = clients_.erase(it);
             continue;
         }
@@ -128,9 +135,8 @@ void SseChannel::prune_disconnected_locked() {
             if (resync_msg.empty()) {
                 resync_msg = "data: " + latest_json_ + "\n\n";
             }
-            if (!send_frame_locked(*it, resync_msg)) {
-                ::shutdown(it->fd, SHUT_RDWR);
-                ::close(it->fd);
+            if (!send_frame_locked(it->fd.get(), *it, resync_msg)) {
+                close_client(*it);
                 it = clients_.erase(it);
                 continue;
             }
@@ -152,9 +158,8 @@ void SseChannel::publish(std::string json) {
     sse_msg += "\n\n";
     auto it = clients_.begin();
     while (it != clients_.end()) {
-        if (!send_frame_locked(*it, sse_msg)) {
-            ::shutdown(it->fd, SHUT_RDWR);
-            ::close(it->fd);
+        if (!send_frame_locked(it->fd.get(), *it, sse_msg)) {
+            close_client(*it);
             it = clients_.erase(it);
         } else {
             ++it;
@@ -202,11 +207,12 @@ bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
     if (peer_disconnected(client_fd)) return false;
 
     // Verify delta delivery for the incoming client before evicting an existing healthy slot.
+    // Transfer FD ownership only immediately before the non-allocating push_back so the caller's
+    // ScopedFd remains sole owner if any check fails or allocates/throws.
     Client cli;
-    cli.fd = client_fd;
     if (latest_json_ != init_json) {
         const std::string delta_msg = "data: " + latest_json_ + "\n\n";
-        if (!send_frame_locked(cli, delta_msg)) {
+        if (!send_frame_locked(client_fd, cli, delta_msg)) {
             return false;
         }
     }
@@ -215,11 +221,11 @@ bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
         prune_disconnected_locked();
     }
     while (clients_.size() >= kMaxSseClients) {
-        ::shutdown(clients_.front().fd, SHUT_RDWR);
-        ::close(clients_.front().fd);
+        close_client(clients_.front());
         clients_.erase(clients_.begin());
     }
 
+    cli.fd = ScopedFd(client_fd);
     clients_.push_back(std::move(cli));
     return true;
 }
@@ -233,10 +239,7 @@ void SseChannel::close_all() {
     std::lock_guard<std::mutex> lk(mu_);
     closed_ = true;
     for (auto& c : clients_) {
-        if (c.fd >= 0) {
-            ::shutdown(c.fd, SHUT_RDWR);
-            ::close(c.fd);
-        }
+        close_client(c);
     }
     clients_.clear();
 }

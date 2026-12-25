@@ -738,31 +738,18 @@ bool V4L2Camera::wait_for_frame(int timeout_ms, std::string& err) {
     return true;
 }
 
-bool V4L2Camera::drain_latest_buffer(v4l2_buffer& out_latest, std::string& err) {
-    // RAII rollback guard for the currently held valid buffer during draining (mirrors OpenCleanupGuard).
-    struct RequeueGuard {
-        V4L2Camera* cam = nullptr;
-        uint32_t index = 0;
-        bool armed = false;
-        ~RequeueGuard() {
-            if (cam && armed) {
-                if (!cam->requeue_buffer(index)) {
-                    cam->disconnected_ = true;
-                }
-            }
+V4L2Camera::RequeueGuard::~RequeueGuard() {
+    if (cam && armed) {
+        if (!cam->requeue_buffer(index)) {
+            cam->disconnected_ = true;
         }
-        void hold(uint32_t idx) {
-            index = idx;
-            armed = true;
-        }
-        void release() {
-            armed = false;
-        }
-    };
+    }
+}
 
+bool V4L2Camera::drain_latest_buffer(v4l2_buffer& out_latest, std::string& err) {
     // Drain up to buffers_.size() queued buffers to grab the freshest valid frame without livelocking.
     v4l2_buffer latest{};
-    RequeueGuard latest_guard{this, 0, false};
+    RequeueGuard latest_guard(this);
     std::string last_bad_reason;
     const size_t max_drain = buffers_.size();
     for (size_t drained = 0; drained < max_drain; ++drained) {
@@ -842,6 +829,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
     if (!drain_latest_buffer(latest, err)) {
         return false;
     }
+    RequeueGuard guard(this, latest.index);
 
     const auto& mbuf = buffers_[latest.index];
     const auto* src = static_cast<const uint8_t*>(mbuf.start);
@@ -856,6 +844,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         }
     }
 
+    guard.release();
     int q_err = 0;
     if (!requeue_buffer(latest.index, &q_err)) {
         disconnected_ = true;

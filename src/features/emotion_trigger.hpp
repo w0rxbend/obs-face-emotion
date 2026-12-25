@@ -84,7 +84,7 @@ public:
     // Feed a frame where no face was detected.
     EmotionState update_no_face(int64_t now_ms);
 
-    // Clear active emotion, hold window, and EMA history while preserving monotonic state_.seq.
+    // Clear active emotion, hold window, and EMA history while preserving monotonic state_.seq and timestamp watermark.
     void clear_active();
 
     const EmotionState& state() const { return state_; }
@@ -97,6 +97,8 @@ private:
     float ema_valence_ = 0.0f;
     float ema_arousal_ = 0.0f;
     int64_t hold_until_ms_ = 0;
+    bool has_last_ms_ = false;
+    int64_t last_ms_ = 0;
     EmotionState state_{};
 };
 

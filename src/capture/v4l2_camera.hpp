@@ -70,6 +70,30 @@ private:
         size_t length = 0;
     };
 
+    // RAII guard that requeues a held V4L2 buffer on scope exit unless released,
+    // marking disconnected_ if the fallback requeue fails.
+    struct RequeueGuard {
+        V4L2Camera* cam = nullptr;
+        uint32_t index = 0;
+        bool armed = false;
+
+        explicit RequeueGuard(V4L2Camera* camera) noexcept : cam(camera) {}
+        RequeueGuard(V4L2Camera* camera, uint32_t idx) noexcept
+            : cam(camera), index(idx), armed(camera != nullptr) {}
+        ~RequeueGuard();
+
+        RequeueGuard(const RequeueGuard&) = delete;
+        RequeueGuard& operator=(const RequeueGuard&) = delete;
+
+        void hold(uint32_t idx) noexcept {
+            index = idx;
+            armed = (cam != nullptr);
+        }
+        void release() noexcept {
+            armed = false;
+        }
+    };
+
     bool negotiate_format(const std::string& device_path, int req_width, int req_height, std::string& err);
     void negotiate_fps(int req_fps);
     bool map_capture_buffers(std::string& err);

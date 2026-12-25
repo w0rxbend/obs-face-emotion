@@ -8,6 +8,12 @@
 
 namespace ofe {
 
+// Validate a --out-svg target path without following the final symlink.
+// Rejects directory-reference syntax, existing directories, non-regular/non-symlink
+// targets, and non-ENOENT lstat() errors.
+bool validate_svg_output_path(const std::string& path, int& out_errno,
+                              std::string* err_msg = nullptr);
+
 // Atomic --out-svg writer with symlink/special-file safety, retry backoff,
 // and rate-limited stderr diagnostics.
 class SvgFileWriter {

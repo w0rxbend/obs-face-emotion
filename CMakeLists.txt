@@ -307,6 +307,10 @@ smartcam_add_test(main_cli_test
     ARGS $<TARGET_FILE:obs-smartcam>
     LABELS cli
 )
+smartcam_add_test(server_unit_test
+    LIBS obs_smartcam_core
+    LABELS server unit tsan_safe
+)
 smartcam_add_test(obs_server_test
     LIBS obs_smartcam_core
     LABELS server tsan_safe

@@ -13,6 +13,7 @@
 #include <exception>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <new>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -175,8 +176,12 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
         }
         accept_thread_ = std::thread(&ObsServer::accept_loop, this);
     } catch (const std::exception& e) {
-        err = std::string("Failed to start server threads: ") + e.what();
         stop();
+        try {
+            err = std::string("Failed to start server threads: ") + e.what();
+        } catch (const std::bad_alloc&) {
+            err.clear();
+        }
         return false;
     }
 
@@ -323,13 +328,23 @@ void ObsServer::accept_loop() {
     auto last_maintenance = std::chrono::steady_clock::now();
     bool poll_wake_fd = (wake_fd_ >= 0);
 
+    auto prune_sse = [](SseChannel& ch) {
+        try {
+            ch.prune_disconnected();
+        } catch (const std::bad_alloc&) {
+        }
+    };
+    auto run_maintenance = [&]() {
+        mjpeg_.reap_finished();
+        prune_sse(emotion_sse_);
+        prune_sse(framing_sse_);
+        prune_sse(reaction_sse_);
+    };
+
     while (running_.load(std::memory_order_acquire)) {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_maintenance >= std::chrono::milliseconds(150)) {
-            mjpeg_.reap_finished();
-            emotion_sse_.prune_disconnected();
-            framing_sse_.prune_disconnected();
-            reaction_sse_.prune_disconnected();
+            run_maintenance();
             last_maintenance = now;
         }
 
@@ -376,10 +391,7 @@ void ObsServer::accept_loop() {
                 continue;
             }
             if (errno == EMFILE || errno == ENFILE) {
-                mjpeg_.reap_finished();
-                emotion_sse_.prune_disconnected();
-                framing_sse_.prune_disconnected();
-                reaction_sse_.prune_disconnected();
+                run_maintenance();
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             } else {
                 if (!running_.load(std::memory_order_acquire)) break;
@@ -387,19 +399,20 @@ void ObsServer::accept_loop() {
             }
             continue;
         }
+        ScopedFd accepted_fd(cfd);
 
         bool queued = false;
-        {
+        try {
             std::lock_guard<std::mutex> lk(http_queue_mu_);
             if (!http_stopping_ && http_client_queue_.size() < kMaxPendingHttpClients) {
-                http_client_queue_.push_back(cfd);
+                http_client_queue_.push_back(accepted_fd.get());
+                accepted_fd.release();
                 queued = true;
             }
+        } catch (const std::bad_alloc&) {
         }
         if (queued) {
             http_queue_cv_.notify_one();
-        } else {
-            ::close(cfd);
         }
     }
 }
@@ -422,7 +435,10 @@ void ObsServer::http_worker_loop() {
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-        handle_client(cfd);
+        try {
+            handle_client(cfd);
+        } catch (const std::bad_alloc&) {
+        }
     }
 }
 

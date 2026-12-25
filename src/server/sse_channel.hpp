@@ -1,5 +1,7 @@
 #pragma once
 
+#include "server/socket_io.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <mutex>
@@ -13,7 +15,7 @@ namespace ofe {
 // non-blocking delivery, backpressure eviction, and RAII FD cleanup.
 class SseChannel {
 public:
-    SseChannel() = default;
+    SseChannel();
     ~SseChannel() { close_all(); }
 
     SseChannel(const SseChannel&) = delete;
@@ -30,15 +32,16 @@ public:
 
 private:
     struct Client {
-        int fd = -1;
+        ScopedFd fd;
         std::string pending;
         size_t pending_offset = 0;
         int stall_count = 0;
         bool dirty = false;
     };
 
-    static bool flush_pending_locked(Client& c);
-    static bool send_frame_locked(Client& c, const std::string& sse_msg);
+    static void close_client(Client& c) noexcept;
+    static bool flush_pending_locked(int fd, Client& c);
+    static bool send_frame_locked(int fd, Client& c, const std::string& sse_msg);
     void prune_disconnected_locked();
 
     mutable std::mutex mu_;
