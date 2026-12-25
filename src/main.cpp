@@ -1281,7 +1281,7 @@ int main(int argc, char** argv) {
         }
         if (cfg.show_version) {
 #ifndef SMARTCAM_VERSION
-#define SMARTCAM_VERSION "0.2.0"
+#define SMARTCAM_VERSION "0.3.0"
 #endif
             std::cout << "obs-smartcam " << SMARTCAM_VERSION;
             const size_t n_emb = ofe::embedded_model_count();

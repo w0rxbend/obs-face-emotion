@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://worxbend.github.io/obs-smartcam/install.sh | sh
 # Optional env vars:
-#   SMARTCAM_VERSION=v0.2.0   Pin a specific release tag (default: latest)
+#   SMARTCAM_VERSION=v0.3.0   Pin a specific release tag (default: latest)
 #   INSTALL_DIR=/usr/local/bin Target installation directory
 set -eu
 

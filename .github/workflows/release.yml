@@ -371,10 +371,10 @@ jobs:
           \`\`\`
 
           Add **OBS Studio → Sources → \`+\` → Browser**:
-          - Auto-framed webcam: \`http://127.0.0.1:8787/camera?mirror=1\`
+          - Auto-framed webcam (with optional movement-reactive masks): \`http://127.0.0.1:8787/camera?mirror=1\` *(try \`&shape=fireball\`, \`&shape=flame\`, or \`&shape=fluid&border=1\`)*
           - Apple-style gesture reactions: \`http://127.0.0.1:8787/reactions?mirror=1\`
           - Animated 3D SVG emotions: \`http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1\`
-          - Fluid organic mask: \`http://127.0.0.1:8787/mask\`
+          - Fluid, flame & fireball masks / hollow fire rings: \`http://127.0.0.1:8787/mask?style=fireball&mode=ring&mirror=1\`
 
           ### 🔐 Verify Integrity & Provenance
           \`\`\`bash

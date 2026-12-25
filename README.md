@@ -54,7 +54,7 @@ chmod +x obs-smartcam-linux-amd64
 ./obs-smartcam-linux-amd64 --version
 
 # Debian / Ubuntu .deb package (check Releases for exact version filename)
-# sudo apt install ./obs-smartcam_0.2.0_amd64.deb
+# sudo apt install ./obs-smartcam_0.3.0_amd64.deb
 
 # Verify Sigstore SLSA build provenance
 gh attestation verify obs-smartcam-linux-amd64 --repo worxbend/obs-smartcam
