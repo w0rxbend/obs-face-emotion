@@ -13,7 +13,7 @@ EmotionTrigger::EmotionTrigger(const TriggerConfig& cfg) : cfg_(cfg) {
     cfg_.threshold = clamp_finite(cfg_.threshold, 0.01f, 0.99f, 0.65f);
     cfg_.hysteresis = clamp_finite(cfg_.hysteresis, 0.0f, cfg_.threshold * 0.9f, 0.10f);
     cfg_.smooth_alpha = clamp_finite(cfg_.smooth_alpha, 0.0f, 0.95f, 0.45f);
-    cfg_.hold_ms = std::max<int64_t>(0, cfg_.hold_ms);
+    cfg_.hold_ms = std::clamp<int64_t>(cfg_.hold_ms, 0, 600000);
 }
 
 EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const NormalizedBox& box, int64_t now_ms) {
@@ -49,27 +49,41 @@ EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
 
     const float release_thres = std::max(0.01f, cfg_.threshold - cfg_.hysteresis);
 
+    auto sync_hidden_state = [&]() {
+        state_.visible = false;
+        if (best_enabled >= 0 && best_prob > 0.0f) {
+            state_.emotion_index = best_enabled;
+            state_.emotion = kEmotionNames[best_enabled];
+            state_.emoji = kEmotionEmojis[best_enabled];
+            state_.confidence = best_prob;
+        } else {
+            state_.emotion_index = 5;
+            state_.emotion = kEmotionNames[5];
+            state_.emoji = kEmotionEmojis[5];
+            state_.confidence = 0.0f;
+        }
+    };
+
     if (best_enabled >= 0 && best_prob >= cfg_.threshold) {
         state_.visible = true;
         state_.emotion_index = best_enabled;
         state_.emotion = kEmotionNames[best_enabled];
         state_.emoji = kEmotionEmojis[best_enabled];
         state_.confidence = best_prob;
-        hold_until_ms_ = now_ms + cfg_.hold_ms;
+        hold_until_ms_ = saturating_add_i64(now_ms, cfg_.hold_ms);
     } else if (state_.visible) {
         const bool cur_valid = (state_.emotion_index >= 0 && state_.emotion_index < kNumEmotions);
         const float cur_prob = cur_valid ? ema_probs_[state_.emotion_index] : 0.0f;
         if (cur_valid && cfg_.enabled[state_.emotion_index] && cur_prob >= release_thres) {
             state_.confidence = cur_prob;
-            hold_until_ms_ = std::max(hold_until_ms_, now_ms + cfg_.hold_ms / 2);
+            hold_until_ms_ = std::max(hold_until_ms_, saturating_add_i64(now_ms, cfg_.hold_ms / 2));
         } else if (now_ms < hold_until_ms_) {
             state_.confidence = cur_prob;
         } else {
-            state_.visible = false;
-            state_.confidence = (best_enabled >= 0) ? best_prob : 0.0f;
+            sync_hidden_state();
         }
     } else {
-        state_.confidence = (best_enabled >= 0) ? best_prob : 0.0f;
+        sync_hidden_state();
     }
 
     state_.enabled = true;
@@ -84,8 +98,11 @@ EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
 
 EmotionState EmotionTrigger::update_no_face(int64_t now_ms) {
     has_ema_ = false;
-    if (state_.visible && now_ms >= hold_until_ms_) {
+    if (!state_.visible || now_ms >= hold_until_ms_) {
         state_.visible = false;
+        state_.emotion_index = 5;
+        state_.emotion = kEmotionNames[5];
+        state_.emoji = kEmotionEmojis[5];
         state_.confidence = 0.0f;
     }
     state_.enabled = true;
@@ -97,7 +114,7 @@ EmotionState EmotionTrigger::update_no_face(int64_t now_ms) {
 }
 
 NeutralCalibrator::NeutralCalibrator(int64_t duration_ms, float neutral_bias)
-    : duration_ms_(std::max<int64_t>(200, duration_ms)),
+    : duration_ms_(std::clamp<int64_t>(duration_ms, 200, 60000)),
       neutral_bias_(clamp_finite(neutral_bias, 0.0f, 6.0f, 2.5f)) {}
 
 void NeutralCalibrator::start(int64_t now_ms) {
@@ -200,9 +217,11 @@ std::string emotion_state_to_json(const EmotionState& st) {
        << "\"enabled\":" << (st.enabled ? "true" : "false") << ","
        << "\"visible\":" << (st.visible ? "true" : "false") << ","
        << "\"calibrating\":" << (st.calibrating ? "true" : "false") << ","
-       << "\"emotion\":\"" << st.emotion << "\","
-       << "\"emoji\":\"" << st.emoji << "\","
-       << "\"confidence\":" << sanitize_finite(st.confidence, 0.0f) << ","
+       << "\"emotion\":";
+    write_json_string(os, st.emotion);
+    os << ",\"emoji\":";
+    write_json_string(os, st.emoji);
+    os << ",\"confidence\":" << sanitize_finite(st.confidence, 0.0f) << ","
        << "\"has_va\":" << (st.has_va ? "true" : "false") << ","
        << "\"valence\":" << sanitize_finite(st.valence, 0.0f) << ","
        << "\"arousal\":" << sanitize_finite(st.arousal, 0.0f) << ","

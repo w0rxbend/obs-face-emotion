@@ -1,135 +1,48 @@
-#include "app_config.hpp"
 #include "capture/jpeg_encoder.hpp"
 #include "capture/video_worker.hpp"
 #include "features/auto_framer.hpp"
 #include "features/frame_motion.hpp"
 #include "server/obs_server.hpp"
+#include "test_http_helpers.hpp"
 
-#include <arpa/inet.h>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
-#include <netinet/in.h>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
-
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
-
-namespace {
-
-int connect_local(int port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    timeval tv{};
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-std::string http_request(int port, const std::string& method, const std::string& path) {
-    int fd = connect_local(port);
-    CHECK(fd >= 0);
-    const std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    CHECK(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
-    std::string resp;
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        resp.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-    return resp;
-}
-
-int start_test_server(ofe::ObsServer& srv, ofe::ServerConfig scfg, int start_port) {
-    std::string err;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        scfg.port = start_port + attempt;
-        if (srv.start(scfg, err)) {
-            return scfg.port;
-        }
-    }
-    CHECK(false && "Failed to bind test server");
-    return -1;
-}
-
-} // namespace
 
 int main() {
     using namespace ofe;
 
-    // 1. CLI feature flags parsing
-    {
-        std::string err;
-        AppConfig c1;
-        char arg0[] = "obs-smartcam";
-        char* argv1[] = {arg0};
-        CHECK(parse_cli_args(1, argv1, c1, err));
-        CHECK(c1.enable_emotion && c1.enable_camera && c1.framing.enabled);
-
-        AppConfig c2;
-        char no_emo[] = "--no-emotion";
-        char* argv2[] = {arg0, no_emo};
-        CHECK(parse_cli_args(2, argv2, c2, err));
-        CHECK(!c2.enable_emotion && c2.enable_camera);
-
-        AppConfig c3;
-        char no_cam[] = "--no-camera";
-        char* argv3[] = {arg0, no_cam};
-        CHECK(parse_cli_args(2, argv3, c3, err));
-        CHECK(c3.enable_emotion && !c3.enable_camera);
-
-        AppConfig c4;
-        char no_react[] = "--no-reactions";
-        char* argv4[] = {arg0, no_emo, no_cam, no_react};
-        CHECK(!parse_cli_args(4, argv4, c4, err));
-
-        // Reactions-only mode is valid
-        AppConfig c5;
-        char* argv5[] = {arg0, no_emo, no_cam};
-        CHECK(parse_cli_args(3, argv5, c5, err));
-        CHECK(!c5.enable_emotion && !c5.enable_camera && c5.enable_reactions);
-    }
-
-    // 2. Parsers and output dimensions
+    // 1. Parsers and output dimensions
     float ar = 0.0f;
     std::string err;
     CHECK(parse_aspect_ratio("auto", ar, err) && ar == 0.0f);
     CHECK(parse_aspect_ratio("16:9", ar, err) && std::abs(ar - 16.0f / 9.0f) < 1e-4f);
     CHECK(parse_aspect_ratio("1:1", ar, err) && std::abs(ar - 1.0f) < 1e-4f);
     CHECK(parse_aspect_ratio("9:16", ar, err) && std::abs(ar - 9.0f / 16.0f) < 1e-4f);
+    CHECK(parse_aspect_ratio("0.2", ar, err) && std::abs(ar - 0.2f) < 1e-5f);
+    CHECK(parse_aspect_ratio("5.0", ar, err) && std::abs(ar - 5.0f) < 1e-5f);
+    CHECK(!parse_aspect_ratio("0.19", ar, err));
+    CHECK(!parse_aspect_ratio("5.01", ar, err));
     CHECK(!parse_aspect_ratio("0:9", ar, err));
     CHECK(!parse_aspect_ratio("bogus", ar, err));
+    CHECK(!parse_aspect_ratio("inf:inf", ar, err));
+    CHECK(!parse_aspect_ratio("nan", ar, err));
+    CHECK(!parse_aspect_ratio("16:9abc", ar, err));
+    CHECK(!parse_aspect_ratio("1.5x", ar, err));
 
     int fw = 0, fh = 0;
     CHECK(parse_frame_size("auto", fw, fh, err) && fw == 0 && fh == 0);
     CHECK(parse_frame_size("720x720", fw, fh, err) && fw == 720 && fh == 720);
     CHECK(!parse_frame_size("10x10", fw, fh, err));
     CHECK(!parse_frame_size("1280", fw, fh, err));
+    CHECK(!parse_frame_size("1280x720px", fw, fh, err));
+    CHECK(!parse_frame_size("1280x720x2", fw, fh, err));
 
     int ow = 0, oh = 0;
     compute_output_dimensions(1280, 720, 1.0f, 0, 0, ow, oh);
@@ -437,72 +350,7 @@ int main() {
         CHECK(rested.state.motion_energy < 0.05f);
     }
 
-    // 14. Strict CLI parsing & range validation
-    {
-        auto parse_vec = [](std::initializer_list<const char*> args, AppConfig& out, std::string& e) {
-            std::vector<std::string> storage;
-            storage.emplace_back("obs-smartcam");
-            for (const char* a : args) storage.emplace_back(a);
-            std::vector<char*> argv;
-            for (auto& s : storage) argv.push_back(s.data());
-            return parse_cli_args(static_cast<int>(argv.size()), argv.data(), out, e);
-        };
-
-        std::string cerr_msg;
-        AppConfig c;
-
-        // Trailing garbage and NaN/Inf rejected
-        CHECK(!parse_vec({"--port", "8787abc"}, c, cerr_msg));
-        CHECK(!parse_vec({"--threshold", "0.5x"}, c, cerr_msg));
-        CHECK(!parse_vec({"--threshold", "nan"}, c, cerr_msg));
-        CHECK(!parse_vec({"--face-conf", "inf"}, c, cerr_msg));
-        CHECK(!parse_vec({"--hold-ms", "100ms"}, c, cerr_msg));
-
-        // Out-of-range values rejected
-        CHECK(!parse_vec({"--port", "0"}, c, cerr_msg));
-        CHECK(!parse_vec({"--port", "65536"}, c, cerr_msg));
-        CHECK(!parse_vec({"--width", "32"}, c, cerr_msg));
-        CHECK(!parse_vec({"--height", "32"}, c, cerr_msg));
-        CHECK(!parse_vec({"--fps", "0"}, c, cerr_msg));
-        CHECK(!parse_vec({"--threads", "0"}, c, cerr_msg));
-        CHECK(!parse_vec({"--face-size", "32"}, c, cerr_msg));
-        CHECK(!parse_vec({"--jpeg-quality", "29"}, c, cerr_msg));
-        CHECK(!parse_vec({"--jpeg-quality", "99"}, c, cerr_msg));
-        CHECK(!parse_vec({"--smooth", "0.96"}, c, cerr_msg));
-        CHECK(!parse_vec({"--hand-skip", "0"}, c, cerr_msg));
-        CHECK(!parse_vec({"--max-frames", "-1"}, c, cerr_msg));
-        CHECK(!parse_vec({"--frame-min-zoom", "3.0", "--frame-max-zoom", "2.0"}, c, cerr_msg));
-        CHECK(!parse_vec({"--frame-size", "3840x64"}, c, cerr_msg));
-
-        // Valid zero values and reversed min/max zoom order accepted
-        AppConfig c_zero;
-        CHECK(parse_vec({"--hold-ms", "0", "--calibrate-ms", "0", "--frame-lost-ms", "0",
-                         "--reaction-hold-ms", "0", "--reaction-cooldown-ms", "0",
-                         "--frame-deadzone", "0", "--hysteresis", "0", "--smooth", "0",
-                         "--frame-smooth", "0", "--max-frames", "0", "--neutral-bias", "0",
-                         "--frame-min-zoom", "3.0", "--frame-max-zoom", "4.0"},
-                        c_zero, cerr_msg));
-
-        // --emotions "" rejected, --emotions Happiness --include-neutral preserves Neutral
-        AppConfig c_empty_emo;
-        CHECK(!parse_vec({"--emotions", ""}, c_empty_emo, cerr_msg));
-
-        AppConfig c_inc_neu;
-        CHECK(parse_vec({"--emotions", "Happiness", "--include-neutral"}, c_inc_neu, cerr_msg));
-        CHECK(c_inc_neu.trigger.enabled[4] && c_inc_neu.trigger.enabled[5] && !c_inc_neu.trigger.enabled[0]);
-
-        // Strict parse_aspect_ratio & parse_frame_size reject NaN/Inf/trailing garbage
-        float bad_ar = 0.0f;
-        CHECK(!parse_aspect_ratio("inf:inf", bad_ar, cerr_msg));
-        CHECK(!parse_aspect_ratio("nan", bad_ar, cerr_msg));
-        CHECK(!parse_aspect_ratio("16:9abc", bad_ar, cerr_msg));
-        CHECK(!parse_aspect_ratio("1.5x", bad_ar, cerr_msg));
-        int bw = 0, bh = 0;
-        CHECK(!parse_frame_size("1280x720px", bw, bh, cerr_msg));
-        CHECK(!parse_frame_size("1280x720x2", bw, bh, cerr_msg));
-    }
-
-    // 15. OneEuroFilter, AutoFramer numerical safety, motion decay & disappearance, resolution change
+    // 14. OneEuroFilter, AutoFramer numerical safety, motion decay & disappearance, resolution change
     {
         const float kNaN = std::numeric_limits<float>::quiet_NaN();
         const float kInf = std::numeric_limits<float>::infinity();
@@ -672,7 +520,7 @@ int main() {
         auto s_up = meter.update(make_blob(128, 72, 48, 8, 28, 20).data(), 128, 72, 6066);
         CHECK(s_up.vy < -0.15f && s_up.energy > 0.1f);
 
-        // Backwards timestamp guard & null/undersized input safety
+        // Backwards timestamp guard, null/undersized input safety, and exact 32x18 grid boundary
         auto s_back = meter.update(make_blob(128, 72, 48, 44, 28, 20).data(), 128, 72, 6000);
         CHECK(std::abs(s_back.vy - s_up.vy) < 1e-4f);
         auto s_null = meter.update(nullptr, 128, 72, 6100);
@@ -680,6 +528,24 @@ int main() {
         std::vector<uint8_t> tiny_rgb(16 * 16 * 3, 255);
         auto s_tiny = meter.update(tiny_rgb.data(), 16, 16, 6133);
         CHECK(s_tiny.energy == 0.0f && s_tiny.vx == 0.0f && s_tiny.vy == 0.0f);
+
+        // Exact 32x18 boundary: 31x18 and 32x17 rejected; 32x18 accepted and measures motion
+        meter.reset();
+        std::vector<uint8_t> b31x18(31 * 18 * 3, 240);
+        std::vector<uint8_t> b32x17(32 * 17 * 3, 240);
+        auto s_31x18 = meter.update(b31x18.data(), 31, 18, 7000);
+        CHECK(s_31x18.energy == 0.0f && s_31x18.vx == 0.0f && s_31x18.vy == 0.0f);
+        auto s_32x17 = meter.update(b32x17.data(), 32, 17, 7033);
+        CHECK(s_32x17.energy == 0.0f && s_32x17.vx == 0.0f && s_32x17.vy == 0.0f);
+
+        auto g0 = make_blob(32, 18, 2, 4, 8, 10);
+        auto g1 = make_blob(32, 18, 12, 4, 8, 10);
+        auto g2 = make_blob(32, 18, 22, 4, 8, 10);
+        CHECK(meter.update(g0.data(), 32, 18, 7100).energy == 0.0f);
+        auto s_32_1 = meter.update(g1.data(), 32, 18, 7133);
+        auto s_32_2 = meter.update(g2.data(), 32, 18, 7166);
+        CHECK(s_32_1.energy > 0.1f);
+        CHECK(s_32_2.energy > 0.1f && s_32_2.vx > 0.15f);
 
         meter.reset();
     }
@@ -904,6 +770,252 @@ int main() {
         CHECK(enc.encode_rgb(small_rgb.data(), 32, 24, 98, out, jerr));
         CHECK(out.size() > 64 && out[0] == 0xFF && out[1] == 0xD8 &&
               out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
+    }
+
+    // 21. Core numeric/UBSan hardening: compute_max_crop aspect clamping, lost_hold_ms overflow safety,
+    //     pre-filter reset before ±18% clamp, face_dt vs frame dt, portrait width spike rejection,
+    //     FrameMotionMeter backwards timestamp preservation, and smoothstep01 / blend_frame_motion
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // compute_output_dimensions safely handles NaN/Inf/extreme aspect ratios & src_w <= 0
+        int ow2 = 0, oh2 = 0;
+        compute_output_dimensions(1280, 720, kNaN, 0, 0, ow2, oh2);
+        CHECK(ow2 == 1280 && oh2 == 720);
+        compute_output_dimensions(1280, 720, kInf, 0, 0, ow2, oh2);
+        CHECK(ow2 == 1280 && oh2 == 720);
+        compute_output_dimensions(1280, 720, 0.2f, 0, 0, ow2, oh2);
+        CHECK(ow2 == 144 && oh2 == 720);
+        compute_output_dimensions(1280, 720, 5.0f, 0, 0, ow2, oh2);
+        CHECK(ow2 == 1280 && oh2 == 256);
+        compute_output_dimensions(1280, 720, 1e-9f, 0, 0, ow2, oh2);
+        CHECK(ow2 >= 64 && oh2 == 720 && ow2 == 144); // clamped to ar=0.2 -> 720*0.2=144
+        compute_output_dimensions(1280, 720, 1e9f, 0, 0, ow2, oh2);
+        CHECK(ow2 == 1280 && oh2 == 256); // clamped to ar=5.0 -> 1280/5=256
+        compute_output_dimensions(0, -10, 1.0f, 0, 0, ow2, oh2);
+        CHECK(ow2 == 64 && oh2 == 64);
+
+        // AutoFramer handles +Inf / 0.2 / 5.0 / out-of-range aspect ratios cleanly
+        for (float test_ar : {kInf, 0.05f, 0.2f, 5.0f, 20.0f}) {
+            AutoFrameConfig acfg;
+            acfg.target_aspect = test_ar;
+            AutoFramer af(acfg);
+            if (!std::isfinite(test_ar)) {
+                CHECK(af.config().target_aspect == 0.0f);
+            } else {
+                CHECK(af.config().target_aspect >= 0.2f && af.config().target_aspect <= 5.0f);
+            }
+            auto ra = af.update({center_face}, 1280, 720, 1000);
+            CHECK(std::isfinite(ra.crop_px.x) && std::isfinite(ra.crop_px.y));
+            CHECK(std::isfinite(ra.crop_px.w) && std::isfinite(ra.crop_px.h));
+            CHECK(ra.crop_px.x >= 0.0f && ra.crop_px.y >= 0.0f);
+            CHECK(ra.crop_px.x + ra.crop_px.w <= 1280.01f);
+            CHECK(ra.crop_px.y + ra.crop_px.h <= 720.01f);
+            CHECK(std::isfinite(ra.state.zoom) && ra.state.zoom >= 0.99f);
+        }
+
+        // src_w <= 0 / src_h <= 0 safety in AutoFramer::update (both enabled & disabled)
+        for (bool en : {true, false}) {
+            AutoFrameConfig zcfg;
+            zcfg.enabled = en;
+            AutoFramer zf(zcfg);
+            auto rz0 = zf.update({center_face}, 0, 720, 1000);
+            auto rz1 = zf.update({center_face}, -100, -50, 1033);
+            for (const auto& rz : {rz0, rz1}) {
+                CHECK(std::isfinite(rz.crop_px.x) && std::isfinite(rz.crop_px.y));
+                CHECK(std::isfinite(rz.crop_px.w) && std::isfinite(rz.crop_px.h));
+                CHECK(std::isfinite(rz.state.x) && std::isfinite(rz.state.y));
+                CHECK(std::isfinite(rz.state.w) && std::isfinite(rz.state.h));
+                CHECK(std::isfinite(rz.state.zoom));
+                CHECK(std::isfinite(rz.state.motion_energy));
+            }
+        }
+
+        // Mid-tracking resolution change (1280x720 -> 640x480 -> 1920x1080) resets filters cleanly
+        {
+            AutoFrameConfig rcfg;
+            AutoFramer res_framer(rcfg);
+            FaceBox f720{580.0f, 240.0f, 700.0f, 380.0f, 0.98f, false, {}};
+            auto r1 = res_framer.update({f720}, 1280, 720, 1000);
+            auto r2 = res_framer.update({f720}, 1280, 720, 1033);
+            CHECK(r1.state.tracking && r2.state.tracking);
+
+            FaceBox f480{260.0f, 160.0f, 360.0f, 280.0f, 0.98f, false, {}};
+            auto r3 = res_framer.update({f480}, 640, 480, 1066);
+            CHECK(r3.state.tracking);
+            CHECK(r3.crop_px.x >= 0.0f && r3.crop_px.y >= 0.0f);
+            CHECK(r3.crop_px.x + r3.crop_px.w <= 640.01f);
+            CHECK(r3.crop_px.y + r3.crop_px.h <= 480.01f);
+            CHECK(std::isfinite(r3.state.zoom) && r3.state.zoom >= 0.99f);
+            CHECK(std::abs(r3.state.motion_vx) < 0.05f); // no fake velocity spike across res change
+
+            FaceBox f1080{860.0f, 380.0f, 1060.0f, 620.0f, 0.98f, false, {}};
+            auto r4 = res_framer.update({f1080}, 1920, 1080, 1100);
+            CHECK(r4.state.tracking);
+            CHECK(r4.crop_px.x >= 0.0f && r4.crop_px.y >= 0.0f);
+            CHECK(r4.crop_px.x + r4.crop_px.w <= 1920.01f);
+            CHECK(r4.crop_px.y + r4.crop_px.h <= 1080.01f);
+        }
+
+        // lost_hold_ms = INT64_MAX clamped to 600000 and no overflow when face never seen or near INT64_MAX
+        AutoFrameConfig huge_lost;
+        huge_lost.lost_hold_ms = std::numeric_limits<int64_t>::max();
+        AutoFramer hf(huge_lost);
+        CHECK(hf.config().lost_hold_ms == 600000);
+        auto r_nof1 = hf.update({}, 1280, 720, 1000);
+        auto r_nof2 = hf.update({}, 1280, 720, 1033);
+        CHECK(!r_nof1.state.holding && !r_nof2.state.holding);
+        const int64_t near_max = std::numeric_limits<int64_t>::max() - 100;
+        auto r_nm1 = hf.update({center_face}, 1280, 720, near_max);
+        auto r_nm2 = hf.update({}, 1280, 720, near_max + 33);
+        CHECK(r_nm1.state.tracking && r_nm2.state.holding);
+
+        // Long disappearance (> lost_hold_ms) resets pre-filters BEFORE ±18% scale clamp
+        {
+            AutoFrameConfig rcfg;
+            rcfg.face_fill = 0.35f;
+            rcfg.min_zoom = 1.0f;
+            rcfg.max_zoom = 3.0f;
+            rcfg.smooth_tau_sec = 0.05f;
+            rcfg.deadzone = 0.0f;
+            rcfg.lost_hold_ms = 500;
+            AutoFramer rf(rcfg);
+
+            // Start with small face (box 80x100)
+            FaceBox small_f{600.0f, 300.0f, 680.0f, 400.0f, 0.98f, false, {}};
+            rf.update({small_f}, 1280, 720, 1000);
+            // Disappear for > 500ms while frames keep ticking at 30fps
+            for (int t = 1033; t <= 1700; t += 33) {
+                rf.update({}, 1280, 720, t);
+            }
+            // Reappear with 2.5x larger face (box 200x250); pre-filter reset must adopt full scale immediately
+            // (not clamped to 1.18x of the stale small_f scale!).
+            FaceBox big_f{540.0f, 235.0f, 740.0f, 485.0f, 0.98f, false, {}};
+            auto r_re = rf.update({big_f}, 1280, 720, 1733);
+            // Drive spring quickly toward target so crop reflects the un-clamped large scale
+            for (int k = 1; k <= 30; ++k) {
+                r_re = rf.update({big_f}, 1280, 720, 1733 + k * 33);
+            }
+            CHECK(r_re.crop_px.h > 650.0f);
+        }
+
+        // 500ms occlusion (<= lost_hold_ms) while frames tick at 33ms uses face_dt=0.50s (>= 0.15s),
+        // so ±18% single-frame outlier clamp does NOT block accurate scale re-acquisition!
+        {
+            AutoFrameConfig scfg;
+            scfg.face_fill = 0.35f;
+            scfg.min_zoom = 1.0f;
+            scfg.max_zoom = 3.0f;
+            scfg.smooth_tau_sec = 0.05f;
+            scfg.deadzone = 0.0f;
+            scfg.lost_hold_ms = 2000;
+            AutoFramer sf_occ(scfg);
+            AutoFramer sf_cont(scfg);
+
+            FaceBox small_f{600.0f, 300.0f, 680.0f, 400.0f, 0.98f, false, {}};
+            FaceBox big_f{540.0f, 235.0f, 740.0f, 485.0f, 0.98f, false, {}};
+            auto g0 = sf_occ.update({small_f}, 1280, 720, 1000);
+            sf_cont.update({small_f}, 1280, 720, 1000);
+            for (int k = 1; k <= 15; ++k) { // ~500ms occlusion
+                sf_occ.update({}, 1280, 720, 1000 + k * 33);
+                sf_cont.update({small_f}, 1280, 720, 1000 + k * 33);
+            }
+            // At t=1500, frame dt is 5ms for both, but sf_occ has face_dt=500ms (>= 150ms)
+            // whereas sf_cont has face_dt=5ms (< 150ms, triggering ±18% clamp).
+            auto r_occ = sf_occ.update({big_f}, 1280, 720, 1500);
+            auto r_cont = sf_cont.update({big_f}, 1280, 720, 1500);
+            // Advance a few frames to let spring track the re-acquired scale
+            for (int k = 1; k <= 4; ++k) {
+                r_occ = sf_occ.update({big_f}, 1280, 720, 1500 + k * 33);
+                r_cont = sf_cont.update({big_f}, 1280, 720, 1500 + k * 33);
+            }
+            CHECK(r_occ.crop_px.h > g0.crop_px.h + 40.0f);
+            CHECK(r_occ.crop_px.h > r_cont.crop_px.h + 15.0f);
+        }
+
+        // Portrait (9:16) width-constrained crop rejects single-frame box_w outlier spike
+        {
+            AutoFrameConfig pcfg;
+            pcfg.target_aspect = 9.0f / 16.0f;
+            pcfg.face_fill = 0.34f;
+            pcfg.min_zoom = 1.0f;
+            pcfg.max_zoom = 3.0f;
+            pcfg.smooth_tau_sec = 0.10f;
+            pcfg.deadzone = 0.0f;
+            AutoFramer pf(pcfg);
+
+            // Wide-ish face in 9:16 where width constraint dominates height
+            FaceBox normal_f{570.0f, 290.0f, 710.0f, 410.0f, 0.98f, false, {}}; // w=140, h=120
+            auto p0 = pf.update({normal_f}, 1280, 720, 1000);
+            auto p1 = pf.update({normal_f}, 1280, 720, 1033);
+            // Single-frame 2.5x box_w glitch
+            FaceBox spike_f{465.0f, 290.0f, 815.0f, 410.0f, 0.98f, false, {}}; // w=350, h=120
+            auto p_spike = pf.update({spike_f}, 1280, 720, 1066);
+            // With width constraint routed through ±18% clamp + 1-Euro filter, single-frame crop_h jump is tiny
+            CHECK(p_spike.crop_px.h - p1.crop_px.h < 25.0f);
+            (void)p0;
+        }
+
+        // FrameMotionMeter backwards timestamp does NOT corrupt prev_ or last_ms_
+        {
+            FrameMotionMeter meter;
+            std::vector<uint8_t> dark(128 * 72 * 3, 20);
+            std::vector<uint8_t> bright(128 * 72 * 3, 240);
+
+            (void)meter.update(dark.data(), 128, 72, 1000);
+            auto s1 = meter.update(dark.data(), 128, 72, 1033);
+            CHECK(s1.energy == 0.0f);
+
+            // Out-of-order bright frame at earlier timestamp 990 must NOT overwrite prev_ (dark) or last_ms_ (1033)
+            auto s_old = meter.update(bright.data(), 128, 72, 990);
+            CHECK(s_old.energy == 0.0f);
+
+            // Next normal frame is still dark at 1066 -> diff against preserved dark prev_ must be 0!
+            auto s_next = meter.update(dark.data(), 128, 72, 1066);
+            CHECK(s_next.energy == 0.0f);
+        }
+
+        // ofe::smoothstep01 & ofe::blend_frame_motion unit tests (including NaN/Inf safety)
+        {
+            CHECK(smoothstep01(0.0f, 1.0f, -0.5f) == 0.0f);
+            CHECK(smoothstep01(0.0f, 1.0f, 0.0f) == 0.0f);
+            CHECK(std::abs(smoothstep01(0.0f, 1.0f, 0.5f) - 0.5f) < 1e-6f);
+            CHECK(smoothstep01(0.0f, 1.0f, 1.0f) == 1.0f);
+            CHECK(smoothstep01(0.0f, 1.0f, 2.0f) == 1.0f);
+            CHECK(smoothstep01(0.5f, 0.5f, 0.4f) == 0.0f);
+            CHECK(smoothstep01(0.5f, 0.5f, 0.5f) == 1.0f);
+            CHECK(smoothstep01(kNaN, 1.0f, 0.5f) == 0.0f);
+            CHECK(smoothstep01(0.0f, 1.0f, kNaN) == 0.0f);
+
+            // Body motion dominates when face is still
+            FramingState st_still{};
+            FrameMotionSample body_wave{0.8f, 0.75f, -0.25f};
+            blend_frame_motion(st_still, body_wave);
+            CHECK(std::abs(st_still.motion_energy - 0.8f) < 1e-5f);
+            CHECK(std::abs(st_still.motion_vx - 0.6f) < 1e-5f);
+            CHECK(std::abs(st_still.motion_vy - (-0.2f)) < 1e-5f);
+
+            // Fast face motion dominates over body velocity
+            FramingState st_face{};
+            st_face.motion_energy = 0.5f;
+            st_face.motion_vx = -0.6f;
+            st_face.motion_vy = 0.0f;
+            blend_frame_motion(st_face, body_wave);
+            CHECK(std::abs(st_face.motion_energy - 0.8f) < 1e-5f);
+            CHECK(std::abs(st_face.motion_vx - (-0.6f)) < 1e-5f);
+
+            // Non-finite inputs are sanitized to finite clamped values
+            FramingState st_nan{};
+            st_nan.motion_energy = kNaN;
+            st_nan.motion_vx = kInf;
+            st_nan.motion_vy = -kInf;
+            FrameMotionSample body_nan{kNaN, kInf, kNaN};
+            blend_frame_motion(st_nan, body_nan);
+            CHECK(std::isfinite(st_nan.motion_energy) && st_nan.motion_energy >= 0.0f && st_nan.motion_energy <= 1.0f);
+            CHECK(std::isfinite(st_nan.motion_vx) && st_nan.motion_vx >= -1.0f && st_nan.motion_vx <= 1.0f);
+            CHECK(std::isfinite(st_nan.motion_vy) && st_nan.motion_vy >= -1.0f && st_nan.motion_vy <= 1.0f);
+        }
     }
 
     std::cout << "All auto-framer, CLI, JPEG, and decoupled ObsServer tests passed!\n";

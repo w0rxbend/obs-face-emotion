@@ -1,23 +1,12 @@
 #include "features/gesture_reactions.hpp"
 #include "server/obs_server.hpp"
+#include "test_http_helpers.hpp"
 
-#include <arpa/inet.h>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
-#include <netinet/in.h>
 #include <string>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
 
 namespace {
 
@@ -144,29 +133,6 @@ std::pair<HandLandmarks, HandLandmarks> make_two_hand_heart(float cx, float cy) 
     return {left, right};
 }
 
-std::string http_request(int port, const std::string& method, const std::string& path) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(fd >= 0);
-    timeval tv{2, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-    const std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    CHECK(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
-    std::string resp;
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        resp.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-    return resp;
-}
-
 } // namespace
 
 int main() {
@@ -235,15 +201,7 @@ int main() {
     ObsServer server;
     ServerConfig scfg;
     scfg.reactions_enabled = true;
-    std::string err;
-    int port = 18890;
-    for (int i = 0; i < 15; ++i) {
-        scfg.port = port + i;
-        if (server.start(scfg, err)) {
-            port = scfg.port;
-            break;
-        }
-    }
+    const int port = start_test_server(server, scfg, 18890);
 
     const std::string page = http_request(port, "GET", "/reactions");
     CHECK(page.find("200 OK") != std::string::npos);
@@ -499,6 +457,158 @@ int main() {
         nan_hand.cy = std::numeric_limits<float>::infinity();
         auto st_nan_anchor = trig.update({nan_hand}, 1280, 720, 7200);
         CHECK(std::isfinite(st_nan_anchor.anchor_x) && std::isfinite(st_nan_anchor.anchor_y));
+    }
+
+    // 8. Non-finite hand landmarks fail closed, INT64_MAX timestamp safety, and JSON string escaping
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // NaN/Inf in any landmark fails closed in classify_hand_pose()
+        for (size_t idx : {size_t{0}, size_t{4}, size_t{8}, size_t{9}, size_t{20}}) {
+            HandLandmarks bad_x = tu1;
+            bad_x.points[idx].x = kNaN;
+            CHECK(classify_hand_pose(bad_x) == HandPose::Unknown);
+
+            HandLandmarks bad_y = pc1;
+            bad_y.points[idx].y = kInf;
+            CHECK(classify_hand_pose(bad_y) == HandPose::Unknown);
+        }
+
+        // NaN/Inf in either hand fails closed in is_two_hand_heart() and detect_reaction_candidate()
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[0].x = kNaN;
+            CHECK(!is_two_hand_heart(a, b));
+            CHECK(detect_reaction_candidate({a}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({a, b}) == ReactionKind::None);
+        }
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            b.points[8].y = kNaN;
+            CHECK(!is_two_hand_heart(a, b));
+            CHECK(detect_reaction_candidate({a, b}) == ReactionKind::None);
+        }
+        {
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[6].x = kInf;
+            CHECK(!is_two_hand_heart(a, b));
+            CHECK(detect_reaction_candidate({a, b}) == ReactionKind::None);
+        }
+        {
+            // One valid ThumbsUp + one NaN-corrupted hand safely falls back to 1-hand ThumbsUp
+            HandLandmarks bad_hand = tu2;
+            bad_hand.points[4].y = kNaN;
+            CHECK(detect_reaction_candidate({bad_hand}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({tu1, bad_hand}) == ReactionKind::ThumbsUp);
+            CHECK(detect_reaction_candidate({bad_hand, tu1}) == ReactionKind::ThumbsUp);
+        }
+        {
+            // Huge finite coordinates overflowing hypot to +Inf must fail closed
+            auto [a, b] = make_two_hand_heart(640.0f, 360.0f);
+            a.points[0].x = -3.0e38f;
+            b.points[0].x = 3.0e38f;
+            CHECK(!is_two_hand_heart(a, b));
+        }
+
+        // ThumbsDown -> Rain promotion & brief demotion (<= flicker_ms)
+        {
+            ReactionConfig pcfg;
+            pcfg.hold_ms = 500;
+            pcfg.flicker_ms = 250;
+            pcfg.cooldown_ms = 1000;
+            pcfg.release_ms = 250;
+            ReactionTrigger pt(pcfg);
+
+            auto r1 = pt.update({td1}, 1280, 720, 1000);
+            CHECK(!r1.active && r1.candidate_id == "thumbs_down");
+            auto r2 = pt.update({td1, td2}, 1280, 720, 1200);
+            CHECK(!r2.active && r2.candidate_id == "rain" && r2.hold_progress > 0.35f);
+            // Demotion within flicker_ms at hold_ms reached must NOT fire Rain prematurely
+            auto r3 = pt.update({td1}, 1280, 720, 1400);
+            CHECK(!r3.active && r3.candidate_id == "rain" && r3.trigger_id == 0);
+            auto r4 = pt.update({td1}, 1280, 720, 1450); // 1450 - 1200 = 250 <= flicker_ms
+            CHECK(!r4.active && r4.candidate_id == "rain" && r4.trigger_id == 0);
+            // Re-confirming 2 hands fires Rain cleanly
+            auto r5 = pt.update({td1, td2}, 1280, 720, 1520);
+            CHECK(r5.active && r5.reaction == ReactionKind::Rain && r5.trigger_id == 1);
+        }
+
+        // Balloons -> Confetti promotion & brief demotion (<= flicker_ms)
+        {
+            ReactionConfig pcfg;
+            pcfg.hold_ms = 500;
+            pcfg.flicker_ms = 250;
+            pcfg.cooldown_ms = 1000;
+            pcfg.release_ms = 250;
+            ReactionTrigger pt(pcfg);
+
+            auto r1 = pt.update({pc1}, 1280, 720, 2000);
+            CHECK(!r1.active && r1.candidate_id == "balloons");
+            auto r2 = pt.update({pc1, pc2}, 1280, 720, 2200);
+            CHECK(!r2.active && r2.candidate_id == "confetti" && r2.hold_progress > 0.35f);
+            auto r3 = pt.update({pc1}, 1280, 720, 2400);
+            CHECK(!r3.active && r3.candidate_id == "confetti" && r3.trigger_id == 0);
+            auto r4 = pt.update({pc1, pc2}, 1280, 720, 2520);
+            CHECK(r4.active && r4.reaction == ReactionKind::Confetti && r4.trigger_id == 1);
+        }
+
+        // Demotion > flicker_ms cleanly drops back to 1-hand candidate with fresh hold timer
+        {
+            ReactionConfig dcfg;
+            dcfg.hold_ms = 500;
+            dcfg.flicker_ms = 200;
+            dcfg.cooldown_ms = 1000;
+            ReactionTrigger dt(dcfg);
+
+            auto d1 = dt.update({pc1, pc2}, 1280, 720, 1000);
+            CHECK(!d1.active && d1.candidate_id == "confetti");
+            auto d2 = dt.update({pc1, pc2}, 1280, 720, 1200);
+            CHECK(!d2.active && d2.hold_progress > 0.35f);
+            // Drop to 1 hand for > flicker_ms (1450 - 1200 = 250 > 200) -> demotes to balloons, restarts timer
+            auto d3 = dt.update({pc1}, 1280, 720, 1450);
+            CHECK(!d3.active && d3.candidate_id == "balloons" && d3.hold_progress == 0.0f);
+            // Holding balloons for 500ms from 1450 fires Balloons at 1960
+            auto d4 = dt.update({pc1}, 1280, 720, 1960);
+            CHECK(d4.active && d4.reaction == ReactionKind::Balloons && d4.trigger_id == 1);
+        }
+
+        // frame_w <= 0 / frame_h <= 0 safety (no division by zero, finite anchor preserved)
+        {
+            ReactionTrigger ft;
+            auto s_ok = ft.update({tu1}, 1280, 720, 1000);
+            const float ax0 = s_ok.anchor_x;
+            const float ay0 = s_ok.anchor_y;
+            auto s_w0 = ft.update({tu1}, 0, 720, 1033);
+            CHECK(std::isfinite(s_w0.anchor_x) && std::isfinite(s_w0.anchor_y));
+            CHECK(s_w0.anchor_x == ax0 && s_w0.anchor_y == ay0);
+            auto s_h0 = ft.update({tu1}, 1280, 0, 1066);
+            CHECK(std::isfinite(s_h0.anchor_x) && std::isfinite(s_h0.anchor_y));
+            auto s_neg = ft.update({tu1}, -640, -480, 1100);
+            CHECK(std::isfinite(s_neg.anchor_x) && std::isfinite(s_neg.anchor_y));
+        }
+
+        // Saturated int64 addition near INT64_MAX (no UBSan signed overflow)
+        ReactionConfig huge_cfg;
+        huge_cfg.hold_ms = std::numeric_limits<int64_t>::max();
+        huge_cfg.cooldown_ms = std::numeric_limits<int64_t>::max();
+        ReactionTrigger huge_trig(huge_cfg);
+        const int64_t near_max = std::numeric_limits<int64_t>::max() - 10;
+        auto sm = huge_trig.trigger_manual(ReactionKind::Fireworks, near_max);
+        CHECK(sm.active && sm.reaction == ReactionKind::Fireworks);
+
+        // reaction_state_to_json escapes quotes, backslashes, newlines, and control bytes
+        ReactionState esc_st{};
+        esc_st.reaction_id = "bad\"id\\x";
+        esc_st.label = "Line1\nLine2\t\x01";
+        esc_st.emoji = "👍";
+        esc_st.hand_poses = {"pose\"1", "pose\\2\r"};
+        esc_st.candidate_id = "cand\x1f";
+        const std::string ej = reaction_state_to_json(esc_st);
+        CHECK(ej.find("\"reaction\":\"bad\\\"id\\\\x\"") != std::string::npos);
+        CHECK(ej.find("\"label\":\"Line1\\nLine2\\t\\u0001\"") != std::string::npos);
+        CHECK(ej.find("\"poses\":[\"pose\\\"1\",\"pose\\\\2\\r\"]") != std::string::npos);
+        CHECK(ej.find("\"candidate\":\"cand\\u001f\"") != std::string::npos);
     }
 
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";

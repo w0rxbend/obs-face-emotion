@@ -144,15 +144,18 @@ int main(int argc, char** argv) {
         CHECK(r.out.find("Loaded models") == std::string::npos);
     }
 
-    // 3. Fail-fast strict --device index parsing BEFORE model loading
+    // 3. Fail-fast strict --device index parsing BEFORE model loading (R04-03)
     {
-        const auto r = run_binary(bin, {
-            "--device", "0abc",
-            "--models-dir", empty_models.string(),
-        });
-        CHECK(r.exit_code == 1);
-        CHECK(r.err.find("Invalid --device argument: 0abc") != std::string::npos);
-        CHECK(r.out.find("Loaded models") == std::string::npos);
+        for (const char* bad_dev : {"0abc", "-1", "+0", "999999999999999"}) {
+            const std::string bad_str(bad_dev);
+            const auto r = run_binary(bin, {
+                "--device", bad_str,
+                "--models-dir", empty_models.string(),
+            });
+            CHECK(r.exit_code == 1);
+            CHECK(r.err.find("Invalid --device argument: " + bad_str) != std::string::npos);
+            CHECK(r.out.find("Loaded models") == std::string::npos);
+        }
     }
 
     // 4. Explicit /dev/ path bypasses list_video_devices() and reaches camera.open()
@@ -220,6 +223,23 @@ int main(int argc, char** argv) {
         CHECK(r_empty.exit_code == 1);
         CHECK(r_empty.err.find("disabling reactions module") != std::string::npos);
         CHECK(r_empty.err.find("No active modules") != std::string::npos);
+    }
+
+    // 7. Full single-image pipeline with all models (exercises bounded embedded load_from_memory + no-face path)
+    {
+        std::vector<std::string> full_args = {
+            "--cpu",
+            "--image", valid_jpg.string(),
+        };
+        if (!has_embedded_models) {
+            full_args.push_back("--models-dir");
+            full_args.push_back(SMARTCAM_MODELS_DIR);
+        }
+        const auto r_full = run_binary(bin, full_args);
+        CHECK(r_full.exit_code == 0);
+        CHECK(r_full.out.find("Loaded models :") != std::string::npos);
+        CHECK(r_full.out.find("No face detected in ") != std::string::npos);
+        CHECK(r_full.out.find("Hands detected:") != std::string::npos);
     }
 
     std::filesystem::remove(valid_jpg, ec);

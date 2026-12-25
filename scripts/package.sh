@@ -24,26 +24,44 @@ if [[ -n "${TARGET_ARCH:-}" ]]; then
 else
     ARCH="$(detect_arch)"
 fi
+case "${ARCH}" in
+    amd64|arm64) ;;
+    *)
+        echo "ERROR: Unsupported architecture '${ARCH}' (expected amd64 or arm64)" >&2
+        exit 1
+        ;;
+esac
 
 if [[ -n "${SMARTCAM_VERSION:-}" ]]; then
     VERSION="${SMARTCAM_VERSION}"
 else
     VERSION="$(awk -F'VERSION ' '/project\(obs-smartcam VERSION/ { split($2, a, " "); print a[1]; exit }' "${ROOT_DIR}/CMakeLists.txt")"
 fi
-VERSION="${VERSION#v}"
+VERSION="${VERSION#[vV]}"
+if [[ ! "${VERSION}" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]]; then
+    echo "ERROR: Invalid version '${VERSION}' (must match ^[0-9][0-9A-Za-z.+~-]*$)" >&2
+    exit 1
+fi
 
 PKG_BASE="obs-smartcam-linux-${ARCH}"
 STANDALONE_BIN="${DIST_DIR}/${PKG_BASE}"
-STAGE_DIR="${DIST_DIR}/${PKG_BASE}-stage"
-DEB_ROOT="${DIST_DIR}/deb-stage-${ARCH}"
+STAGE_DIR=""
+DEB_ROOT=""
 ARCHIVE="${DIST_DIR}/${PKG_BASE}.tar.gz"
 DEB_PKG="${DIST_DIR}/obs-smartcam_${VERSION}_${ARCH}.deb"
 CHECKSUMS_FILE="${DIST_DIR}/SHA256SUMS-${ARCH}.txt"
 
 cleanup() {
-    rm -rf -- "${STAGE_DIR}" "${DEB_ROOT}"
+    if [[ -n "${STAGE_DIR:-}" ]]; then
+        rm -rf -- "${STAGE_DIR}"
+        STAGE_DIR=""
+    fi
+    if [[ -n "${DEB_ROOT:-}" ]]; then
+        rm -rf -- "${DEB_ROOT}"
+        DEB_ROOT=""
+    fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 cd "${ROOT_DIR}"
 
@@ -52,19 +70,20 @@ cmake -S . -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DSMARTCAM_VERSION="${VERSION}" \
     -DSMARTCAM_EMBED_MODELS=ON \
-    -DSMARTCAM_STATIC_TURBOJPEG=ON
+    -DSMARTCAM_STATIC_TURBOJPEG=ON \
+    -DSMARTCAM_SANITIZERS=OFF
 
 JOBS="$(nproc)"
 cmake --build "${BUILD_DIR}" -j"${JOBS}"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
-mkdir -p "${DIST_DIR}"
-rm -rf -- "${STAGE_DIR}" "${DEB_ROOT}" "${STANDALONE_BIN}" "${ARCHIVE}" "${DEB_PKG}" "${CHECKSUMS_FILE}"
+mkdir -p -- "${DIST_DIR}"
+rm -rf -- "${STANDALONE_BIN}" "${ARCHIVE}" "${DEB_PKG}" "${CHECKSUMS_FILE}"
 
 # 1. Standalone single-file binary (zero external libs/models needed)
-cp "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
-strip --strip-unneeded "${STANDALONE_BIN}"
-chmod 0755 "${STANDALONE_BIN}"
+cp -- "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
+strip --strip-unneeded -- "${STANDALONE_BIN}"
+chmod 0755 -- "${STANDALONE_BIN}"
 
 # 2. Strict DT_NEEDED audit: only core glibc libraries are allowed
 echo "==> Auditing ELF DT_NEEDED dependencies (${STANDALONE_BIN})"
@@ -111,10 +130,11 @@ if [[ "${VER_OUT}" != *"7 embedded models"* ]]; then
 fi
 
 # 3. Portable tarball (contains the single binary + docs + license)
-mkdir -p "${STAGE_DIR}/${PKG_BASE}"
-cp "${STANDALONE_BIN}" "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
+STAGE_DIR="$(mktemp -d -- "${DIST_DIR}/${PKG_BASE}-stage.XXXXXX")"
+mkdir -p -- "${STAGE_DIR}/${PKG_BASE}"
+cp -- "${STANDALONE_BIN}" "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
 if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
-    cp "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/${PKG_BASE}/LICENSE"
+    cp -- "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/${PKG_BASE}/LICENSE"
 fi
 
 cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
@@ -150,20 +170,21 @@ Quick Start:
        https://worxbend.github.io/obs-smartcam/
 EOF
 
-tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" "${PKG_BASE}"
-rm -rf "${STAGE_DIR}"
+tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" -- "${PKG_BASE}"
+rm -rf -- "${STAGE_DIR}"
+STAGE_DIR=""
 
 # 4. Debian / Ubuntu .deb package (when dpkg-deb is available)
 if command -v dpkg-deb >/dev/null 2>&1; then
-    rm -rf -- "${DEB_ROOT}"
-    mkdir -p "${DEB_ROOT}/DEBIAN" \
-             "${DEB_ROOT}/usr/bin" \
-             "${DEB_ROOT}/usr/share/doc/obs-smartcam"
+    DEB_ROOT="$(mktemp -d -- "${DIST_DIR}/deb-stage-${ARCH}.XXXXXX")"
+    mkdir -p -- "${DEB_ROOT}/DEBIAN" \
+                "${DEB_ROOT}/usr/bin" \
+                "${DEB_ROOT}/usr/share/doc/obs-smartcam"
 
-    cp "${STANDALONE_BIN}" "${DEB_ROOT}/usr/bin/obs-smartcam"
-    chmod 0755 "${DEB_ROOT}/usr/bin/obs-smartcam"
+    cp -- "${STANDALONE_BIN}" "${DEB_ROOT}/usr/bin/obs-smartcam"
+    chmod 0755 -- "${DEB_ROOT}/usr/bin/obs-smartcam"
     if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
-        cp "${ROOT_DIR}/LICENSE" "${DEB_ROOT}/usr/share/doc/obs-smartcam/copyright"
+        cp -- "${ROOT_DIR}/LICENSE" "${DEB_ROOT}/usr/share/doc/obs-smartcam/copyright"
     fi
 
     DU_OUT="$(du -sk "${DEB_ROOT}/usr")"
@@ -199,17 +220,18 @@ EOF
 
     dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PKG}"
     rm -rf -- "${DEB_ROOT}"
+    DEB_ROOT=""
 fi
 
 # 5. Per-architecture SHA-256 checksums
 (
     cd "${DIST_DIR}"
     FILES=("${PKG_BASE}" "${PKG_BASE}.tar.gz")
-    DEB_BASENAME="$(basename "${DEB_PKG}")"
+    DEB_BASENAME="$(basename -- "${DEB_PKG}")"
     if [[ -f "${DEB_BASENAME}" ]]; then
         FILES+=("${DEB_BASENAME}")
     fi
-    sha256sum "${FILES[@]}" > "SHA256SUMS-${ARCH}.txt"
+    sha256sum -- "${FILES[@]}" > "SHA256SUMS-${ARCH}.txt"
 )
 
 echo "==> Built release artifacts in ${DIST_DIR}:"

@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <limits>
 #include "net.h"
 
 namespace ofe {
@@ -78,61 +78,72 @@ float normalize_radians(float angle) {
     return angle - kTwoPi * std::floor((angle + kPi) / kTwoPi);
 }
 
-// Pure C++ bilinear affine warp from oriented quad (p0=TL, p1=TR, p3=BL) into dst_w x dst_h RGB24.
-void warp_quad_rgb(const uint8_t* src, int src_w, int src_h,
-                   float p0x, float p0y,
-                   float ux, float uy,
-                   float vx, float vy,
-                   uint8_t* dst, int dst_w, int dst_h) {
-    if (!dst || dst_w <= 0 || dst_h <= 0) return;
+// Pure C++ bilinear affine warp from oriented quad (p0=TL, p1=TR, p3=BL) directly into
+// a normalized planar float32 ncnn::Mat(dst_w, dst_h, 3) with pixel values in [0, 1].
+ncnn::Mat warp_quad_rgb_to_planar_f32(const uint8_t* src, int src_w, int src_h,
+                                      float p0x, float p0y,
+                                      float ux, float uy,
+                                      float vx, float vy,
+                                      int dst_w, int dst_h) {
+    if (dst_w <= 0 || dst_h <= 0) return {};
+    ncnn::Mat dst(dst_w, dst_h, 3);
+    if (dst.empty()) return {};
+
     if (!src || src_w < 2 || src_h < 2 ||
         !std::isfinite(p0x) || !std::isfinite(p0y) ||
         !std::isfinite(ux) || !std::isfinite(uy) ||
         !std::isfinite(vx) || !std::isfinite(vy)) {
-        std::memset(dst, 0, static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3);
-        return;
+        dst.fill(0.0f);
+        return dst;
     }
 
     const size_t src_stride = static_cast<size_t>(src_w) * 3;
     const float max_x = static_cast<float>(src_w - 1);
     const float max_y = static_cast<float>(src_h - 1);
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    float* ch_r = dst.channel(0);
+    float* ch_g = dst.channel(1);
+    float* ch_b = dst.channel(2);
 
     for (int dy = 0; dy < dst_h; ++dy) {
         const float row_x = p0x + static_cast<float>(dy) * vx;
         const float row_y = p0y + static_cast<float>(dy) * vy;
-        uint8_t* out = dst + static_cast<size_t>(dy) * static_cast<size_t>(dst_w) * 3;
+        float* row_r = ch_r + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
+        float* row_g = ch_g + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
+        float* row_b = ch_b + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
 
         for (int dx = 0; dx < dst_w; ++dx) {
             const float sx = row_x + static_cast<float>(dx) * ux;
             const float sy = row_y + static_cast<float>(dx) * uy;
             // NaN-safe inverted bounds check: NaN fails >= / < so !(...) is true and zeros the pixel.
             if (!(sx >= 0.0f && sy >= 0.0f && sx < max_x && sy < max_y)) {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
+                row_r[dx] = 0.0f;
+                row_g[dx] = 0.0f;
+                row_b[dx] = 0.0f;
             } else {
-                const int x0 = static_cast<int>(sx);
-                const int y0 = static_cast<int>(sy);
-                const int fx = std::clamp(static_cast<int>((sx - static_cast<float>(x0)) * 256.0f + 0.5f), 0, 256);
-                const int fy = std::clamp(static_cast<int>((sy - static_cast<float>(y0)) * 256.0f + 0.5f), 0, 256);
-                const int ifx = 256 - fx;
-                const int ify = 256 - fy;
+                const int x0 = std::clamp(static_cast<int>(sx), 0, src_w - 2);
+                const int y0 = std::clamp(static_cast<int>(sy), 0, src_h - 2);
+                const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+                const float ifx = 1.0f - fx;
+                const float ify = 1.0f - fy;
 
-                const int w00 = ifx * ify;
-                const int w10 = fx * ify;
-                const int w01 = ifx * fy;
-                const int w11 = fx * fy;
+                const float w00 = ifx * ify * kInv255;
+                const float w10 = fx * ify * kInv255;
+                const float w01 = ifx * fy * kInv255;
+                const float w11 = fx * fy * kInv255;
 
                 const uint8_t* r0 = src + static_cast<size_t>(y0) * src_stride + static_cast<size_t>(x0) * 3;
                 const uint8_t* r1 = r0 + src_stride;
 
-                out[0] = static_cast<uint8_t>((r0[0] * w00 + r0[3] * w10 + r1[0] * w01 + r1[3] * w11 + 32768) >> 16);
-                out[1] = static_cast<uint8_t>((r0[1] * w00 + r0[4] * w10 + r1[1] * w01 + r1[4] * w11 + 32768) >> 16);
-                out[2] = static_cast<uint8_t>((r0[2] * w00 + r0[5] * w10 + r1[2] * w01 + r1[5] * w11 + 32768) >> 16);
+                row_r[dx] = r0[0] * w00 + r0[3] * w10 + r1[0] * w01 + r1[3] * w11;
+                row_g[dx] = r0[1] * w00 + r0[4] * w10 + r1[1] * w01 + r1[4] * w11;
+                row_b[dx] = r0[2] * w00 + r0[5] * w10 + r1[2] * w01 + r1[5] * w11;
             }
-            out += 3;
         }
     }
+    return dst;
 }
 
 } // namespace
@@ -141,36 +152,53 @@ struct HandDetector::Impl {
     ncnn::Net palm_net;
     ncnn::Net hand_net;
     std::vector<Anchor> anchors;
-    std::vector<uint8_t> crop_buf;
 };
 
 HandDetector::HandDetector() : impl_(std::make_unique<Impl>()) {
     impl_->anchors = build_palm_anchors();
-    impl_->crop_buf.resize(static_cast<size_t>(kHandSize) * kHandSize * 3);
 }
 
 HandDetector::~HandDetector() = default;
 
-void HandDetector::warmup() {
-    std::vector<uint8_t> dummy(static_cast<size_t>(kHandSize) * kHandSize * 3, 0);
-    for (int i = 0; i < 2; ++i) {
-        detect_rgb(dummy.data(), kHandSize, kHandSize, 0.99f, 1);
+bool HandDetector::probe_inference() {
+    ncnn::Mat palm_in(kPalmSize, kPalmSize, 3);
+    if (palm_in.empty()) return false;
+    palm_in.fill(0.0f);
+
+    ncnn::Mat cls, reg;
+    const NcnnOutputSlot palm_slots[2] = {
+        {"cls", &cls, true},
+        {"reg", &reg, true},
+    };
+    if (!extract_ncnn_outputs(impl_->palm_net, "input", palm_in, palm_slots, 2)) {
+        return false;
+    }
+    if (ncnn_flat_fp32_elements(cls) == 0 || ncnn_flat_fp32_elements(reg) < 18) {
+        return false;
     }
 
-    // Also warm up hand_net directly so Vulkan pipelines compile even when dummy has no palms.
-    ncnn::Mat hand_in = ncnn::Mat::from_pixels(
-        dummy.data(), ncnn::Mat::PIXEL_RGB, kHandSize, kHandSize);
-    if (!hand_in.empty()) {
-        hand_in.substract_mean_normalize(nullptr, kNorm255);
-        for (int i = 0; i < 2; ++i) {
-            ncnn::Mat pts, sc;
-            const NcnnOutputSlot hand_slots[2] = {
-                {"points", &pts, true},
-                {"score", &sc, false},
-            };
-            (void)extract_ncnn_outputs(impl_->hand_net, "input", hand_in, hand_slots, 2);
-        }
+    ncnn::Mat hand_in(kHandSize, kHandSize, 3);
+    if (hand_in.empty()) return false;
+    hand_in.fill(0.0f);
+
+    ncnn::Mat pts, sc;
+    const NcnnOutputSlot hand_slots[2] = {
+        {"points", &pts, true},
+        {"score", &sc, false},
+    };
+    if (!extract_ncnn_outputs(impl_->hand_net, "input", hand_in, hand_slots, 2)) {
+        return false;
     }
+    return ncnn_flat_fp32_elements(pts) >= 63;
+}
+
+void HandDetector::warmup() {
+    // probe_inference() already ran one pass on both nets inside load_ncnn_with_fallback().
+    // Extra warmup passes are only needed when Vulkan compute is active to settle pipelines.
+    if (!impl_->palm_net.opt.use_vulkan_compute && !impl_->hand_net.opt.use_vulkan_compute) {
+        return;
+    }
+    (void)probe_inference();
 }
 
 bool HandDetector::load(const std::string& palm_param, const std::string& palm_bin,
@@ -193,6 +221,63 @@ bool HandDetector::load(const std::string& palm_param, const std::string& palm_b
                 return false;
             }
             if (!load_ncnn_net_files(impl_->hand_net, hand_param, hand_bin, "hand landmark", attempt_err)) {
+                return false;
+            }
+            if (!probe_inference()) {
+                attempt_err = "Hand detector inference probe failed";
+                return false;
+            }
+            return true;
+        },
+        clear_all,
+        err);
+
+    if (!ok) {
+        loaded_ = false;
+        backend_label_.clear();
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label("MediaPipe Hands", impl_->palm_net);
+    warmup();
+    return true;
+}
+
+bool HandDetector::load_from_memory(const EmbeddedModelData& palm_model,
+                                    const EmbeddedModelData& hand_model,
+                                    bool use_vulkan, int cpu_threads, std::string& err) {
+    loaded_ = false;
+    backend_label_.clear();
+
+    auto clear_all = [&]() {
+        impl_->palm_net.clear();
+        impl_->hand_net.clear();
+    };
+
+    if (!validate_ncnn_embedded_model(palm_model, "palm", err) ||
+        !validate_ncnn_embedded_model(hand_model, "hand landmark", err)) {
+        clear_all();
+        return false;
+    }
+
+    const bool ok = load_ncnn_with_fallback(
+        use_vulkan, cpu_threads,
+        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
+            apply_ncnn_options(impl_->palm_net, cfg);
+            apply_ncnn_options(impl_->hand_net, cfg);
+            if (!load_ncnn_net_memory(impl_->palm_net,
+                                      reinterpret_cast<const char*>(palm_model.param_data), palm_model.param_size,
+                                      palm_model.bin_data, palm_model.bin_size, "palm", attempt_err)) {
+                return false;
+            }
+            if (!load_ncnn_net_memory(impl_->hand_net,
+                                      reinterpret_cast<const char*>(hand_model.param_data), hand_model.param_size,
+                                      hand_model.bin_data, hand_model.bin_size, "hand landmark", attempt_err)) {
+                return false;
+            }
+            if (!probe_inference()) {
+                attempt_err = "Hand detector inference probe failed";
                 return false;
             }
             return true;
@@ -218,53 +303,39 @@ bool HandDetector::load_from_memory(const char* palm_param_mem, const unsigned c
     loaded_ = false;
     backend_label_.clear();
 
-    auto clear_all = [&]() {
-        impl_->palm_net.clear();
-        impl_->hand_net.clear();
-    };
-
     size_t palm_param_len = 0;
     size_t hand_param_len = 0;
     if (!validate_ncnn_memory_buffers(palm_param_mem, palm_bin_mem, palm_bin_size, palm_param_len, "palm", err) ||
         !validate_ncnn_memory_buffers(hand_param_mem, hand_bin_mem, hand_bin_size, hand_param_len, "hand landmark", err)) {
-        clear_all();
+        impl_->palm_net.clear();
+        impl_->hand_net.clear();
         return false;
     }
 
-    const bool ok = load_ncnn_with_fallback(
-        use_vulkan, cpu_threads,
-        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-            apply_ncnn_options(impl_->palm_net, cfg);
-            apply_ncnn_options(impl_->hand_net, cfg);
-            if (!load_ncnn_net_memory(impl_->palm_net, palm_param_mem, palm_param_len,
-                                      palm_bin_mem, palm_bin_size, "palm", attempt_err)) {
-                return false;
-            }
-            if (!load_ncnn_net_memory(impl_->hand_net, hand_param_mem, hand_param_len,
-                                      hand_bin_mem, hand_bin_size, "hand landmark", attempt_err)) {
-                return false;
-            }
-            return true;
-        },
-        clear_all,
-        err);
-
-    if (!ok) {
-        loaded_ = false;
-        backend_label_.clear();
-        return false;
-    }
-
-    loaded_ = true;
-    backend_label_ = format_ncnn_backend_label("MediaPipe Hands", impl_->palm_net);
-    warmup();
-    return true;
+    const EmbeddedModelData palm_model{
+        nullptr,
+        reinterpret_cast<const unsigned char*>(palm_param_mem),
+        palm_param_len,
+        palm_bin_mem,
+        palm_bin_size,
+    };
+    const EmbeddedModelData hand_model{
+        nullptr,
+        reinterpret_cast<const unsigned char*>(hand_param_mem),
+        hand_param_len,
+        hand_bin_mem,
+        hand_bin_size,
+    };
+    return load_from_memory(palm_model, hand_model, use_vulkan, cpu_threads, err);
 }
 
 std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int width, int height,
                                                     float palm_thres, int max_hands) {
     std::vector<HandLandmarks> results;
-    if (!loaded_ || !rgb || width <= 0 || height <= 0 || max_hands <= 0) return results;
+    if (!loaded_ || !rgb || width <= 0 || height <= 0 || max_hands <= 0 ||
+        !std::isfinite(palm_thres)) {
+        return results;
+    }
 
     int w = width;
     int h = height;
@@ -283,9 +354,8 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
     if (in.empty()) return results;
     const int wpad = kPalmSize - w;
     const int hpad = kPalmSize - h;
-    ncnn::Mat in_pad;
-    ncnn::copy_make_border(in, in_pad, hpad / 2, hpad - hpad / 2,
-                           wpad / 2, wpad - wpad / 2, ncnn::BORDER_CONSTANT, 0.0f);
+    ncnn::Mat in_pad = ncnn_pad_constant(
+        in, hpad / 2, hpad - hpad / 2, wpad / 2, wpad - wpad / 2, 0.0f, impl_->palm_net);
     if (in_pad.empty()) return results;
     in_pad.substract_mean_normalize(nullptr, kNorm255);
 
@@ -298,13 +368,13 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
         return results;
     }
 
-    if (cls.empty() || reg.empty() ||
-        cls.c != 1 || cls.elemsize != 4 ||
-        reg.c != 1 || reg.elemsize != 4) {
+    const size_t cls_elems = ncnn_flat_fp32_elements(cls);
+    const size_t reg_elems = ncnn_flat_fp32_elements(reg);
+    if (cls_elems == 0 || reg_elems < 18) {
         return results;
     }
 
-    const size_t num_anchors = std::min({impl_->anchors.size(), cls.total(), reg.total() / 18});
+    const size_t num_anchors = std::min({impl_->anchors.size(), cls_elems, reg_elems / 18});
     const float* scores_ptr = static_cast<const float*>(cls.data);
     const float* bboxes_ptr = static_cast<const float*>(reg.data);
 
@@ -313,7 +383,7 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
         const float raw_score = scores_ptr[i];
         if (!std::isfinite(raw_score)) continue;
         const float score = sigmoid(raw_score);
-        if (!std::isfinite(score) || score < palm_thres) continue;
+        if (!std::isfinite(score) || !(score >= palm_thres)) continue;
 
         const float* p = bboxes_ptr + i * 18;
         bool reg_finite = true;
@@ -430,13 +500,9 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
             continue;
         }
 
-        warp_quad_rgb(rgb, width, height, p0x, p0y, ux, uy, vx, vy,
-                      impl_->crop_buf.data(), kHandSize, kHandSize);
-
-        ncnn::Mat hand_in = ncnn::Mat::from_pixels(
-            impl_->crop_buf.data(), ncnn::Mat::PIXEL_RGB, kHandSize, kHandSize);
+        ncnn::Mat hand_in = warp_quad_rgb_to_planar_f32(
+            rgb, width, height, p0x, p0y, ux, uy, vx, vy, kHandSize, kHandSize);
         if (hand_in.empty()) continue;
-        hand_in.substract_mean_normalize(nullptr, kNorm255);
 
         ncnn::Mat pts, sc;
         const NcnnOutputSlot hand_slots[2] = {
@@ -446,11 +512,11 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
         if (!extract_ncnn_outputs(impl_->hand_net, "input", hand_in, hand_slots, 2)) {
             continue;
         }
-        if (pts.empty() || pts.c != 1 || pts.elemsize != 4 || pts.total() < 63) continue;
+        if (ncnn_flat_fp32_elements(pts) < 63) continue;
 
         const float* pdata = static_cast<const float*>(pts.data);
         float lm_score = 1.0f;
-        if (!sc.empty() && sc.c == 1 && sc.elemsize == 4 && sc.total() >= 1) {
+        if (ncnn_flat_fp32_elements(sc) >= 1) {
             lm_score = static_cast<const float*>(sc.data)[0];
             if (!std::isfinite(lm_score)) continue;
         }
@@ -458,7 +524,10 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
         HandLandmarks hl{};
         hl.palm_score = reg_box.score;
         hl.landmark_score = lm_score;
-        float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+        float min_x = std::numeric_limits<float>::infinity();
+        float min_y = std::numeric_limits<float>::infinity();
+        float max_x = -std::numeric_limits<float>::infinity();
+        float max_y = -std::numeric_limits<float>::infinity();
         bool landmarks_finite = true;
         for (int i = 0; i < 21; ++i) {
             const float lx = pdata[i * 3 + 0];

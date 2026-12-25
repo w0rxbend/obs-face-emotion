@@ -7,7 +7,7 @@
   --border-bright: rgba(56, 189, 248, 0.38);
   --text: #f1f5f9;
   --text-muted: #94a3b8;
-  --text-dim: #64748b;
+  --text-dim: #8b9cb5;
   --cyan: #38bdf8;
   --indigo: #818cf8;
   --rose: #fb7185;
@@ -304,6 +304,12 @@ code, pre {
   border-color: rgba(74, 222, 128, 0.36);
 }
 
+.copy-btn.copy-failed {
+  background: rgba(251, 113, 133, 0.16);
+  color: var(--rose);
+  border-color: rgba(251, 113, 133, 0.36);
+}
+
 /* Sections */
 .section {
   padding: 56px 0;
@@ -559,6 +565,8 @@ code, pre {
 }
 
 #mask-demo-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;

@@ -6,6 +6,8 @@
 #include <memory>
 #include <string>
 
+#include "vision/embedded_models.hpp"
+
 namespace ofe {
 
 constexpr int kNumEmotions = 8;
@@ -58,6 +60,10 @@ public:
     bool load(EmotionModelKind kind, const std::string& param_path, const std::string& bin_path,
               bool use_vulkan, int cpu_threads, std::string& err);
 
+    // Load emotion model from a bounded embedded descriptor using param_size directly (no strnlen).
+    bool load_from_memory(EmotionModelKind kind, const EmbeddedModelData& model,
+                          bool use_vulkan, int cpu_threads, std::string& err);
+
     // Load emotion model from in-memory buffers (e.g. embedded .rodata models).
     // Preconditions:
     // - param_mem must be NUL-terminated plain ncnn param text.
@@ -78,6 +84,7 @@ public:
 
 private:
     void prepare_metadata(EmotionModelKind kind);
+    bool probe_inference();
     void warmup();
     struct Impl;
     std::unique_ptr<Impl> impl_;

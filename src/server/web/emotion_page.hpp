@@ -302,6 +302,10 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     display: block;
     overflow: visible;
   }
+  #badge:not(.visible) #emoji-wrap svg,
+  #badge:not(.visible) #emoji-wrap svg * {
+    animation-play-state: paused !important;
+  }
   #emoji-wrap.unicode {
     font-size: min(52vmin, 212px);
     line-height: 1;
@@ -600,6 +604,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   const svgCache = new Map();
   const svgInflight = new Map();
   let currentEmotion = "";
+  let renderedEmotion = "";
   let currentEmotionClass = "emo-Neutral";
   let es = null;
   let connGen = 0;
@@ -614,22 +619,53 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   });
 
   const svgParser = new DOMParser();
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const SAFE_SVG_TAGS = new Set([
+    "svg", "defs", "radialgradient", "lineargradient", "stop",
+    "clippath", "filter", "fedropshadow", "style",
+    "ellipse", "circle", "path", "rect", "line", "g"
+  ]);
+  const FORBIDDEN_SVG_ATTRS = new Set(["href", "xlink:href", "src"]);
+  const CSS_URL_RE = /url\s*\(\s*(['"]?)([^)'"]*)\1\s*\)/gi;
+
+  function isSafeCssValue(cssText) {
+    if (!cssText) return true;
+    const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+    if (/\\/.test(clean) || /@import\b/i.test(clean)) return false;
+    CSS_URL_RE.lastIndex = 0;
+    let m;
+    while ((m = CSS_URL_RE.exec(clean)) !== null) {
+      if (!m[2].trim().startsWith("#")) return false;
+    }
+    if (/url\s*\(/i.test(clean.replace(CSS_URL_RE, ""))) return false;
+    return true;
+  }
 
   function parseSafeSvg(txt) {
     if (!txt || typeof txt !== "string") return null;
     const doc = svgParser.parseFromString(txt.trim(), "image/svg+xml");
     const root = doc && doc.documentElement;
-    if (!root || root.nodeName.toLowerCase() !== "svg" || root.querySelector("parsererror")) {
+    if (!root || (root.localName || root.nodeName).toLowerCase() !== "svg" || root.querySelector("parsererror")) {
       return null;
     }
-    if (root.querySelector("script")) return null;
     const nodes = [root, ...root.querySelectorAll("*")];
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
-      if (el.localName && el.localName.toLowerCase() === "script") return null;
+      if (el.namespaceURI && el.namespaceURI !== SVG_NS) return null;
+      const tag = (el.localName || el.nodeName || "").toLowerCase();
+      if (!SAFE_SVG_TAGS.has(tag)) return null;
+      if (tag === "style" && !isSafeCssValue(el.textContent || "")) return null;
       const attrs = el.attributes;
       for (let j = 0; j < attrs.length; j++) {
-        if (attrs[j].name.toLowerCase().startsWith("on")) return null;
+        const attrName = attrs[j].name.toLowerCase();
+        const attrLocal = (attrs[j].localName || attrName).toLowerCase();
+        if (attrName.startsWith("on") || FORBIDDEN_SVG_ATTRS.has(attrName) || FORBIDDEN_SVG_ATTRS.has(attrLocal)) {
+          return null;
+        }
+        const attrVal = attrs[j].value || "";
+        if (attrName === "style" || /url\s*\(/i.test(attrVal)) {
+          if (!isSafeCssValue(attrVal)) return null;
+        }
       }
     }
     return root;
@@ -676,16 +712,19 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   function renderEmotionGraphic(emo, fallbackEmoji) {
     if (unicodeMode) {
       emojiWrap.textContent = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
+      renderedEmotion = emo;
       return;
     }
     const safeName = EMOTION_SET.has(emo) ? emo : "Neutral";
     const cached = svgCache.get(safeName);
     if (cached) {
       emojiWrap.replaceChildren(document.importNode(cached, true));
+      renderedEmotion = emo;
     } else {
       ensureSvg(safeName).then((root) => {
         if (!destroyed && currentEmotion === emo && root) {
           emojiWrap.replaceChildren(document.importNode(root, true));
+          renderedEmotion = emo;
         }
       });
     }
@@ -720,7 +759,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     const emo = st.emotion || "Neutral";
     const changed = emo !== currentEmotion;
 
-    if (changed || (!unicodeMode && !emojiWrap.firstElementChild)) {
+    if (changed || renderedEmotion !== emo || (!unicodeMode && !emojiWrap.firstElementChild)) {
       currentEmotion = emo;
       setEmotionClass(emo);
       renderEmotionGraphic(emo, st.emoji);
@@ -778,6 +817,14 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     src.onopen = () => {
       if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       retryDelayMs = 500;
+      if (!unicodeMode) {
+        EMOTIONS.forEach((e) => {
+          if (!svgCache.has(e)) ensureSvg(e);
+        });
+        if (currentEmotion && renderedEmotion !== currentEmotion) {
+          renderEmotionGraphic(currentEmotion, UNICODE_EMOJI[currentEmotion]);
+        }
+      }
     };
     src.onmessage = (ev) => {
       if (myGen !== connGen || destroyed || es !== src) return;
@@ -787,6 +834,8 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
       es = null;
+      badge.classList.remove("visible", "positioned");
+      emojiStage.classList.remove("switching");
       if (retryTimer !== null) {
         clearTimeout(retryTimer);
         retryTimer = null;
@@ -815,6 +864,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   if (debugMode) {
     window.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "c" || e.key === "C") {
         fetch("/api/calibrate", { method: "POST" }).catch(() => {});
       } else if (e.key === "0") {

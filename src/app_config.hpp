@@ -65,6 +65,9 @@ struct AppConfig {
     bool quiet = false;
 };
 
+// Validate and normalize a populated AppConfig (ranges, IPv4 host, model names, paths).
+bool validate_app_config(AppConfig& cfg, std::string& err);
+
 // Parse CLI arguments into AppConfig. Returns false and populates err on invalid flags.
 bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err);
 

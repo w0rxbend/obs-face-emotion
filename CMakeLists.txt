@@ -10,7 +10,7 @@ endif()
 
 option(SMARTCAM_EMBED_MODELS "Embed ncnn AI models directly in .rodata for a single self-contained binary" ON)
 option(SMARTCAM_STATIC_TURBOJPEG "Statically link libturbojpeg.a when available for a self-contained binary" ON)
-option(SMARTCAM_SANITIZERS "Enable ASan+UBSan on obs_smartcam_core, obs-smartcam, and test targets" OFF)
+option(SMARTCAM_SANITIZERS "Enable ASan+UBSan on obs-smartcam libraries, executable, and test targets" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,23 +27,20 @@ pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
 # Resolve static libturbojpeg.a when enabled so the binary has zero non-glibc shared deps.
 set(SMARTCAM_TURBOJPEG_TARGET PkgConfig::TURBOJPEG)
 if(SMARTCAM_STATIC_TURBOJPEG)
+    set(_turbojpeg_hints)
+    if(TURBOJPEG_LIBDIR)
+        list(APPEND _turbojpeg_hints "${TURBOJPEG_LIBDIR}")
+    endif()
+    if(TURBOJPEG_LIBRARY_DIRS)
+        list(APPEND _turbojpeg_hints ${TURBOJPEG_LIBRARY_DIRS})
+    endif()
+    if(CMAKE_LIBRARY_ARCHITECTURE)
+        list(APPEND _turbojpeg_hints "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+    endif()
     find_library(TURBOJPEG_STATIC_LIB
         NAMES libturbojpeg.a
-        HINTS
-            "${TURBOJPEG_LIBDIR}"
-            ${TURBOJPEG_LIBRARY_DIRS}
-            "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}"
-        PATHS
-            /usr/lib/x86_64-linux-gnu
-            /usr/lib/aarch64-linux-gnu
-            /usr/lib64
-            /usr/lib
-            /usr/local/lib
-        NO_DEFAULT_PATH
+        HINTS ${_turbojpeg_hints}
     )
-    if(NOT TURBOJPEG_STATIC_LIB)
-        find_library(TURBOJPEG_STATIC_LIB NAMES libturbojpeg.a)
-    endif()
     if(TURBOJPEG_STATIC_LIB)
         set(SMARTCAM_TURBOJPEG_INCLUDE_DIRS "${TURBOJPEG_INCLUDE_DIRS}")
         if(NOT SMARTCAM_TURBOJPEG_INCLUDE_DIRS AND TURBOJPEG_INCLUDEDIR)
@@ -88,11 +85,29 @@ else()
     FetchContent_Declare(
         ncnn
         URL https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip
+        URL_HASH SHA256=699d9acc67489eee0993a551ca1ebc247bbf0f4e33babe1dec810e6a9a52b988
     )
     FetchContent_MakeAvailable(ncnn)
 endif()
 
 include(cmake/embed_models.cmake)
+
+set(SMARTCAM_CXX_WARN_FLAGS
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wall>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wextra>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>"
+)
+
+set(SMARTCAM_SAN_COMPILE_FLAGS
+    "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-g1>"
+)
+
+set(SMARTCAM_SAN_LINK_FLAGS
+    -fsanitize=address,undefined
+)
 
 add_library(obs_smartcam_core STATIC
     src/app_config.cpp
@@ -103,22 +118,34 @@ add_library(obs_smartcam_core STATIC
 )
 target_include_directories(obs_smartcam_core PUBLIC src)
 target_link_libraries(obs_smartcam_core PUBLIC Threads::Threads)
-target_compile_options(obs_smartcam_core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(obs_smartcam_core PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
-add_executable(obs-smartcam
-    src/main.cpp
+add_library(obs_smartcam_capture STATIC
     src/capture/v4l2_camera.cpp
     src/capture/jpeg_encoder.cpp
+)
+target_include_directories(obs_smartcam_capture PUBLIC src)
+target_link_libraries(obs_smartcam_capture PRIVATE ${SMARTCAM_TURBOJPEG_TARGET})
+target_compile_options(obs_smartcam_capture PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
+
+add_library(obs_smartcam_vision STATIC
     src/vision/face_detector.cpp
     src/vision/hand_detector.cpp
     src/vision/emotion.cpp
+)
+target_include_directories(obs_smartcam_vision PUBLIC src)
+target_link_libraries(obs_smartcam_vision PUBLIC ncnn Threads::Threads)
+target_compile_options(obs_smartcam_vision PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
+
+add_executable(obs-smartcam
+    src/main.cpp
 )
 smartcam_configure_embedded_models(obs-smartcam)
 target_include_directories(obs-smartcam PRIVATE src)
 target_link_libraries(obs-smartcam PRIVATE
     obs_smartcam_core
-    ncnn
-    ${SMARTCAM_TURBOJPEG_TARGET}
+    obs_smartcam_capture
+    obs_smartcam_vision
     Threads::Threads
 )
 target_link_options(obs-smartcam PRIVATE
@@ -133,125 +160,67 @@ if(NOT SMARTCAM_SANITIZERS)
     )
 endif()
 target_compile_definitions(obs-smartcam PRIVATE SMARTCAM_VERSION="${SMARTCAM_VERSION}")
-target_compile_options(obs-smartcam PRIVATE -Wall -Wextra -Wpedantic)
-
-enable_testing()
-add_executable(trigger_test tests/trigger_test.cpp)
-target_link_libraries(trigger_test PRIVATE obs_smartcam_core)
-target_compile_options(trigger_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME trigger_test COMMAND trigger_test)
-
-add_executable(auto_framer_test
-    tests/auto_framer_test.cpp
-    src/capture/jpeg_encoder.cpp
-)
-target_link_libraries(auto_framer_test PRIVATE
-    obs_smartcam_core
-    ${SMARTCAM_TURBOJPEG_TARGET}
-)
-target_compile_options(auto_framer_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME auto_framer_test COMMAND auto_framer_test)
-
-add_executable(reactions_test tests/reactions_test.cpp)
-target_link_libraries(reactions_test PRIVATE obs_smartcam_core)
-target_compile_options(reactions_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME reactions_test COMMAND reactions_test)
-
-add_executable(capture_vision_test
-    tests/capture_vision_test.cpp
-    src/capture/v4l2_camera.cpp
-    src/capture/jpeg_encoder.cpp
-    src/vision/face_detector.cpp
-    src/vision/hand_detector.cpp
-    src/vision/emotion.cpp
-)
-target_include_directories(capture_vision_test PRIVATE src)
-target_link_libraries(capture_vision_test PRIVATE
-    obs_smartcam_core
-    ncnn
-    ${SMARTCAM_TURBOJPEG_TARGET}
-    Threads::Threads
-)
-target_compile_definitions(capture_vision_test PRIVATE
-    SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
-)
-target_compile_options(capture_vision_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME capture_vision_test COMMAND capture_vision_test)
-
-add_executable(main_cli_test
-    tests/main_cli_test.cpp
-    src/capture/jpeg_encoder.cpp
-)
-target_include_directories(main_cli_test PRIVATE src)
-target_link_libraries(main_cli_test PRIVATE
-    ${SMARTCAM_TURBOJPEG_TARGET}
-)
-target_compile_definitions(main_cli_test PRIVATE
-    SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
-)
-target_compile_options(main_cli_test PRIVATE -Wall -Wextra -Wpedantic)
-add_dependencies(main_cli_test obs-smartcam)
-add_test(NAME main_cli_test COMMAND main_cli_test $<TARGET_FILE:obs-smartcam>)
-
-add_executable(obs_server_test tests/obs_server_test.cpp)
-target_link_libraries(obs_server_test PRIVATE obs_smartcam_core)
-target_compile_options(obs_server_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME obs_server_test COMMAND obs_server_test)
-
-add_executable(app_config_test tests/app_config_test.cpp)
-target_link_libraries(app_config_test PRIVATE obs_smartcam_core)
-target_compile_options(app_config_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME app_config_test COMMAND app_config_test)
-
-add_executable(server_test tests/server_test.cpp)
-target_link_libraries(server_test PRIVATE obs_smartcam_core)
-target_compile_options(server_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME server_test COMMAND server_test)
-
-add_executable(vision_test
-    tests/vision_test.cpp
-    src/vision/face_detector.cpp
-    src/vision/hand_detector.cpp
-    src/vision/emotion.cpp
-)
-target_include_directories(vision_test PRIVATE src)
-target_link_libraries(vision_test PRIVATE
-    obs_smartcam_core
-    ncnn
-    Threads::Threads
-)
-target_compile_definitions(vision_test PRIVATE
-    SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
-)
-target_compile_options(vision_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME vision_test COMMAND vision_test)
+target_compile_options(obs-smartcam PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
 if(SMARTCAM_SANITIZERS)
-    target_compile_options(obs_smartcam_core PRIVATE
-        -fsanitize=address,undefined
-        -fno-omit-frame-pointer
+    foreach(_san_lib IN ITEMS
+        obs_smartcam_core
+        obs_smartcam_capture
+        obs_smartcam_vision
     )
-    target_link_options(obs_smartcam_core PUBLIC
-        -fsanitize=address,undefined
-    )
-    foreach(_san_target IN ITEMS
-        obs-smartcam
-        trigger_test
-        auto_framer_test
-        reactions_test
-        obs_server_test
-        capture_vision_test
-        main_cli_test
-        app_config_test
-        server_test
-        vision_test
-    )
-        target_compile_options(${_san_target} PRIVATE
-            -fsanitize=address,undefined
-            -fno-omit-frame-pointer
-        )
-        target_link_options(${_san_target} PRIVATE
-            -fsanitize=address,undefined
-        )
+        target_compile_options(${_san_lib} PRIVATE ${SMARTCAM_SAN_COMPILE_FLAGS})
+        target_link_options(${_san_lib} INTERFACE ${SMARTCAM_SAN_LINK_FLAGS})
     endforeach()
+    target_compile_options(obs-smartcam PRIVATE ${SMARTCAM_SAN_COMPILE_FLAGS})
+    target_link_options(obs-smartcam PRIVATE ${SMARTCAM_SAN_LINK_FLAGS})
 endif()
+
+function(smartcam_add_test name)
+    cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;DEFS;ARGS;DEPENDS" ${ARGN})
+    if(NOT ARG_SOURCES)
+        set(ARG_SOURCES "tests/${name}.cpp")
+    endif()
+    add_executable(${name} ${ARG_SOURCES})
+    target_include_directories(${name} PRIVATE src)
+    if(ARG_LIBS)
+        target_link_libraries(${name} PRIVATE ${ARG_LIBS})
+    endif()
+    if(ARG_DEFS)
+        target_compile_definitions(${name} PRIVATE ${ARG_DEFS})
+    endif()
+    target_compile_options(${name} PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
+    if(ARG_DEPENDS)
+        add_dependencies(${name} ${ARG_DEPENDS})
+    endif()
+    if(SMARTCAM_SANITIZERS)
+        target_compile_options(${name} PRIVATE ${SMARTCAM_SAN_COMPILE_FLAGS})
+        target_link_options(${name} PRIVATE ${SMARTCAM_SAN_LINK_FLAGS})
+    endif()
+    add_test(NAME ${name} COMMAND ${name} ${ARG_ARGS})
+    if(SMARTCAM_SANITIZERS)
+        set_tests_properties(${name} PROPERTIES
+            ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+        )
+    endif()
+endfunction()
+
+enable_testing()
+smartcam_add_test(trigger_test LIBS obs_smartcam_core)
+smartcam_add_test(auto_framer_test LIBS obs_smartcam_core obs_smartcam_capture)
+smartcam_add_test(reactions_test LIBS obs_smartcam_core)
+smartcam_add_test(capture_vision_test
+    LIBS obs_smartcam_core obs_smartcam_capture obs_smartcam_vision
+    DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+)
+smartcam_add_test(main_cli_test
+    LIBS obs_smartcam_capture
+    DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+    DEPENDS obs-smartcam
+    ARGS $<TARGET_FILE:obs-smartcam>
+)
+smartcam_add_test(obs_server_test LIBS obs_smartcam_core)
+smartcam_add_test(app_config_test LIBS obs_smartcam_core)
+smartcam_add_test(vision_test
+    LIBS obs_smartcam_vision
+    DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+)

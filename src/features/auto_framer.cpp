@@ -37,7 +37,9 @@ void compute_max_crop(int src_w, int src_h, float aspect, float& max_w, float& m
     const float sw = static_cast<float>(std::max(1, src_w));
     const float sh = static_cast<float>(std::max(1, src_h));
     const float src_ar = sw / sh;
-    const float ar = (aspect > 0.0f) ? aspect : src_ar;
+    const float ar = (std::isfinite(aspect) && aspect > 0.0f)
+                         ? std::clamp(aspect, 0.2f, 5.0f)
+                         : src_ar;
     if (src_ar >= ar) {
         max_h = sh;
         max_w = sh * ar;
@@ -108,7 +110,7 @@ AutoFramer::AutoFramer(const AutoFrameConfig& cfg) : cfg_(cfg) {
     cfg_.max_zoom = clamp_finite(cfg_.max_zoom, cfg_.min_zoom, 6.0f, std::max(cfg_.min_zoom, 2.4f));
     cfg_.smooth_tau_sec = clamp_finite(cfg_.smooth_tau_sec, 0.05f, 3.0f, 0.45f);
     cfg_.deadzone = clamp_finite(cfg_.deadzone, 0.0f, 0.35f, 0.045f);
-    cfg_.lost_hold_ms = std::max<int64_t>(0, cfg_.lost_hold_ms);
+    cfg_.lost_hold_ms = std::clamp<int64_t>(cfg_.lost_hold_ms, 0, 600000);
 }
 
 void AutoFramer::reset() {
@@ -325,34 +327,42 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
             raw_cy = 0.55f * (eye_mid_y + 0.16f * box_h) + 0.45f * box_cy;
         }
         const float geo_h = 1.18f * std::sqrt(box_w * box_h);
-        float raw_scale_norm = (0.65f * geo_h + 0.35f * box_h) / sh;
-
-        // Clamp single-frame outlier spikes in face scale (>18%) before 1-Euro filtering
-        if (face_scale_filter_.initialized() && dt > 0.0f && dt < 0.15f) {
-            const float prev_s = face_scale_filter_.value();
-            const float max_step = prev_s * 0.18f;
-            raw_scale_norm = std::clamp(raw_scale_norm, prev_s - max_step, prev_s + max_step);
-        }
+        const float raw_h_px = 0.65f * geo_h + 0.35f * box_h;
+        // Incorporate portrait/square width constraint BEFORE outlier clamping and 1-Euro filtering
+        // so portrait crops get full spike rejection and smoothing.
+        const float width_constrained_h_px =
+            (box_w / std::min(0.85f, cfg_.face_fill * 1.45f)) * (cfg_.face_fill / ar);
+        float raw_scale_norm = std::max(raw_h_px, width_constrained_h_px) / sh;
 
         // If returning after a long disappearance, reset pre-filters cleanly to current face
+        // BEFORE the ±18% outlier clamp so the returning face isn't clamped to stale scale.
         if (has_last_face_ && (now_ms - last_face_ms_) > cfg_.lost_hold_ms) {
             face_x_filter_.reset();
             face_y_filter_.reset();
             face_scale_filter_.reset();
         }
 
-        const float filt_cx = face_x_filter_.filter(raw_cx / sw, dt) * sw;
-        const float filt_cy = face_y_filter_.filter(raw_cy / sh, dt) * sh;
-        const float filt_h = face_scale_filter_.filter(raw_scale_norm, dt) * sh;
+        const float face_dt = has_last_face_
+                                  ? std::clamp(static_cast<float>(now_ms - last_face_ms_) * 0.001f, 0.0f, 1.0f)
+                                  : 0.0f;
+
+        // Clamp single-frame outlier spikes in face scale (>18%) before 1-Euro filtering
+        if (face_scale_filter_.initialized() && face_dt > 0.0f && face_dt < 0.15f) {
+            const float prev_s = face_scale_filter_.value();
+            const float max_step = prev_s * 0.18f;
+            raw_scale_norm = std::clamp(raw_scale_norm, prev_s - max_step, prev_s + max_step);
+        }
+
+        const float filt_cx = face_x_filter_.filter(raw_cx / sw, face_dt) * sw;
+        const float filt_cy = face_y_filter_.filter(raw_cy / sh, face_dt) * sh;
+        const float filt_h = face_scale_filter_.filter(raw_scale_norm, face_dt) * sh;
 
         has_last_face_ = true;
         last_face_cx_ = filt_cx;
         last_face_cy_ = filt_cy;
         last_face_ms_ = now_ms;
 
-        float desired_h = filt_h / cfg_.face_fill;
-        const float desired_w_min = box_w / std::min(0.85f, cfg_.face_fill * 1.45f);
-        desired_h = std::max(desired_h, desired_w_min / ar);
+        const float desired_h = filt_h / cfg_.face_fill;
         target_h = std::clamp(desired_h, min_crop_h, max_crop_h);
 
         const float target_w = std::min(sw, target_h * ar);
@@ -366,8 +376,7 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
         target_cx = std::clamp(target_cx, half_tw, std::max(half_tw, sw - half_tw));
         target_cy = std::clamp(target_cy, half_th, std::max(half_th, sh - half_th));
     } else if (initialized_) {
-        const int64_t lost_for_ms = has_last_face_ ? (now_ms - last_face_ms_) : (cfg_.lost_hold_ms + 1);
-        if (!force_recenter_ && lost_for_ms <= cfg_.lost_hold_ms) {
+        if (!force_recenter_ && has_last_face_ && (now_ms - last_face_ms_) <= cfg_.lost_hold_ms) {
             holding = true;
             target_cx = cur_cx_;
             target_cy = cur_cy_;

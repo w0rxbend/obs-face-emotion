@@ -14,6 +14,15 @@ inline float dist2d(const HandPoint& a, const HandPoint& b) {
     return std::hypot(a.x - b.x, a.y - b.y);
 }
 
+bool has_finite_hand_landmarks(const HandLandmarks& h) {
+    for (const auto& p : h.points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Cosine of angle between segment (a -> b) and (b -> c); +1.0 = straight finger, <0.2 = bent/curled.
 float joint_straightness(const HandPoint& a, const HandPoint& b, const HandPoint& c) {
     const float v1x = b.x - a.x;
@@ -155,6 +164,10 @@ bool parse_reaction_name(std::string_view name, ReactionKind& out) {
 }
 
 HandPose classify_hand_pose(const HandLandmarks& h) {
+    if (!has_finite_hand_landmarks(h)) {
+        return HandPose::Unknown;
+    }
+
     const float palm = std::max(1.0f, dist2d(h.points[0], h.points[9]));
 
     const FingerState idx = evaluate_finger(h, 5, 6, 8);
@@ -212,31 +225,40 @@ HandPose classify_hand_pose(const HandLandmarks& h) {
 }
 
 bool is_two_hand_heart(const HandLandmarks& a, const HandLandmarks& b) {
+    if (!has_finite_hand_landmarks(a) || !has_finite_hand_landmarks(b)) {
+        return false;
+    }
+
     const float palm_a = std::max(1.0f, dist2d(a.points[0], a.points[9]));
     const float palm_b = std::max(1.0f, dist2d(b.points[0], b.points[9]));
     const float avg_palm = 0.5f * (palm_a + palm_b);
+    if (!std::isfinite(avg_palm)) {
+        return false;
+    }
 
     // Hands separated horizontally (left & right forming a heart)
     const float wrist_dx = std::abs(a.points[0].x - b.points[0].x);
-    if (wrist_dx < avg_palm * 0.45f) return false;
+    if (!std::isfinite(wrist_dx) || !(wrist_dx >= avg_palm * 0.45f)) {
+        return false;
+    }
 
     // Index tips close together at top arch; thumb tips close together at bottom point
     const float idx_tip_dist = dist2d(a.points[8], b.points[8]);
     const float thumb_tip_dist = dist2d(a.points[4], b.points[4]);
-    if (idx_tip_dist > avg_palm * 0.88f || thumb_tip_dist > avg_palm * 0.88f) {
+    if (!(idx_tip_dist <= avg_palm * 0.88f && thumb_tip_dist <= avg_palm * 0.88f)) {
         return false;
     }
 
     // Index tips above thumb tips
     const float idx_mid_y = 0.5f * (a.points[8].y + b.points[8].y);
     const float thumb_mid_y = 0.5f * (a.points[4].y + b.points[4].y);
-    if (thumb_mid_y - idx_mid_y < avg_palm * 0.10f) {
+    if (!((thumb_mid_y - idx_mid_y) >= avg_palm * 0.10f)) {
         return false;
     }
 
     // Index fingers form an arch (knuckles wider apart than touching tips)
     const float pip_dx = std::abs(a.points[6].x - b.points[6].x);
-    if (pip_dx < idx_tip_dist) {
+    if (!std::isfinite(pip_dx) || !(pip_dx >= idx_tip_dist)) {
         return false;
     }
     return true;
@@ -377,8 +399,8 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
         state_.label = reaction_label_str(pending_);
         state_.emoji = reaction_emoji_str(pending_);
         ++state_.trigger_id;
-        active_until_ms_ = now_ms + cfg_.duration_ms;
-        cooldown_until_ms_ = now_ms + cfg_.cooldown_ms;
+        active_until_ms_ = saturating_add_i64(now_ms, cfg_.duration_ms);
+        cooldown_until_ms_ = saturating_add_i64(now_ms, cfg_.cooldown_ms);
         wait_release_ = true;
         release_tracking_ = false;
         release_start_ms_ = 0;
@@ -410,8 +432,8 @@ ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms)
     state_.label = reaction_label_str(kind);
     state_.emoji = reaction_emoji_str(kind);
     ++state_.trigger_id;
-    active_until_ms_ = now_ms + cfg_.duration_ms;
-    cooldown_until_ms_ = now_ms + cfg_.cooldown_ms / 2;
+    active_until_ms_ = saturating_add_i64(now_ms, cfg_.duration_ms);
+    cooldown_until_ms_ = saturating_add_i64(now_ms, cfg_.cooldown_ms / 2);
     return state_;
 }
 
@@ -420,19 +442,23 @@ std::string reaction_state_to_json(const ReactionState& st) {
     os << "{"
        << "\"enabled\":" << (st.enabled ? "true" : "false") << ","
        << "\"active\":" << (st.active ? "true" : "false") << ","
-       << "\"reaction\":\"" << st.reaction_id << "\","
-       << "\"label\":\"" << st.label << "\","
-       << "\"emoji\":\"" << st.emoji << "\","
-       << "\"trigger_id\":" << st.trigger_id << ","
+       << "\"reaction\":";
+    write_json_string(os, st.reaction_id);
+    os << ",\"label\":";
+    write_json_string(os, st.label);
+    os << ",\"emoji\":";
+    write_json_string(os, st.emoji);
+    os << ",\"trigger_id\":" << st.trigger_id << ","
        << "\"hands\":" << st.hands_detected << ","
        << "\"poses\":[";
     for (size_t i = 0; i < st.hand_poses.size(); ++i) {
         if (i > 0) os << ",";
-        os << "\"" << st.hand_poses[i] << "\"";
+        write_json_string(os, st.hand_poses[i]);
     }
     os << "],"
-       << "\"candidate\":\"" << st.candidate_id << "\","
-       << "\"progress\":" << sanitize_finite(st.hold_progress, 0.0f) << ","
+       << "\"candidate\":";
+    write_json_string(os, st.candidate_id);
+    os << ",\"progress\":" << sanitize_finite(st.hold_progress, 0.0f) << ","
        << "\"anchor\":{\"x\":" << sanitize_finite(st.anchor_x, 0.5f)
        << ",\"y\":" << sanitize_finite(st.anchor_y, 0.5f) << "},"
        << "\"ts\":" << st.timestamp_ms << ","

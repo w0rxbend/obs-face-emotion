@@ -3,15 +3,19 @@
 #include "features/format_utils.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cmath>
 #include <iostream>
+#include <netinet/in.h>
 #include <thread>
 
 namespace ofe {
 
 void print_cli_help(const char* argv0) {
+    const char* prog = (argv0 != nullptr && argv0[0] != '\0') ? argv0 : "obs-smartcam";
     std::cout << "obs-smartcam — AI Auto-Framing Camera, Hand Gesture Reactions & Emotion Overlays for OBS (C++ / ncnn Vulkan)\n\n"
               << "Usage:\n"
-              << "  " << argv0 << " [options]\n\n"
+              << "  " << prog << " [options]\n\n"
               << "Modules (all enabled by default and run simultaneously on one camera):\n"
               << "      --emotion / --no-emotion     Enable or disable emotion recognition & /emotion overlay\n"
               << "      --camera  / --no-camera      Enable or disable /camera & /video auto-framed camera stream\n"
@@ -235,116 +239,6 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         return true;
     }
 
-    if (!cfg.enable_emotion && !cfg.enable_camera && !cfg.enable_reactions) {
-        err = "Cannot disable all modules (--no-emotion --no-camera --no-reactions)";
-        return false;
-    }
-
-    if (cfg.port < 1 || cfg.port > 65535) {
-        err = "Invalid --port (expected 1..65535)";
-        return false;
-    }
-    if (cfg.width < 64 || cfg.height < 64) {
-        err = "Invalid capture dimensions (--width and --height must be >= 64)";
-        return false;
-    }
-    if (cfg.fps < 1) {
-        err = "Invalid --fps (must be >= 1)";
-        return false;
-    }
-    if (cfg.threads < 1) {
-        err = "Invalid --threads (must be >= 1)";
-        return false;
-    }
-    if (cfg.face_input_size < 64) {
-        err = "Invalid --face-size (must be >= 64)";
-        return false;
-    }
-    if (cfg.jpeg_quality < 30 || cfg.jpeg_quality > 98) {
-        err = "Invalid --jpeg-quality (expected 30..98)";
-        return false;
-    }
-    if (cfg.hand_skip < 1) {
-        err = "Invalid --hand-skip (must be >= 1)";
-        return false;
-    }
-    if (cfg.max_frames < 0) {
-        err = "Invalid --max-frames (must be >= 0)";
-        return false;
-    }
-    if (cfg.face_conf < 0.0f || cfg.face_conf > 1.0f) {
-        err = "Invalid --face-conf (expected 0..1)";
-        return false;
-    }
-    if (cfg.hand_conf < 0.0f || cfg.hand_conf > 1.0f) {
-        err = "Invalid --hand-conf (expected 0..1)";
-        return false;
-    }
-    if (cfg.trigger.threshold < 0.0f || cfg.trigger.threshold > 1.0f) {
-        err = "Invalid --threshold (expected 0..1)";
-        return false;
-    }
-    if (cfg.trigger.hysteresis < 0.0f || cfg.trigger.hysteresis > 1.0f) {
-        err = "Invalid --hysteresis (expected 0..1)";
-        return false;
-    }
-    if (cfg.trigger.smooth_alpha < 0.0f || cfg.trigger.smooth_alpha > 0.95f) {
-        err = "Invalid --smooth (expected 0..0.95)";
-        return false;
-    }
-    if (cfg.trigger.hold_ms < 0) {
-        err = "Invalid --hold-ms (must be >= 0)";
-        return false;
-    }
-    if (cfg.calibrate_ms < 0) {
-        err = "Invalid --calibrate-ms (must be >= 0)";
-        return false;
-    }
-    if (cfg.neutral_bias < 0.0f) {
-        err = "Invalid --neutral-bias (must be >= 0)";
-        return false;
-    }
-    if (cfg.framing.face_fill < 0.12f || cfg.framing.face_fill > 0.85f) {
-        err = "Invalid --frame-fill (expected 0.12..0.85)";
-        return false;
-    }
-    if (cfg.framing.headroom < 0.18f || cfg.framing.headroom > 0.65f) {
-        err = "Invalid --frame-headroom (expected 0.18..0.65)";
-        return false;
-    }
-    if (cfg.framing.min_zoom < 1.0f || cfg.framing.min_zoom > 6.0f) {
-        err = "Invalid --frame-min-zoom (expected 1..6)";
-        return false;
-    }
-    if (cfg.framing.max_zoom < 1.0f || cfg.framing.max_zoom > 6.0f) {
-        err = "Invalid --frame-max-zoom (expected 1..6)";
-        return false;
-    }
-    if (cfg.framing.min_zoom > cfg.framing.max_zoom) {
-        err = "Invalid zoom range (--frame-min-zoom must be <= --frame-max-zoom)";
-        return false;
-    }
-    if (cfg.framing.smooth_tau_sec < 0.0f) {
-        err = "Invalid --frame-smooth (must be >= 0)";
-        return false;
-    }
-    if (cfg.framing.deadzone < 0.0f || cfg.framing.deadzone > 0.35f) {
-        err = "Invalid --frame-deadzone (expected 0..0.35)";
-        return false;
-    }
-    if (cfg.framing.lost_hold_ms < 0) {
-        err = "Invalid --frame-lost-ms (must be >= 0)";
-        return false;
-    }
-    if (cfg.reactions.hold_ms < 0) {
-        err = "Invalid --reaction-hold-ms (must be >= 0)";
-        return false;
-    }
-    if (cfg.reactions.cooldown_ms < 0) {
-        err = "Invalid --reaction-cooldown-ms (must be >= 0)";
-        return false;
-    }
-
     if (has_emotions_arg) {
         if (!parse_emotion_list(emotions_csv, cfg.trigger.enabled, err)) {
             return false;
@@ -352,6 +246,154 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
     }
     if (include_neutral) {
         cfg.trigger.enabled[5] = true;
+    }
+
+    if (!parse_aspect_ratio(frame_aspect, cfg.framing.target_aspect, err)) {
+        return false;
+    }
+    if (!parse_frame_size(frame_size, cfg.req_frame_width, cfg.req_frame_height, err)) {
+        return false;
+    }
+    if (cfg.req_frame_width > 0 && cfg.req_frame_height > 0 && cfg.framing.target_aspect <= 0.0f) {
+        const float derived_aspect =
+            static_cast<float>(cfg.req_frame_width) / static_cast<float>(cfg.req_frame_height);
+        if (!std::isfinite(derived_aspect) || derived_aspect < 0.2f || derived_aspect > 5.0f) {
+            err = "Derived aspect ratio from --frame-size is out of supported range [0.2, 5.0]: " + frame_size;
+            return false;
+        }
+        cfg.framing.target_aspect = derived_aspect;
+    }
+
+    return validate_app_config(cfg, err);
+}
+
+bool validate_app_config(AppConfig& cfg, std::string& err) {
+    if (!cfg.enable_emotion && !cfg.enable_camera && !cfg.enable_reactions) {
+        err = "Cannot disable all modules (--no-emotion --no-camera --no-reactions)";
+        return false;
+    }
+
+    in_addr host_addr{};
+    if (::inet_pton(AF_INET, cfg.host.c_str(), &host_addr) != 1) {
+        err = "Invalid --host (expected IPv4 address, e.g. 127.0.0.1): '" + cfg.host + "'";
+        return false;
+    }
+
+    if (!cfg.out_svg.empty()) {
+        const bool is_dir_ref =
+            cfg.out_svg.back() == '/' ||
+            cfg.out_svg == "." || cfg.out_svg == ".." ||
+            (cfg.out_svg.size() >= 2 && cfg.out_svg.compare(cfg.out_svg.size() - 2, 2, "/.") == 0) ||
+            (cfg.out_svg.size() >= 3 && cfg.out_svg.compare(cfg.out_svg.size() - 3, 3, "/..") == 0);
+        if (is_dir_ref) {
+            err = "Invalid --out-svg path (must name a file, not a directory): '" + cfg.out_svg + "'";
+            return false;
+        }
+    }
+
+    if (cfg.port < 1 || cfg.port > 65535) {
+        err = "Invalid --port (expected 1..65535)";
+        return false;
+    }
+    if (cfg.width < 64 || cfg.width > 8192 || cfg.height < 64 || cfg.height > 8192) {
+        err = "Invalid capture dimensions (--width and --height must be in 64..8192)";
+        return false;
+    }
+    if (cfg.fps < 1 || cfg.fps > 1000) {
+        err = "Invalid --fps (expected 1..1000)";
+        return false;
+    }
+    if (cfg.threads < 1 || cfg.threads > 64) {
+        err = "Invalid --threads (expected 1..64)";
+        return false;
+    }
+    if (cfg.face_input_size < 64 || cfg.face_input_size > 4096) {
+        err = "Invalid --face-size (expected 64..4096)";
+        return false;
+    }
+    if (cfg.jpeg_quality < 30 || cfg.jpeg_quality > 98) {
+        err = "Invalid --jpeg-quality (expected 30..98)";
+        return false;
+    }
+    if (cfg.hand_skip < 1 || cfg.hand_skip > 1000) {
+        err = "Invalid --hand-skip (expected 1..1000)";
+        return false;
+    }
+    if (cfg.max_frames < 0) {
+        err = "Invalid --max-frames (must be >= 0)";
+        return false;
+    }
+    if (!(cfg.face_conf >= 0.0f && cfg.face_conf <= 1.0f)) {
+        err = "Invalid --face-conf (expected 0..1)";
+        return false;
+    }
+    if (!(cfg.hand_conf >= 0.0f && cfg.hand_conf <= 1.0f)) {
+        err = "Invalid --hand-conf (expected 0..1)";
+        return false;
+    }
+    if (!(cfg.trigger.threshold >= 0.0f && cfg.trigger.threshold <= 1.0f)) {
+        err = "Invalid --threshold (expected 0..1)";
+        return false;
+    }
+    if (!(cfg.trigger.hysteresis >= 0.0f && cfg.trigger.hysteresis <= 1.0f)) {
+        err = "Invalid --hysteresis (expected 0..1)";
+        return false;
+    }
+    if (!(cfg.trigger.smooth_alpha >= 0.0f && cfg.trigger.smooth_alpha <= 0.95f)) {
+        err = "Invalid --smooth (expected 0..0.95)";
+        return false;
+    }
+    if (cfg.trigger.hold_ms < 0 || cfg.trigger.hold_ms > 600000) {
+        err = "Invalid --hold-ms (expected 0..600000)";
+        return false;
+    }
+    if (cfg.calibrate_ms < 0 || cfg.calibrate_ms > 60000) {
+        err = "Invalid --calibrate-ms (expected 0..60000)";
+        return false;
+    }
+    if (!std::isfinite(cfg.neutral_bias) || cfg.neutral_bias < 0.0f) {
+        err = "Invalid --neutral-bias (must be >= 0)";
+        return false;
+    }
+    if (!(cfg.framing.face_fill >= 0.12f && cfg.framing.face_fill <= 0.85f)) {
+        err = "Invalid --frame-fill (expected 0.12..0.85)";
+        return false;
+    }
+    if (!(cfg.framing.headroom >= 0.18f && cfg.framing.headroom <= 0.65f)) {
+        err = "Invalid --frame-headroom (expected 0.18..0.65)";
+        return false;
+    }
+    if (!(cfg.framing.min_zoom >= 1.0f && cfg.framing.min_zoom <= 6.0f)) {
+        err = "Invalid --frame-min-zoom (expected 1..6)";
+        return false;
+    }
+    if (!(cfg.framing.max_zoom >= 1.0f && cfg.framing.max_zoom <= 6.0f)) {
+        err = "Invalid --frame-max-zoom (expected 1..6)";
+        return false;
+    }
+    if (cfg.framing.min_zoom > cfg.framing.max_zoom) {
+        err = "Invalid zoom range (--frame-min-zoom must be <= --frame-max-zoom)";
+        return false;
+    }
+    if (!std::isfinite(cfg.framing.smooth_tau_sec) || cfg.framing.smooth_tau_sec < 0.0f) {
+        err = "Invalid --frame-smooth (must be >= 0)";
+        return false;
+    }
+    if (!(cfg.framing.deadzone >= 0.0f && cfg.framing.deadzone <= 0.35f)) {
+        err = "Invalid --frame-deadzone (expected 0..0.35)";
+        return false;
+    }
+    if (cfg.framing.lost_hold_ms < 0 || cfg.framing.lost_hold_ms > 600000) {
+        err = "Invalid --frame-lost-ms (expected 0..600000)";
+        return false;
+    }
+    if (cfg.reactions.hold_ms < 0 || cfg.reactions.hold_ms > 600000) {
+        err = "Invalid --reaction-hold-ms (expected 0..600000)";
+        return false;
+    }
+    if (cfg.reactions.cooldown_ms < 0 || cfg.reactions.cooldown_ms > 600000) {
+        err = "Invalid --reaction-cooldown-ms (expected 0..600000)";
+        return false;
     }
 
     if (cfg.face_model == "scrfd_10g_kps" || cfg.face_model == "scrfd_10g") {
@@ -376,22 +418,6 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
     } else {
         err = "Unsupported --model '" + cfg.emotion_model + "' (choose mbf_va_mtl or enet_b0_8_best_vgaf)";
         return false;
-    }
-
-    if (!parse_aspect_ratio(frame_aspect, cfg.framing.target_aspect, err)) {
-        return false;
-    }
-    if (!parse_frame_size(frame_size, cfg.req_frame_width, cfg.req_frame_height, err)) {
-        return false;
-    }
-    if (cfg.req_frame_width > 0 && cfg.req_frame_height > 0 && cfg.framing.target_aspect <= 0.0f) {
-        const float derived_aspect =
-            static_cast<float>(cfg.req_frame_width) / static_cast<float>(cfg.req_frame_height);
-        if (!std::isfinite(derived_aspect) || derived_aspect < 0.2f || derived_aspect > 5.0f) {
-            err = "Derived aspect ratio from --frame-size is out of supported range [0.2, 5.0]: " + frame_size;
-            return false;
-        }
-        cfg.framing.target_aspect = derived_aspect;
     }
 
     return true;

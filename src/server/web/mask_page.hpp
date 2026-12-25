@@ -90,14 +90,18 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     return Number.isFinite(v) ? v : fallback;
   }
   function clamp(v, lo, hi) {
+    if (typeof v !== "number" || Number.isNaN(v)) return lo;
     return v < lo ? lo : v > hi ? hi : v;
   }
 
   let mirrorMode = params.get("mirror") === "1";
   const baseSpeed = clamp(parseNum(params.get("speed"), 1.0), 0.05, 5.0);
   const baseWobble = clamp(parseNum(params.get("wobble"), 0.065), 0.0, 0.25);
-  const defaultRadius = style === "fluid" ? 0.42 : 0.36;
-  const baseRadius = clamp(parseNum(params.get("radius"), defaultRadius), 0.15, 0.49);
+  const radiusParam = params.get("radius");
+  function baseRadiusFor(s) {
+    const defaultRadius = s === "fluid" ? 0.42 : 0.36;
+    return clamp(parseNum(radiusParam, defaultRadius), 0.15, 0.49);
+  }
   const intensity = clamp(parseNum(params.get("intensity"), 1.0), 0.2, 2.5);
   const featherPx = clamp(parseNum(params.get("feather"), 0), 0, 40);
   const motionEnabled = params.get("motion") !== "0";
@@ -176,16 +180,20 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   const canvas = document.getElementById("c");
   const ctx = canvas.getContext("2d", { alpha: true });
 
-  // Offscreen layer for hollow ring compositing (allocated only in ring mode)
+  // Offscreen layer for hollow ring compositing and single-pass feathered mask blur
   const fxCanvas = document.createElement("canvas");
   fxCanvas.width = 0;
   fxCanvas.height = 0;
   const fxCtx = fxCanvas.getContext("2d", { alpha: true });
 
   let w = 0, h = 0, dpr = 1;
+  function needsFxCanvas() {
+    return mode === "ring" || (mode === "mask" && featherPx > 0);
+  }
   function syncFxCanvasSize() {
-    const fw = mode === "ring" ? w : 0;
-    const fh = mode === "ring" ? h : 0;
+    const need = needsFxCanvas();
+    const fw = need ? w : 0;
+    const fh = need ? h : 0;
     if (fxCanvas.width !== fw || fxCanvas.height !== fh) {
       fxCanvas.width = fw;
       fxCanvas.height = fh;
@@ -346,7 +354,9 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       if (myGen !== emoGen || destroyed || emoEs !== esrc) return;
       try {
         const st = JSON.parse(ev.data);
-        phys.emoTarget = (st && st.enabled !== false && st.visible) ? Math.min(1.0, st.confidence || 0.7) : 0.0;
+        phys.emoTarget = (st && st.enabled !== false && st.visible)
+          ? (typeof st.confidence === "number" && Number.isFinite(st.confidence) ? clamp(st.confidence, 0, 1) : 0.7)
+          : 0.0;
       } catch {}
     };
     esrc.onerror = () => {
@@ -641,7 +651,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     const pal = PALETTES[paletteKey] || PALETTES.fire;
     const cx = w * 0.5;
     const cy = h * (style === "flame" ? 0.54 : 0.5);
-    const r0 = Math.min(w, h) * baseRadius;
+    const r0 = Math.min(w, h) * baseRadiusFor(style);
     const steps = 160;
     const pts = new Array(steps);
 
@@ -660,13 +670,27 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
 
     if (mode === "mask") {
       // Pure white alpha mask silhouette (compatible with OBS Alpha & Color Channel Mask)
-      ctx.save();
-      if (featherPx > 0) ctx.filter = `blur(${featherPx * dpr}px)`;
-      traceContour(ctx, pts);
-      ctx.fillStyle = "#ffffff";
-      ctx.fill();
-      updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, speed, pal, true, style !== "fluid" || act > 0.25);
-      ctx.restore();
+      if (featherPx > 0) {
+        fxCtx.clearRect(0, 0, w, h);
+        fxCtx.save();
+        traceContour(fxCtx, pts);
+        fxCtx.fillStyle = "#ffffff";
+        fxCtx.fill();
+        updateAndDrawParticles(fxCtx, pts, r0, dt, phaseTime, act, speed, pal, true, style !== "fluid" || act > 0.25);
+        fxCtx.restore();
+
+        ctx.save();
+        ctx.filter = `blur(${featherPx * dpr}px)`;
+        ctx.drawImage(fxCanvas, 0, 0);
+        ctx.restore();
+      } else {
+        ctx.save();
+        traceContour(ctx, pts);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+        updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, speed, pal, true, style !== "fluid" || act > 0.25);
+        ctx.restore();
+      }
     } else if (mode === "ring") {
       // Glowing fluid/flame/fireball aura frame with 100% transparent hollow interior
       fxCtx.clearRect(0, 0, w, h);
@@ -815,6 +839,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   }
 
   window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "1") {
       if (style !== "fluid") { style = "fluid"; particles.length = 0; }
     } else if (e.key === "2") {

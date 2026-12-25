@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond)                                                                           \
@@ -60,7 +61,7 @@ bool is_valid_prediction(const ofe::EmotionPrediction& p) {
 int main() {
     using namespace ofe;
 
-    // 1. Negative / zero / huge cpu_threads clamping
+    // 1. Negative / zero / huge cpu_threads clamping, tensor helpers, padding helper, and bounded embedded validation
     {
         CHECK(clamp_ncnn_threads(std::numeric_limits<int>::min()) == 1);
         CHECK(clamp_ncnn_threads(-100) == 1);
@@ -77,6 +78,62 @@ int main() {
         CHECK(!cfg_lo.use_vulkan && cfg_lo.cpu_threads == 1);
         const auto cfg_hi = resolve_ncnn_backend(false, 99999);
         CHECK(!cfg_hi.use_vulkan && cfg_hi.cpu_threads == 64);
+
+        // Tensor validation & logical element count helper (vs alignment-padded Mat::total())
+        ncnn::Mat empty_m;
+        CHECK(!is_unpacked_fp32_mat(empty_m));
+        CHECK(ncnn_flat_fp32_elements(empty_m) == 0);
+
+        ncnn::Mat vec8(8);
+        CHECK(is_unpacked_fp32_mat(vec8));
+        CHECK(ncnn_flat_fp32_elements(vec8) == 8);
+        // Simulate alignment-padded cstep larger than w * h: helper must still report 8, not 16.
+        vec8.cstep = 16;
+        CHECK(vec8.total() == 16);
+        CHECK(ncnn_flat_fp32_elements(vec8) == 8);
+
+        ncnn::Mat mat2d(18, 2016);
+        CHECK(ncnn_flat_fp32_elements(mat2d) == 18u * 2016u);
+
+        ncnn::Mat mat3d(8, 8, 3);
+        CHECK(is_unpacked_fp32_mat(mat3d));
+        CHECK(ncnn_flat_fp32_elements(mat3d) == 0); // c != 1
+
+        ncnn::Mat mat4d(4, 4, 2, 1);
+        CHECK(is_unpacked_fp32_mat(mat4d));
+        CHECK(ncnn_flat_fp32_elements(mat4d) == 0); // d != 1
+
+        ncnn::Mat packed(8, static_cast<size_t>(4), 4);
+        CHECK(!is_unpacked_fp32_mat(packed));
+        CHECK(ncnn_flat_fp32_elements(packed) == 0);
+
+        ncnn::Mat fp16(8, static_cast<size_t>(2), 1);
+        CHECK(!is_unpacked_fp32_mat(fp16));
+        CHECK(ncnn_flat_fp32_elements(fp16) == 0);
+
+        // ncnn_pad_constant skips copy_make_border when all borders are 0
+        ncnn::Net dummy_net;
+        dummy_net.opt.num_threads = 2;
+        ncnn::Mat src_img(4, 4, 3);
+        src_img.fill(1.0f);
+        ncnn::Mat unpadded = ncnn_pad_constant(src_img, 0, 0, 0, 0, 0.0f, dummy_net);
+        CHECK(unpadded.data == src_img.data);
+        ncnn::Mat padded = ncnn_pad_constant(src_img, 1, 1, 2, 2, 7.0f, dummy_net);
+        CHECK(padded.w == 8 && padded.h == 6 && padded.c == 3);
+        CHECK(padded.channel(0)[0] == 7.0f);
+
+        // Bounded EmbeddedModelData validation without NUL terminator (no strnlen)
+        alignas(16) unsigned char aligned_bin[32] = {};
+        const std::vector<unsigned char> non_nul_param = {'7', '7', '6', '7', '5', '1', '7', '\n', '0', ' ', '0', '\n'};
+        std::string verr;
+        EmbeddedModelData em{"test", non_nul_param.data(), non_nul_param.size(), aligned_bin, sizeof(aligned_bin)};
+        CHECK(validate_ncnn_embedded_model(em, "test", verr));
+        CHECK(!validate_ncnn_embedded_model(EmbeddedModelData{"test", nullptr, 12, aligned_bin, 32}, "test", verr));
+        CHECK(!validate_ncnn_embedded_model(EmbeddedModelData{"test", non_nul_param.data(), 0, aligned_bin, 32}, "test", verr));
+        CHECK(!validate_ncnn_embedded_model(EmbeddedModelData{"test", non_nul_param.data(), kMaxNcnnParamMemBytes, aligned_bin, 32}, "test", verr));
+        CHECK(!validate_ncnn_embedded_model(EmbeddedModelData{"test", non_nul_param.data(), 12, nullptr, 32}, "test", verr));
+        CHECK(!validate_ncnn_embedded_model(EmbeddedModelData{"test", non_nul_param.data(), 12, aligned_bin, 0}, "test", verr));
+        CHECK(!validate_ncnn_embedded_model(EmbeddedModelData{"test", non_nul_param.data(), 12, aligned_bin + 1, 31}, "test", verr));
     }
 
     // 2. Unloaded / null / zero-dimension / negative-dimension / inverted-ROI guards
@@ -159,7 +216,14 @@ int main() {
         CHECK(!ec.load_from_memory(EmotionModelKind::MbfVaMtl, minimal_param, bin_buf + 3, sizeof(bin_buf) - 3, false, 2, err));
         CHECK(!ec.load_from_memory(EmotionModelKind::MbfVaMtl, bogus_param, bin_buf, sizeof(bin_buf), false, 2, err));
         CHECK(!ec.load_from_memory(EmotionModelKind::MbfVaMtl, truncated_param, bin_buf, 8, false, 2, err));
-        CHECK(!ec.is_loaded() && ec.backend_label().empty());
+        // Empty graph ("7767517\n0 0\n") fails probe_inference cleanly and clears model_name_
+        CHECK(!fd.load_from_memory(FaceModelKind::RetinaFace320, minimal_param, bin_buf, sizeof(bin_buf), false, 2, err));
+        CHECK(!fd.is_loaded() && fd.backend_label().empty() && fd.model_name().empty());
+        CHECK(!hd.load_from_memory(minimal_param, bin_buf, sizeof(bin_buf),
+                                   minimal_param, bin_buf, sizeof(bin_buf), false, 2, err));
+        CHECK(!hd.is_loaded() && hd.backend_label().empty());
+        CHECK(!ec.load_from_memory(EmotionModelKind::MbfVaMtl, minimal_param, bin_buf, sizeof(bin_buf), false, 2, err));
+        CHECK(!ec.is_loaded() && ec.backend_label().empty() && ec.model_name().empty());
     }
 
     // 4. Real model exercises: truncated bin rejection, aligned in-memory load, thread clamping, out-of-bounds/inverted ROIs
@@ -200,11 +264,31 @@ int main() {
         CHECK(fd.is_loaded());
         CHECK(fd.backend_label().find("ncnn CPU 1T") != std::string::npos);
 
-        // Null / zero / negative dims on loaded detector return empty safely
+        // Null / zero / negative dims, 1x1/2x2 images, & non-finite thresholds on loaded detector return safely
         CHECK(fd.detect_rgb(nullptr, 64, 64).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 0, 64).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 0).empty());
         CHECK(fd.detect_rgb(rgb64.data(), -10, 64).empty());
+        CHECK(fd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::quiet_NaN(), 0.4f).empty());
+        CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 0.45f, std::numeric_limits<float>::quiet_NaN()).empty());
+        CHECK(fd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::infinity(), 0.4f).empty());
+        std::vector<uint8_t> one_px_f(3, 128);
+        std::vector<uint8_t> two_px_f(2 * 2 * 3, 128);
+        (void)fd.detect_rgb(one_px_f.data(), 1, 1);
+        (void)fd.detect_rgb(two_px_f.data(), 2, 2);
+        (void)fd.detect_rgb(rgb64.data(), 64, 64);
+
+        // Bounded EmbeddedModelData overload (using non-NUL-terminated param copy)
+        const std::vector<unsigned char> non_nul_param(param_txt.begin(), param_txt.end());
+        const EmbeddedModelData bounded_face{
+            "RetinaFace_mobile320",
+            non_nul_param.data(),
+            non_nul_param.size(),
+            bin_bytes.data(),
+            bin_bytes.size(),
+        };
+        CHECK(fd.load_from_memory(FaceModelKind::RetinaFace320, bounded_face, false, 2, err));
+        CHECK(fd.is_loaded() && fd.model_name() == "RetinaFace_mobile320");
         (void)fd.detect_rgb(rgb64.data(), 64, 64);
 
         // Huge cpu_threads -> clamped to 64T on CPU
@@ -212,6 +296,11 @@ int main() {
                                   bin_bytes.data(), bin_bytes.size(), false, 4096, err));
         CHECK(fd.is_loaded());
         CHECK(fd.backend_label().find("ncnn CPU 64T") != std::string::npos);
+
+        // Failed reload must clear model_name_ as well
+        CHECK(!fd.load_from_memory(FaceModelKind::RetinaFace320, param_txt.c_str(),
+                                   trunc_bin, sizeof(trunc_bin), false, 2, err));
+        CHECK(!fd.is_loaded() && fd.backend_label().empty() && fd.model_name().empty());
     }
 
     // EmotionClassifier: real param + truncated bin rejected; real load + out-of-bounds & inverted ROIs
@@ -252,6 +341,22 @@ int main() {
         CHECK(bad1.top_index == 5 && bad1.top_confidence == 0.0f);
         auto bad2 = ec.predict_roi_rgb(rgb64.data(), 64, -1, 0, 0, 64, 64);
         CHECK(bad2.top_index == 5 && bad2.top_confidence == 0.0f);
+
+        // Bounded EmbeddedModelData overload (non-NUL-terminated param) and model_name_ clear on failure
+        const std::vector<unsigned char> non_nul_param(param_txt.begin(), param_txt.end());
+        const EmbeddedModelData bounded_emo{
+            "mbf_va_mtl",
+            non_nul_param.data(),
+            non_nul_param.size(),
+            bin_bytes.data(),
+            bin_bytes.size(),
+        };
+        CHECK(ec.load_from_memory(EmotionModelKind::MbfVaMtl, bounded_emo, false, 2, err));
+        CHECK(ec.is_loaded() && ec.model_name() == "mbf_va_mtl");
+        CHECK(is_valid_prediction(ec.predict_roi_rgb(rgb64.data(), 64, 64, 8, 8, 56, 56)));
+        CHECK(!ec.load_from_memory(EmotionModelKind::MbfVaMtl, param_txt.c_str(),
+                                   trunc_bin, sizeof(trunc_bin), false, 2, err));
+        CHECK(!ec.is_loaded() && ec.backend_label().empty() && ec.model_name().empty());
     }
 
     // HandDetector: real param + truncated bin rejected; real load + thread clamping + null/zero/1x1 guards
@@ -286,9 +391,29 @@ int main() {
         CHECK(hd.detect_rgb(rgb64.data(), 0, 64).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 0).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, 0.5f, 0).empty());
+        CHECK(hd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::quiet_NaN(), 2).empty());
+        CHECK(hd.detect_rgb(rgb64.data(), 64, 64, -std::numeric_limits<float>::infinity(), 2).empty());
         std::vector<uint8_t> one_px(3, 128);
-        (void)hd.detect_rgb(one_px.data(), 1, 1);
+        std::vector<uint8_t> two_px(2 * 2 * 3, 180);
+        (void)hd.detect_rgb(one_px.data(), 1, 1, 0.0f, 2);
+        (void)hd.detect_rgb(two_px.data(), 2, 2, 0.0f, 2);
         (void)hd.detect_rgb(rgb64.data(), 64, 64);
+
+        // Bounded EmbeddedModelData overload (non-NUL-terminated params) & reentrant concurrent detect_rgb
+        const std::vector<unsigned char> non_nul_palm(palm_param.begin(), palm_param.end());
+        const std::vector<unsigned char> non_nul_hand(hand_param.begin(), hand_param.end());
+        const EmbeddedModelData bounded_palm{
+            "palm_full", non_nul_palm.data(), non_nul_palm.size(), palm_bin.data(), palm_bin.size()};
+        const EmbeddedModelData bounded_hand{
+            "hand_full", non_nul_hand.data(), non_nul_hand.size(), hand_bin.data(), hand_bin.size()};
+        CHECK(hd.load_from_memory(bounded_palm, bounded_hand, false, 2, err));
+        CHECK(hd.is_loaded());
+
+        // Exercise reentrancy across two concurrent threads (including palm threshold 0.0f to run warp + hand_net)
+        std::thread t1([&] { (void)hd.detect_rgb(rgb64.data(), 64, 64, 0.0f, 1); });
+        std::thread t2([&] { (void)hd.detect_rgb(rgb64.data(), 64, 64, 0.0f, 1); });
+        t1.join();
+        t2.join();
 
         // Also exercise optional Vulkan path in non-ASan Release builds
         if (kAllowVulkan) {

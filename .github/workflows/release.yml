@@ -34,14 +34,20 @@ jobs:
             runner: ubuntu-22.04-arm
 
     env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
-      CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPRESS: 1
       CCACHE_MAXSIZE: 1G
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure ccache environment
+        env:
+          CCACHE_DIR_PATH: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR_PATH: ${{ github.workspace }}
+        run: |
+          printf 'CCACHE_DIR=%s\n' "${CCACHE_DIR_PATH}" >> "${GITHUB_ENV}"
+          printf 'CCACHE_BASEDIR=%s\n' "${CCACHE_BASEDIR_PATH}" >> "${GITHUB_ENV}"
 
       - name: Install build & packaging dependencies
         run: |

@@ -1468,8 +1468,14 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
   }
 
   function onVis() {
-    if (document.hidden) stopLoop();
-    else if (!paused) startLoop();
+    if (document.hidden) {
+      effects.length = 0;
+      stopLoop();
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+    } else if (!paused) {
+      startLoop();
+    }
   }
   document.addEventListener("visibilitychange", onVis);
 
@@ -1505,6 +1511,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
     },
     destroy() {
       destroyed = true;
+      effects.length = 0;
       stopLoop();
       if (ro) ro.disconnect();
       window.removeEventListener("resize", resize);

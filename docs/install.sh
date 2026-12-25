@@ -27,7 +27,7 @@ need_cmd() {
 validate_version() {
   ver="$1"
   label="$2"
-  ok="$(printf '%s\n' "${ver}" | awk 'NR == 1 && /^[vV]?[0-9A-Za-z._-]+$/ && $0 !~ /\.\./ && $0 !~ /^-/ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
+  ok="$(printf '%s\n' "${ver}" | awk 'NR == 1 && /^[vV]?[0-9A-Za-z][0-9A-Za-z._-]*$/ && $0 !~ /\.\./ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
   if [ "${ok}" -ne 1 ]; then
     err "Invalid ${label}: ${ver}"
   fi
@@ -58,11 +58,19 @@ need_cmd curl
 need_cmd mktemp
 need_cmd awk
 
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256_TOOL="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256_TOOL="shasum"
+else
+  err "Neither sha256sum nor shasum found to verify checksum"
+fi
+
 if [ "${VERSION}" != "latest" ]; then
   validate_version "${VERSION}" "SMARTCAM_VERSION"
 fi
 
-if [ -n "${INSTALL_DIR:-}" ]; then
+if [ "${INSTALL_DIR+set}" = "set" ]; then
   TARGET_DIR="${INSTALL_DIR}"
 else
   USER_ID="$(id -u)"
@@ -75,6 +83,25 @@ else
     TARGET_DIR="${HOME}/.local/bin"
   fi
 fi
+
+if [ -z "${TARGET_DIR}" ]; then
+  err "INSTALL_DIR must not be empty"
+fi
+NL='
+'
+case "${TARGET_DIR}" in
+  *"${NL}"*) err "INSTALL_DIR must not contain newlines" ;;
+esac
+while [ "${TARGET_DIR}" != "/" ]; do
+  case "${TARGET_DIR}" in
+    */) TARGET_DIR="${TARGET_DIR%/}" ;;
+    *)  break ;;
+  esac
+done
+case "${TARGET_DIR}" in
+  -*) TARGET_DIR="./${TARGET_DIR}" ;;
+esac
+TARGET_PREFIX="${TARGET_DIR%/}"
 
 TMP_DIR=""
 TMP_TARGET=""
@@ -89,6 +116,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
@@ -100,7 +128,7 @@ if [ "${VERSION}" = "latest" ]; then
     "https://github.com/${REPO}/releases/tag/"*) ;;
     *) err "Unexpected latest release URL: ${LATEST_URL}" ;;
   esac
-  TAG="${LATEST_URL##*/}"
+  TAG="${LATEST_URL#"https://github.com/${REPO}/releases/tag/"}"
   validate_version "${TAG}" "resolved release tag"
 else
   case "${VERSION}" in
@@ -118,17 +146,33 @@ curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -f
 
 log "Verifying SHA-256 checksum..."
 if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
-  EXPECTED="$(awk -v f="${ASSET}" '{ sub(/\r$/, ""); if ($2 == f || $2 == ("*" f)) { print tolower($1); exit } }' "${TMP_DIR}/SHA256SUMS.txt")"
+  EXPECTED="$(awk -v f="${ASSET}" '
+    {
+      sub(/\r$/, "")
+      if (NF == 2 && ($2 == f || $2 == ("*" f))) {
+        count++
+        sum = tolower($1)
+      }
+    }
+    END {
+      if (count == 1) {
+        print sum
+      } else if (count > 1) {
+        print "DUPLICATE"
+      }
+    }
+  ' "${TMP_DIR}/SHA256SUMS.txt")"
+  if [ "${EXPECTED}" = "DUPLICATE" ]; then
+    err "Duplicate ${ASSET} entries found in SHA256SUMS.txt"
+  fi
   if [ -z "${EXPECTED}" ]; then
     err "Could not find ${ASSET} entry in SHA256SUMS.txt"
   fi
   validate_sha256 "${EXPECTED}" "SHA-256 entry in SHA256SUMS.txt"
-  if command -v sha256sum >/dev/null 2>&1; then
+  if [ "${SHA256_TOOL}" = "sha256sum" ]; then
     HASH_LINE="$(sha256sum -- "${TMP_DIR}/${ASSET}")"
-  elif command -v shasum >/dev/null 2>&1; then
-    HASH_LINE="$(shasum -a 256 -- "${TMP_DIR}/${ASSET}")"
   else
-    err "Neither sha256sum nor shasum found to verify checksum"
+    HASH_LINE="$(shasum -a 256 -- "${TMP_DIR}/${ASSET}")"
   fi
   ACTUAL="$(printf '%s\n' "${HASH_LINE}" | awk '{ sub(/\r$/, ""); print tolower($1); exit }')"
   validate_sha256 "${ACTUAL}" "computed SHA-256 checksum"
@@ -141,14 +185,14 @@ else
 fi
 
 mkdir -p -- "${TARGET_DIR}"
-TMP_TARGET="$(mktemp "${TARGET_DIR}/.${BIN_NAME}.XXXXXX")"
+TMP_TARGET="$(mktemp "${TARGET_PREFIX}/.${BIN_NAME}.XXXXXX")"
 cp -- "${TMP_DIR}/${ASSET}" "${TMP_TARGET}"
 chmod 0755 -- "${TMP_TARGET}"
-mv -f -- "${TMP_TARGET}" "${TARGET_DIR}/${BIN_NAME}"
+mv -f -- "${TMP_TARGET}" "${TARGET_PREFIX}/${BIN_NAME}"
 TMP_TARGET=""
 
-log "Installed to ${TARGET_DIR}/${BIN_NAME}"
-"${TARGET_DIR}/${BIN_NAME}" --version || true
+log "Installed to ${TARGET_PREFIX}/${BIN_NAME}"
+"${TARGET_PREFIX}/${BIN_NAME}" --version || true
 
 case ":${PATH:-}:" in
   *":${TARGET_DIR}:"*) ;;

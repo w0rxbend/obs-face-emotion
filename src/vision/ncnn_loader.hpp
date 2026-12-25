@@ -10,6 +10,7 @@
 
 #include "datareader.h"
 #include "net.h"
+#include "vision/embedded_models.hpp"
 #if NCNN_VULKAN
 #include "command.h"
 #include "gpu.h"
@@ -96,6 +97,27 @@ inline std::string format_ncnn_backend_label(const std::string& prefix, const nc
     return prefix + " (ncnn CPU " + std::to_string(net.opt.num_threads) + "T)";
 }
 
+// Validate a bounded EmbeddedModelData descriptor using explicit param_size (no strnlen):
+// - param_data must be non-null and 0 < param_size < kMaxNcnnParamMemBytes
+// - bin_data must be non-null, bin_size > 0, and 4-byte aligned (ncnn zero-copy weight reference)
+inline bool validate_ncnn_embedded_model(const EmbeddedModelData& model,
+                                         const char* label,
+                                         std::string& err) {
+    if (!model.param_data || !model.bin_data || model.bin_size == 0) {
+        err = std::string("Invalid embedded ") + label + " memory buffer";
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(model.bin_data) % 4) != 0) {
+        err = std::string("Embedded ") + label + " weight buffer must be 4-byte aligned";
+        return false;
+    }
+    if (model.param_size == 0 || model.param_size >= kMaxNcnnParamMemBytes) {
+        err = std::string("Embedded ") + label + " param buffer is empty or exceeds size limit";
+        return false;
+    }
+    return true;
+}
+
 // Validate memory buffer preconditions before passing to ncnn::DataReaderFromMemory:
 // - param_mem must be non-null, non-empty, and NUL-terminated within kMaxNcnnParamMemBytes
 // - bin_mem must be non-null, non-empty, and 4-byte aligned (ncnn zero-copy weight reference)
@@ -120,6 +142,47 @@ inline bool validate_ncnn_memory_buffers(const char* param_mem,
     }
     out_param_len = param_len;
     return true;
+}
+
+// Validate that an ncnn::Mat contains unpacked float32 elements (elemsize == 4, elempack == 1).
+inline bool is_unpacked_fp32_mat(const ncnn::Mat& m) {
+    return !m.empty() && m.elemsize == 4 && m.elempack == 1;
+}
+
+// Compute the exact logical element count (w * h) of a single-channel, depth-1, unpacked
+// float32 ncnn::Mat without alignment padding from Mat::total().
+// Returns 0 if the tensor is invalid or does not match c == 1, d == 1, w > 0, h > 0.
+inline size_t ncnn_flat_fp32_elements(const ncnn::Mat& m) {
+    if (!is_unpacked_fp32_mat(m) || m.c != 1 || m.d != 1 || m.w <= 0 || m.h <= 0) {
+        return 0;
+    }
+    const size_t uw = static_cast<size_t>(m.w);
+    const size_t uh = static_cast<size_t>(m.h);
+    if (uw > std::numeric_limits<size_t>::max() / uh) {
+        return 0;
+    }
+    return uw * uh;
+}
+
+// Pad an ncnn::Mat with a constant border value using a CPU ncnn::Option matching
+// net.opt.num_threads. Skips ncnn::copy_make_border when all borders are 0.
+inline ncnn::Mat ncnn_pad_constant(const ncnn::Mat& src,
+                                   int top, int bottom, int left, int right,
+                                   float value,
+                                   const ncnn::Net& net) {
+    if (src.empty()) {
+        return {};
+    }
+    if (top == 0 && bottom == 0 && left == 0 && right == 0) {
+        return src;
+    }
+    ncnn::Option cpu_opt;
+    cpu_opt.use_vulkan_compute = false;
+    cpu_opt.num_threads = clamp_ncnn_threads(net.opt.num_threads);
+    ncnn::Mat dst;
+    ncnn::copy_make_border(src, dst, top, bottom, left, right,
+                           ncnn::BORDER_CONSTANT, value, cpu_opt);
+    return dst;
 }
 
 inline bool load_ncnn_net_files(ncnn::Net& net,

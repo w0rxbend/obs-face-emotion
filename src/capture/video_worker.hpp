@@ -28,9 +28,12 @@ public:
     AsyncVideoWorker(const AsyncVideoWorker&) = delete;
     AsyncVideoWorker& operator=(const AsyncVideoWorker&) = delete;
 
+    static constexpr int kMaxFrameDim = 8192;
+
     bool start(ObsServer* server, int out_w, int out_h, int jpeg_quality) {
         stop();
-        if (!server || out_w <= 0 || out_h <= 0) {
+        if (!server || out_w <= 0 || out_h <= 0 ||
+            out_w > kMaxFrameDim || out_h > kMaxFrameDim) {
             server_ = nullptr;
             out_w_ = 0;
             out_h_ = 0;
@@ -61,7 +64,23 @@ public:
             has_pending_ = false;
             running_.store(true, std::memory_order_release);
         }
-        worker_ = std::thread(&AsyncVideoWorker::loop, this);
+        try {
+            worker_ = std::thread(&AsyncVideoWorker::loop, this);
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                running_.store(false, std::memory_order_release);
+                has_pending_ = false;
+                pending_rgb_.clear();
+                pending_w_ = 0;
+                pending_h_ = 0;
+            }
+            server_ = nullptr;
+            out_w_ = 0;
+            out_h_ = 0;
+            framed_rgb_.clear();
+            return false;
+        }
         return true;
     }
 
@@ -153,7 +172,6 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> encode_error_count_{0};
     std::chrono::steady_clock::time_point last_err_log_time_{};
-    std::thread worker_;
 
     std::mutex mu_;
     std::condition_variable cv_;
@@ -166,6 +184,7 @@ private:
 
     std::vector<uint8_t> framed_rgb_;
     JpegEncoder encoder_;
+    std::thread worker_;
 };
 
 } // namespace ofe

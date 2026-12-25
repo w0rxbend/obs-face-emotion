@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "vision/embedded_models.hpp"
+
 namespace ofe {
 
 struct HandPoint {
@@ -43,6 +45,11 @@ public:
               const std::string& hand_param, const std::string& hand_bin,
               bool use_vulkan, int cpu_threads, std::string& err);
 
+    // Load palm + hand landmark models from bounded embedded descriptors (no strnlen).
+    bool load_from_memory(const EmbeddedModelData& palm_model,
+                          const EmbeddedModelData& hand_model,
+                          bool use_vulkan, int cpu_threads, std::string& err);
+
     // Load palm + hand landmark models from in-memory buffers (e.g. embedded .rodata models).
     // Preconditions:
     // - palm_param_mem and hand_param_mem must be NUL-terminated plain ncnn param text.
@@ -61,6 +68,7 @@ public:
     std::string backend_label() const { return backend_label_; }
 
 private:
+    bool probe_inference();
     void warmup();
     struct Impl;
     std::unique_ptr<Impl> impl_;

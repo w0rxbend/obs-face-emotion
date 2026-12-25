@@ -442,6 +442,129 @@ int main() {
         CHECK(!cal.is_calibrating() && !cal.is_calibrated() && cal.sample_count() == 0);
     }
 
+    // 12. Hidden-state synchronization, upper-bound clamping, INT64_MAX saturation, and JSON escaping
+    {
+        // Hidden state synchronizes emotion_index/emotion/emoji with best_enabled or resets to Neutral/0.0f
+        TriggerConfig cfg_sync;
+        cfg_sync.threshold = 0.70f;
+        cfg_sync.hysteresis = 0.10f;
+        cfg_sync.smooth_alpha = 0.0f;
+        cfg_sync.hold_ms = 500;
+        EmotionTrigger trig_sync(cfg_sync);
+
+        // Initial below-threshold Sadness -> hidden, but emotion/emoji/index match Sadness (6)
+        EmotionPrediction mild_sad;
+        mild_sad.probs[6] = 0.45f; // Sadness
+        auto hs0 = trig_sync.update(mild_sad, box, 100);
+        CHECK(!hs0.visible);
+        CHECK(hs0.emotion_index == 6 && hs0.emotion == "Sadness" && hs0.emoji == "😢");
+        CHECK(std::abs(hs0.confidence - 0.45f) < 1e-5f);
+
+        // Trigger Happiness (4), then expire hold while Surprise (7) is best below-threshold
+        auto hs1 = trig_sync.update(happy, box, 200);
+        CHECK(hs1.visible && hs1.emotion_index == 4 && hs1.emotion == "Happiness");
+        EmotionPrediction mild_surp;
+        mild_surp.probs[7] = 0.42f; // Surprise
+        auto hs2 = trig_sync.update(mild_surp, box, 900); // > 200 + 500
+        CHECK(!hs2.visible);
+        CHECK(hs2.emotion_index == 7 && hs2.emotion == "Surprise" && hs2.emoji == "😲");
+        CHECK(std::abs(hs2.confidence - 0.42f) < 1e-5f);
+
+        // No enabled emotion with positive confidence (Neutral-only) -> resets to Neutral / 0.0f
+        auto hs3 = trig_sync.update(neutral, box, 1000);
+        CHECK(!hs3.visible);
+        CHECK(hs3.emotion_index == 5 && hs3.emotion == "Neutral" && hs3.emoji == "😐");
+        CHECK(hs3.confidence == 0.0f);
+
+        // update_no_face after expiry resets emotion/emoji/index to Neutral / 0.0f
+        auto hs4 = trig_sync.update(happy, box, 1200);
+        CHECK(hs4.visible && hs4.emotion == "Happiness");
+        auto hs5 = trig_sync.update_no_face(1900);
+        CHECK(!hs5.visible);
+        CHECK(hs5.emotion_index == 5 && hs5.emotion == "Neutral" && hs5.emoji == "😐" && hs5.confidence == 0.0f);
+
+        // Saturated int64 addition near INT64_MAX & hold_ms clamped <= 600000
+        TriggerConfig cfg_huge;
+        cfg_huge.threshold = 0.65f;
+        cfg_huge.hold_ms = std::numeric_limits<int64_t>::max();
+        cfg_huge.smooth_alpha = 0.0f;
+        EmotionTrigger trig_huge(cfg_huge);
+        const int64_t near_max = std::numeric_limits<int64_t>::max() - 10;
+        auto sh = trig_huge.update(happy, box, near_max);
+        CHECK(sh.visible && sh.emotion == "Happiness");
+        // Hysteresis branch near INT64_MAX also saturates without UB
+        EmotionPrediction mild_h;
+        mild_h.probs[4] = 0.60f;
+        auto sh2 = trig_huge.update(mild_h, box, near_max);
+        CHECK(sh2.visible);
+        auto sh3 = trig_huge.update_no_face(near_max);
+        CHECK(sh3.visible);
+
+        // NaN / Inf EmotionPrediction fed directly into EmotionTrigger::update (smooth_alpha == 0 and > 0)
+        {
+            const float kNaN = std::numeric_limits<float>::quiet_NaN();
+            const float kInf = std::numeric_limits<float>::infinity();
+            EmotionPrediction bad_pred{};
+            bad_pred.probs.fill(kNaN);
+            bad_pred.probs[4] = kInf;
+            bad_pred.probs[7] = -kInf;
+            bad_pred.has_va = true;
+            bad_pred.valence = kNaN;
+            bad_pred.arousal = kInf;
+
+            for (float alpha : {0.0f, 0.5f}) {
+                TriggerConfig ncfg;
+                ncfg.threshold = 0.70f;
+                ncfg.smooth_alpha = alpha;
+                EmotionTrigger nt(ncfg);
+                auto s_bad = nt.update(bad_pred, box, 1000);
+                CHECK(!s_bad.visible);
+                CHECK(std::isfinite(s_bad.confidence) && s_bad.confidence == 0.0f);
+                CHECK(std::isfinite(s_bad.valence) && s_bad.valence == 0.0f);
+                CHECK(std::isfinite(s_bad.arousal) && s_bad.arousal == 0.0f);
+                CHECK(s_bad.emotion_index == 5 && s_bad.emotion == "Neutral");
+
+                // Subsequent valid prediction recovers cleanly without NaN poisoning
+                auto s_rec = nt.update(happy, box, 1033);
+                CHECK(std::isfinite(s_rec.confidence) && std::isfinite(s_rec.valence) && std::isfinite(s_rec.arousal));
+                if (alpha == 0.0f) {
+                    CHECK(s_rec.visible && s_rec.emotion == "Happiness");
+                }
+            }
+        }
+
+        // All-disabled emotion mask never triggers and stays consistent on Neutral / 0.0f
+        {
+            TriggerConfig off_mask;
+            off_mask.enabled.fill(false);
+            off_mask.threshold = 0.50f;
+            off_mask.smooth_alpha = 0.0f;
+            EmotionTrigger t_off(off_mask);
+            auto s_off = t_off.update(happy, box, 1000);
+            CHECK(!s_off.visible);
+            CHECK(s_off.emotion_index == 5 && s_off.emotion == "Neutral" && s_off.emoji == "😐");
+            CHECK(s_off.confidence == 0.0f);
+        }
+
+        // NeutralCalibrator clamps duration_ms to [200, 60000]
+        NeutralCalibrator cal_cap(std::numeric_limits<int64_t>::max(), 2.5f);
+        cal_cap.start(1000);
+        for (int k = 0; k < 4; ++k) {
+            CHECK(!cal_cap.feed_sample(resting_angry, 1000 + k * 1000));
+        }
+        CHECK(!cal_cap.feed_sample(resting_angry, 60999)); // 59999ms < 60000ms
+        CHECK(cal_cap.feed_sample(resting_angry, 61000));  // 60000ms >= 60000ms -> completes!
+        CHECK(cal_cap.is_calibrated());
+
+        // emotion_state_to_json escapes quotes, backslashes, newlines, and control bytes
+        EmotionState esc_st{};
+        esc_st.emotion = "Bad\"Name\\Here\n\t\x05";
+        esc_st.emoji = "😄\r";
+        const std::string ej = emotion_state_to_json(esc_st);
+        CHECK(ej.find("\"emotion\":\"Bad\\\"Name\\\\Here\\n\\t\\u0005\"") != std::string::npos);
+        CHECK(ej.find("\"emoji\":\"😄\\r\"") != std::string::npos);
+    }
+
     std::cout << "All trigger & calibration tests passed!\n";
     return 0;
 }

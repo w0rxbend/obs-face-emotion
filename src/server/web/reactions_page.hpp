@@ -94,7 +94,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
 
   const TAU = Math.PI * 2;
   const rand = (a, b) => a + Math.random() * (b - a);
-  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const clamp = (v, lo, hi) => (typeof v !== "number" || Number.isNaN(v) ? lo : v < lo ? lo : v > hi ? hi : v);
   const lerp = (a, b, t) => a + (b - a) * t;
   const smoothstep = (e0, e1, x) => {
     const t = clamp((x - e0) / (e1 - e0), 0, 1);
@@ -2153,6 +2153,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   if (debugMode) {
     const PREVIEW = ["thumbs_up", "thumbs_down", "balloons", "confetti", "fireworks", "rain", "hearts", "lasers"];
     window.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key >= "1" && e.key <= "8") {
         triggerEffect(PREVIEW[Number(e.key) - 1], { x: 0.5, y: 0.5 });
       }

@@ -1,13 +1,14 @@
 #include "capture/jpeg_encoder.hpp"
 #include "capture/v4l2_camera.hpp"
 #include "capture/video_worker.hpp"
+#include "features/emotion_trigger.hpp"
 #include "server/obs_server.hpp"
+#include "test_http_helpers.hpp"
 #include "vision/emotion.hpp"
 #include "vision/face_detector.hpp"
 #include "vision/hand_detector.hpp"
 #include "vision/ncnn_loader.hpp"
 
-#include <arpa/inet.h>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -16,95 +17,60 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <netinet/in.h>
 #include <string>
-#include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
-
-namespace {
-
-int connect_local(int port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    timeval tv{};
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-std::string http_get(int port, const std::string& path) {
-    int fd = connect_local(port);
-    CHECK(fd >= 0);
-    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    CHECK(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
-    std::string resp;
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        resp.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-    return resp;
-}
-
-int start_test_server(ofe::ObsServer& srv, ofe::ServerConfig scfg, int start_port) {
-    std::string err;
-    for (int attempt = 0; attempt < 30; ++attempt) {
-        scfg.port = start_port + attempt;
-        if (srv.start(scfg, err)) {
-            return scfg.port;
-        }
-    }
-    CHECK(false && "Failed to bind test server");
-    return -1;
-}
-
-} // namespace
-
 int main() {
     using namespace ofe;
 
-    // 1. JpegEncoder bounds & error handling
+    // 1. JpegEncoder bounds, error preservation, and resize grow/shrink reuse
     {
         JpegEncoder enc;
         std::vector<uint8_t> out = {1, 2, 3};
+        const std::vector<uint8_t> sentinel = out;
         std::string err;
 
         CHECK(!enc.encode_rgb(nullptr, 64, 64, 85, out, err));
+        CHECK(out == sentinel);
         CHECK(!enc.encode_rgb(out.data(), 0, 64, 85, out, err));
+        CHECK(out == sentinel);
         CHECK(!enc.encode_rgb(out.data(), 64, -1, 85, out, err));
-        // Dimensions that overflow tjBufSize / int max
+        CHECK(out == sentinel);
+        // Dimensions that exceed 8192 ceiling or overflow tjBufSize / int max preserve `out`
         std::vector<uint8_t> tiny(16, 0);
+        CHECK(!enc.encode_rgb(tiny.data(), 8193, 64, 85, out, err));
+        CHECK(out == sentinel);
+        CHECK(!enc.encode_rgb(tiny.data(), 64, 8193, 85, out, err));
+        CHECK(out == sentinel);
         CHECK(!enc.encode_rgb(tiny.data(), 100000, 100000, 85, out, err));
+        CHECK(out == sentinel);
 
-        // Valid encode
-        std::vector<uint8_t> rgb(32 * 24 * 3, 128);
-        CHECK(enc.encode_rgb(rgb.data(), 32, 24, 80, out, err));
+        // Valid encode + resize grow & shrink buffer reuse + error preservation after valid encode
+        std::vector<uint8_t> rgb_small(32 * 24 * 3, 128);
+        CHECK(enc.encode_rgb(rgb_small.data(), 32, 24, 80, out, err));
         CHECK(out.size() > 100);
         CHECK(out[0] == 0xFF && out[1] == 0xD8);
         CHECK(out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
+        const size_t small_sz = out.size();
+
+        std::vector<uint8_t> rgb_large(320 * 240 * 3, 0);
+        for (size_t i = 0; i < rgb_large.size(); ++i) {
+            rgb_large[i] = static_cast<uint8_t>((i * 29) & 0xFF);
+        }
+        CHECK(enc.encode_rgb(rgb_large.data(), 320, 240, 90, out, err));
+        CHECK(out.size() > small_sz && out[0] == 0xFF && out[1] == 0xD8 &&
+              out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
+
+        CHECK(enc.encode_rgb(rgb_small.data(), 32, 24, 85, out, err));
+        CHECK(out.size() > 100 && out[0] == 0xFF && out[1] == 0xD8 &&
+              out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
+
+        const std::vector<uint8_t> saved_valid = out;
+        CHECK(!enc.encode_rgb(rgb_small.data(), 9000, 24, 85, out, err));
+        CHECK(out == saved_valid);
     }
 
     // 2. V4L2Camera open/close validation, decode_yuyv_frame stride/truncation, and load_jpeg_file safety
@@ -160,19 +126,60 @@ int main() {
             CHECK(frame.data[r1 + 2] == 40);
         }
 
-        // load_jpeg_file: roundtrip valid file & preserve `out` untouched on errors
+        // Odd-width YUYV (5x2 with compact stride=10 and padded stride=16) & saturated-chroma clamping
+        {
+            const int ow = 5, oh = 2;
+            for (size_t odd_stride : {size_t{10}, size_t{16}}) {
+                std::vector<uint8_t> odd_yuyv(oh * odd_stride, 0x55);
+                for (int y = 0; y < oh; ++y) {
+                    uint8_t* r = odd_yuyv.data() + static_cast<size_t>(y) * odd_stride;
+                    // Pair 0 (x=0,1): saturated chroma (Y=180, U=0, V=255 -> R overflows to 255, B underflows to 0)
+                    r[0] = 180; r[1] = 0; r[2] = 180; r[3] = 255;
+                    // Pair 1 (x=2,3): saturated chroma (Y=0, U=255, V=0 -> R underflows to 0, B rises > 200)
+                    r[4] = 0; r[5] = 255; r[6] = 0; r[7] = 0;
+                    // Trailing odd pixel (x=4): Y=180, U=128
+                    r[8] = 180; r[9] = 128;
+                }
+                FrameRGB odd_out;
+                CHECK(decode_yuyv_frame(odd_yuyv.data(), odd_yuyv.size(), ow, oh, odd_stride, odd_out));
+                CHECK(odd_out.width == ow && odd_out.height == oh);
+                CHECK(odd_out.data.size() == static_cast<size_t>(ow * oh * 3));
+                for (int y = 0; y < oh; ++y) {
+                    const uint8_t* row = odd_out.data.data() + static_cast<size_t>(y * ow * 3);
+                    // x=0: R clamped to 255, B clamped to 0
+                    CHECK(row[0] == 255 && row[2] == 0);
+                    // x=2: R clamped to 0, B saturated > 200
+                    CHECK(row[6] == 0 && row[8] > 200);
+                    // x=4 (odd trailing pixel): neutral Y=180, U=128 -> RGB=(180,180,180)
+                    CHECK(row[12] == 180 && row[13] == 180 && row[14] == 180);
+                }
+            }
+            // Extreme chroma corners (0,0,0) and (255,255,255)
+            std::vector<uint8_t> sat_yuyv = {
+                0, 0, 0, 0,
+                255, 255, 255, 255,
+            };
+            FrameRGB sat_out;
+            CHECK(decode_yuyv_frame(sat_yuyv.data(), sat_yuyv.size(), 4, 1, 8, sat_out));
+            CHECK(sat_out.data[0] == 0 && sat_out.data[2] == 0);
+            CHECK(sat_out.data[6] == 255 && sat_out.data[8] == 255);
+        }
+
+        // load_jpeg_file & decode_mjpeg_frame: roundtrip valid file, benign UVC warning,
+        // truncated/fatal rejection, non-regular file rejection, and preserve `out` untouched on errors
         const auto tmp_dir = std::filesystem::temp_directory_path();
         const auto valid_path = tmp_dir / ("smartcam_b03_valid_" + std::to_string(::getpid()) + ".jpg");
         const auto empty_path = tmp_dir / ("smartcam_b03_empty_" + std::to_string(::getpid()) + ".jpg");
         const auto bad_path = tmp_dir / ("smartcam_b03_bad_" + std::to_string(::getpid()) + ".jpg");
+        const auto fifo_path = tmp_dir / ("smartcam_b03_fifo_" + std::to_string(::getpid()) + ".jpg");
 
+        std::vector<uint8_t> valid_jpg;
         {
             JpegEncoder enc;
             std::vector<uint8_t> rgb(48 * 32 * 3, 210);
-            std::vector<uint8_t> jpg;
-            CHECK(enc.encode_rgb(rgb.data(), 48, 32, 95, jpg, err));
+            CHECK(enc.encode_rgb(rgb.data(), 48, 32, 95, valid_jpg, err));
             std::ofstream ofs(valid_path, std::ios::binary);
-            ofs.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+            ofs.write(reinterpret_cast<const char*>(valid_jpg.data()), static_cast<std::streamsize>(valid_jpg.size()));
         }
         {
             std::ofstream ofs(empty_path, std::ios::binary);
@@ -189,7 +196,63 @@ int main() {
         CHECK(loaded.data.size() == 48 * 32 * 3);
         CHECK(loaded.data[0] > 190 && loaded.data[1] > 190 && loaded.data[2] > 190);
 
-        // Failure paths must NOT mutate `loaded`
+        // decode_mjpeg_frame with null handle (creates temporary handle)
+        FrameRGB mjpeg_out;
+        CHECK(decode_mjpeg_frame(nullptr, valid_jpg.data(), valid_jpg.size(), 48, 32, mjpeg_out, err));
+        CHECK(mjpeg_out.width == 48 && mjpeg_out.height == 32);
+        CHECK(mjpeg_out.data.size() == 48 * 32 * 3);
+
+        // Benign UVC TJERR_WARNING (extraneous bytes injected right before EOI 0xFF 0xD9) succeeds
+        {
+            CHECK(valid_jpg.size() > 4);
+            std::vector<uint8_t> padded_jpg(valid_jpg.begin(), valid_jpg.end() - 2);
+            padded_jpg.push_back(0x11);
+            padded_jpg.push_back(0x22);
+            padded_jpg.push_back(0x33);
+            padded_jpg.push_back(0x44);
+            padded_jpg.push_back(0xFF);
+            padded_jpg.push_back(0xD9);
+            FrameRGB warn_out;
+            CHECK(decode_mjpeg_frame(nullptr, padded_jpg.data(), padded_jpg.size(), 48, 32, warn_out, err));
+            CHECK(warn_out.width == 48 && warn_out.height == 32);
+        }
+
+        // Truncated JPEG ("Premature end of JPEG file" warning) and corrupt TJERR_FATAL must fail cleanly without corrupting `out`
+        {
+            const size_t cut_len = valid_jpg.size() * 2 / 3;
+            std::vector<uint8_t> trunc_jpg(valid_jpg.begin(), valid_jpg.begin() + static_cast<std::ptrdiff_t>(cut_len));
+            const FrameRGB before = mjpeg_out;
+            CHECK(!decode_mjpeg_frame(nullptr, trunc_jpg.data(), trunc_jpg.size(), 48, 32, mjpeg_out, err));
+            CHECK(mjpeg_out.width == before.width && mjpeg_out.height == before.height);
+            CHECK(mjpeg_out.data == before.data);
+
+            // Corrupt non-JPEG header -> TJERR_FATAL
+            const std::vector<uint8_t> garbage = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+            CHECK(!decode_mjpeg_frame(nullptr, garbage.data(), garbage.size(), 48, 32, mjpeg_out, err));
+            CHECK(!err.empty());
+            CHECK(mjpeg_out.width == before.width && mjpeg_out.height == before.height);
+            CHECK(mjpeg_out.data == before.data);
+
+            // Valid SOI + corrupt SOF/Huffman structure -> TJERR_FATAL
+            std::vector<uint8_t> corrupt_sof = {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9};
+            CHECK(!decode_mjpeg_frame(nullptr, corrupt_sof.data(), corrupt_sof.size(), 48, 32, mjpeg_out, err));
+            CHECK(mjpeg_out.width == before.width && mjpeg_out.height == before.height);
+            CHECK(mjpeg_out.data == before.data);
+        }
+
+        // Dimension mismatch & invalid expected dims must fail cleanly without corrupting `out`
+        {
+            const FrameRGB before = mjpeg_out;
+            CHECK(!decode_mjpeg_frame(nullptr, valid_jpg.data(), valid_jpg.size(), 64, 32, mjpeg_out, err));
+            CHECK(!decode_mjpeg_frame(nullptr, valid_jpg.data(), valid_jpg.size(), -1, 32, mjpeg_out, err));
+            CHECK(!decode_mjpeg_frame(nullptr, valid_jpg.data(), valid_jpg.size(), 48, 0, mjpeg_out, err));
+            CHECK(!decode_mjpeg_frame(nullptr, nullptr, 16, 48, 32, mjpeg_out, err));
+            CHECK(!decode_mjpeg_frame(nullptr, valid_jpg.data(), 0, 48, 32, mjpeg_out, err));
+            CHECK(mjpeg_out.width == before.width && mjpeg_out.height == before.height);
+            CHECK(mjpeg_out.data == before.data);
+        }
+
+        // Failure paths (empty, corrupt, missing, directory, FIFO) must NOT mutate `loaded` or block
         const int orig_w = loaded.width;
         const int orig_h = loaded.height;
         const size_t orig_sz = loaded.data.size();
@@ -199,11 +262,18 @@ int main() {
         CHECK(loaded.width == orig_w && loaded.height == orig_h && loaded.data.size() == orig_sz);
         CHECK(!load_jpeg_file((tmp_dir / "does_not_exist_b03.jpg").string(), loaded, err));
         CHECK(loaded.width == orig_w && loaded.height == orig_h && loaded.data.size() == orig_sz);
+        CHECK(!load_jpeg_file(tmp_dir.string(), loaded, err));
+        CHECK(loaded.width == orig_w && loaded.height == orig_h && loaded.data.size() == orig_sz);
+        if (::mkfifo(fifo_path.c_str(), 0600) == 0) {
+            CHECK(!load_jpeg_file(fifo_path.string(), loaded, err));
+            CHECK(loaded.width == orig_w && loaded.height == orig_h && loaded.data.size() == orig_sz);
+        }
 
         std::error_code ec;
         std::filesystem::remove(valid_path, ec);
         std::filesystem::remove(empty_path, ec);
         std::filesystem::remove(bad_path, ec);
+        std::filesystem::remove(fifo_path, ec);
     }
 
     // 3. AsyncVideoWorker lifecycle, validation, undersized submit, and rapid stop/restart (no deadlock)
@@ -216,11 +286,13 @@ int main() {
         const int port = start_test_server(server, scfg, 18910);
 
         AsyncVideoWorker worker;
-        // Invalid start parameters rejected
+        // Invalid start parameters rejected (including > kMaxFrameDim = 8192)
         CHECK(!worker.start(nullptr, 64, 64, 80));
         CHECK(!worker.is_running());
         CHECK(!worker.start(&server, 0, 64, 80));
         CHECK(!worker.start(&server, 64, -1, 80));
+        CHECK(!worker.start(&server, AsyncVideoWorker::kMaxFrameDim + 1, 64, 80));
+        CHECK(!worker.start(&server, 64, AsyncVideoWorker::kMaxFrameDim + 1, 80));
         CHECK(!worker.is_running());
 
         // Submit while stopped is a safe no-op
@@ -238,7 +310,7 @@ int main() {
         // Wait briefly for snapshot to become available via HTTP
         bool got_snap = false;
         for (int i = 0; i < 40; ++i) {
-            const std::string resp = http_get(port, "/snapshot.jpg");
+            const std::string resp = http_request(port, "GET", "/snapshot.jpg");
             if (resp.find("200 OK") != std::string::npos &&
                 resp.find("Content-Type: image/jpeg") != std::string::npos) {
                 got_snap = true;
@@ -363,13 +435,15 @@ int main() {
             CHECK(fd.backend_label().find("ncnn CPU 2T") != std::string::npos);
             (void)fd.detect_rgb(rgb.data(), 64, 64);
 
-            // Failed reload must clear loaded_ state
+            // Failed reload must clear loaded_, backend_label_, and model_name_ state
+            CHECK(!fd.model_name().empty());
             CHECK(!fd.load(FaceModelKind::RetinaFace320,
                            (models_dir / "nonexistent.param").string(),
                            (models_dir / "nonexistent.bin").string(),
                            false, 2, err));
             CHECK(!fd.is_loaded());
             CHECK(fd.backend_label().empty());
+            CHECK(fd.model_name().empty());
             CHECK(fd.detect_rgb(rgb.data(), 64, 64).empty());
         }
 
@@ -411,6 +485,111 @@ int main() {
             CHECK(!hd.is_loaded());
             CHECK(hd.backend_label().empty());
             CHECK(hd.detect_rgb(rgb.data(), 64, 64).empty());
+        }
+
+        // 6. Real models/test.jpg end-to-end execution of SCRFD, RetinaFace, EmotionClassifier, and HandDetector
+        const auto test_jpg = models_dir / "test.jpg";
+        if (std::filesystem::exists(test_jpg)) {
+            FrameRGB photo;
+            CHECK(load_jpeg_file(test_jpg.string(), photo, err));
+            CHECK(photo.width > 64 && photo.height > 64);
+
+            std::vector<FaceBox> scrfd_faces;
+            if (std::filesystem::exists(models_dir / "scrfd_2.5g_kps.ncnn.param")) {
+                FaceDetector scrfd;
+                CHECK(scrfd.load(FaceModelKind::Scrfd2_5gKps,
+                                 (models_dir / "scrfd_2.5g_kps.ncnn.param").string(),
+                                 (models_dir / "scrfd_2.5g_kps.ncnn.bin").string(),
+                                 false, 2, err));
+                scrfd_faces = scrfd.detect_rgb(photo.data.data(), photo.width, photo.height, 0.45f);
+                CHECK(!scrfd_faces.empty());
+                for (const auto& f : scrfd_faces) {
+                    CHECK(std::isfinite(f.x1) && std::isfinite(f.y1) &&
+                          std::isfinite(f.x2) && std::isfinite(f.y2) &&
+                          f.x2 > f.x1 && f.y2 > f.y1);
+                    CHECK(f.x1 >= 0.0f && f.y1 >= 0.0f &&
+                          f.x2 <= static_cast<float>(photo.width) + 1e-2f &&
+                          f.y2 <= static_cast<float>(photo.height) + 1e-2f);
+                    CHECK(f.has_landmarks);
+                    for (const auto& lm : f.landmarks) {
+                        CHECK(std::isfinite(lm.x) && std::isfinite(lm.y));
+                    }
+                }
+            }
+
+            if (std::filesystem::exists(models_dir / "RetinaFace_mobile320.ncnn.param")) {
+                FaceDetector rf;
+                CHECK(rf.load(FaceModelKind::RetinaFace320,
+                              (models_dir / "RetinaFace_mobile320.ncnn.param").string(),
+                              (models_dir / "RetinaFace_mobile320.ncnn.bin").string(),
+                              false, 2, err));
+                const auto rf_faces = rf.detect_rgb(photo.data.data(), photo.width, photo.height, 0.45f);
+                CHECK(!rf_faces.empty());
+                for (const auto& f : rf_faces) {
+                    CHECK(std::isfinite(f.x1) && std::isfinite(f.y1) &&
+                          std::isfinite(f.x2) && std::isfinite(f.y2) &&
+                          f.x2 > f.x1 && f.y2 > f.y1);
+                }
+            }
+
+            if (!scrfd_faces.empty() &&
+                std::filesystem::exists(models_dir / "enet_b0_8_best_vgaf.ncnn.param") &&
+                std::filesystem::exists(models_dir / "mbf_va_mtl.ncnn.param")) {
+                int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+                compute_emotion_roi(scrfd_faces[0], true, photo.width, photo.height, rx1, ry1, rx2, ry2);
+                CHECK(rx1 >= 0 && ry1 >= 0 && rx2 > rx1 && ry2 > ry1 &&
+                      rx2 <= photo.width && ry2 <= photo.height);
+
+                EmotionClassifier emo_enet;
+                CHECK(emo_enet.load(EmotionModelKind::EnetB0BestVgaf,
+                                    (models_dir / "enet_b0_8_best_vgaf.ncnn.param").string(),
+                                    (models_dir / "enet_b0_8_best_vgaf.ncnn.bin").string(),
+                                    false, 2, err));
+                const auto pe = emo_enet.predict_roi_rgb(photo.data.data(), photo.width, photo.height,
+                                                         rx1, ry1, rx2, ry2);
+                CHECK(pe.top_index >= 0 && pe.top_index < kNumEmotions);
+                CHECK(std::isfinite(pe.top_confidence) && pe.top_confidence > 0.0f && pe.top_confidence <= 1.01f);
+
+                EmotionClassifier emo_mbf;
+                CHECK(emo_mbf.load(EmotionModelKind::MbfVaMtl,
+                                   (models_dir / "mbf_va_mtl.ncnn.param").string(),
+                                   (models_dir / "mbf_va_mtl.ncnn.bin").string(),
+                                   false, 2, err));
+                const auto pm = emo_mbf.predict_roi_rgb(photo.data.data(), photo.width, photo.height,
+                                                        rx1, ry1, rx2, ry2);
+                CHECK(pm.top_index >= 0 && pm.top_index < kNumEmotions && pm.has_va);
+                CHECK(std::isfinite(pm.top_confidence) && std::isfinite(pm.valence) && std::isfinite(pm.arousal));
+            }
+
+            if (std::filesystem::exists(models_dir / "palm_full.ncnn.param") &&
+                std::filesystem::exists(models_dir / "hand_full.ncnn.param")) {
+                HandDetector hd_real;
+                CHECK(hd_real.load((models_dir / "palm_full.ncnn.param").string(),
+                                   (models_dir / "palm_full.ncnn.bin").string(),
+                                   (models_dir / "hand_full.ncnn.param").string(),
+                                   (models_dir / "hand_full.ncnn.bin").string(),
+                                   false, 2, err));
+                // Normal threshold + palm_thres = 0.0f (exercises full palm->warp->hand_net path on real photo)
+                (void)hd_real.detect_rgb(photo.data.data(), photo.width, photo.height, 0.50f, 2);
+                const auto forced_hands = hd_real.detect_rgb(photo.data.data(), photo.width, photo.height, 0.0f, 2);
+                for (const auto& h : forced_hands) {
+                    CHECK(std::isfinite(h.cx) && std::isfinite(h.cy) && std::isfinite(h.size));
+                    for (const auto& p : h.points) {
+                        CHECK(std::isfinite(p.x) && std::isfinite(p.y));
+                    }
+                }
+                // 1x1, 2x2, and NaN/Inf threshold edge cases under ASan+UBSan
+                std::vector<uint8_t> one_px(3, 128);
+                std::vector<uint8_t> two_px(2 * 2 * 3, 200);
+                (void)hd_real.detect_rgb(one_px.data(), 1, 1, 0.0f, 2);
+                (void)hd_real.detect_rgb(two_px.data(), 2, 2, 0.0f, 2);
+                CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height,
+                                         std::numeric_limits<float>::quiet_NaN(), 2)
+                          .empty());
+                CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height,
+                                         std::numeric_limits<float>::infinity(), 2)
+                          .empty());
+            }
         }
     }
 

@@ -39,10 +39,27 @@ void EmotionClassifier::prepare_metadata(EmotionModelKind kind) {
     }
 }
 
+bool EmotionClassifier::probe_inference() {
+    ncnn::Mat in(input_size_, input_size_, 3);
+    if (in.empty()) return false;
+    in.fill(0.0f);
+
+    ncnn::Mat out;
+    const NcnnOutputSlot slot{"out0", &out, true};
+    if (!extract_ncnn_outputs(impl_->net, "in0", in, &slot, 1)) {
+        return false;
+    }
+    return ncnn_flat_fp32_elements(out) >= static_cast<size_t>(kNumEmotions);
+}
+
 void EmotionClassifier::warmup() {
-    std::vector<uint8_t> dummy(static_cast<size_t>(input_size_) * static_cast<size_t>(input_size_) * 3, 0);
-    for (int i = 0; i < 3; ++i) {
-        predict_roi_rgb(dummy.data(), input_size_, input_size_, 0, 0, input_size_, input_size_);
+    // probe_inference() already ran one pass inside load_ncnn_with_fallback().
+    // Extra warmup passes are only needed when Vulkan compute is active to settle pipelines.
+    if (!impl_->net.opt.use_vulkan_compute) {
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        (void)probe_inference();
     }
 }
 
@@ -50,6 +67,7 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
                              const std::string& bin_path, bool use_vulkan,
                              int cpu_threads, std::string& err) {
     loaded_ = false;
+    model_name_.clear();
     backend_label_.clear();
     prepare_metadata(kind);
 
@@ -57,13 +75,65 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
         use_vulkan, cpu_threads,
         [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
             apply_ncnn_options(impl_->net, cfg);
-            return load_ncnn_net_files(impl_->net, param_path, bin_path, "emotion", attempt_err);
+            if (!load_ncnn_net_files(impl_->net, param_path, bin_path, "emotion", attempt_err)) {
+                return false;
+            }
+            if (!probe_inference()) {
+                attempt_err = "Emotion classifier inference probe failed for " + model_name_;
+                return false;
+            }
+            return true;
         },
         [&]() { impl_->net.clear(); },
         err);
 
     if (!ok) {
         loaded_ = false;
+        model_name_.clear();
+        backend_label_.clear();
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
+    warmup();
+    return true;
+}
+
+bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const EmbeddedModelData& model,
+                                         bool use_vulkan, int cpu_threads, std::string& err) {
+    loaded_ = false;
+    model_name_.clear();
+    backend_label_.clear();
+    prepare_metadata(kind);
+
+    if (!validate_ncnn_embedded_model(model, "emotion", err)) {
+        impl_->net.clear();
+        model_name_.clear();
+        return false;
+    }
+
+    const bool ok = load_ncnn_with_fallback(
+        use_vulkan, cpu_threads,
+        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
+            apply_ncnn_options(impl_->net, cfg);
+            if (!load_ncnn_net_memory(impl_->net,
+                                      reinterpret_cast<const char*>(model.param_data), model.param_size,
+                                      model.bin_data, model.bin_size, model_name_.c_str(), attempt_err)) {
+                return false;
+            }
+            if (!probe_inference()) {
+                attempt_err = "Emotion classifier inference probe failed for " + model_name_;
+                return false;
+            }
+            return true;
+        },
+        [&]() { impl_->net.clear(); },
+        err);
+
+    if (!ok) {
+        loaded_ = false;
+        model_name_.clear();
         backend_label_.clear();
         return false;
     }
@@ -78,8 +148,8 @@ bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const char* para
                                          const unsigned char* bin_mem, size_t bin_size,
                                          bool use_vulkan, int cpu_threads, std::string& err) {
     loaded_ = false;
+    model_name_.clear();
     backend_label_.clear();
-    prepare_metadata(kind);
 
     size_t param_len = 0;
     if (!validate_ncnn_memory_buffers(param_mem, bin_mem, bin_size, param_len, "emotion", err)) {
@@ -87,26 +157,14 @@ bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const char* para
         return false;
     }
 
-    const bool ok = load_ncnn_with_fallback(
-        use_vulkan, cpu_threads,
-        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-            apply_ncnn_options(impl_->net, cfg);
-            return load_ncnn_net_memory(impl_->net, param_mem, param_len,
-                                        bin_mem, bin_size, model_name_.c_str(), attempt_err);
-        },
-        [&]() { impl_->net.clear(); },
-        err);
-
-    if (!ok) {
-        loaded_ = false;
-        backend_label_.clear();
-        return false;
-    }
-
-    loaded_ = true;
-    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
-    warmup();
-    return true;
+    const EmbeddedModelData model{
+        nullptr,
+        reinterpret_cast<const unsigned char*>(param_mem),
+        param_len,
+        bin_mem,
+        bin_size,
+    };
+    return load_from_memory(kind, model, use_vulkan, cpu_threads, err);
 }
 
 EmotionPrediction EmotionClassifier::predict_roi_rgb(const uint8_t* rgb, int frame_w, int frame_h,
@@ -132,17 +190,14 @@ EmotionPrediction EmotionClassifier::predict_roi_rgb(const uint8_t* rgb, int fra
     }
     in.substract_mean_normalize(impl_->mean, impl_->norm);
 
-    ncnn::Extractor ex = impl_->net.create_extractor();
-    if (ex.input("in0", in) != 0) {
-        return pred;
-    }
     ncnn::Mat out;
-    if (ex.extract("out0", out) != 0) {
+    const NcnnOutputSlot slot{"out0", &out, true};
+    if (!extract_ncnn_outputs(impl_->net, "in0", in, &slot, 1)) {
         return pred;
     }
 
-    if (out.empty() || out.c != 1 || out.elemsize != 4 ||
-        out.total() < static_cast<size_t>(kNumEmotions)) {
+    const size_t out_elems = ncnn_flat_fp32_elements(out);
+    if (out_elems < static_cast<size_t>(kNumEmotions)) {
         return pred;
     }
 
@@ -177,7 +232,7 @@ EmotionPrediction EmotionClassifier::predict_roi_rgb(const uint8_t* rgb, int fra
     pred.top_index = best;
     pred.top_confidence = pred.probs[best];
 
-    if (kind_ == EmotionModelKind::MbfVaMtl && out.total() >= 10) {
+    if (kind_ == EmotionModelKind::MbfVaMtl && out_elems >= 10) {
         if (std::isfinite(raw[8]) && std::isfinite(raw[9])) {
             pred.has_va = true;
             pred.valence = std::clamp(raw[8], -1.0f, 1.0f);

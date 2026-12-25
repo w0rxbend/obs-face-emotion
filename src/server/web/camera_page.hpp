@@ -119,6 +119,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     return Number.isFinite(v) ? v : fallback;
   }
   function clamp(v, lo, hi) {
+    if (typeof v !== "number" || Number.isNaN(v)) return lo;
     return v < lo ? lo : v > hi ? hi : v;
   }
 
@@ -280,40 +281,71 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   let streamTimer = null;
   let streamDelayMs = 500;
   let streamActive = false;
+  let streamGen = 0;
+  let expectedSrc = "";
 
   function stopStream() {
+    streamGen += 1;
+    expectedSrc = "";
     if (streamTimer !== null) {
       clearTimeout(streamTimer);
       streamTimer = null;
     }
     streamActive = false;
+    cam.onload = null;
+    cam.onerror = null;
+    cam.onabort = null;
+    cam.onstalled = null;
+    cam.src = "";
     cam.removeAttribute("src");
   }
 
-  function startStream() {
-    if (destroyed || document.hidden || streamActive) return;
-    if (streamTimer !== null) {
-      clearTimeout(streamTimer);
-      streamTimer = null;
-    }
-    streamActive = true;
-    cam.src = "/video?t=" + Date.now();
-  }
-
-  cam.addEventListener("load", () => {
-    streamDelayMs = 500;
-  });
-
-  cam.addEventListener("error", () => {
-    if (destroyed || document.hidden) return;
+  function scheduleStreamRetry(myGen) {
+    if (destroyed || document.hidden || myGen !== streamGen || cam.getAttribute("src") !== expectedSrc) return;
     streamActive = false;
     const delay = streamDelayMs;
     streamDelayMs = Math.min(3000, streamDelayMs * 2);
     if (streamTimer === null) {
       streamTimer = setTimeout(() => {
         streamTimer = null;
+        if (myGen !== streamGen || destroyed || document.hidden) return;
         startStream();
       }, delay);
+    }
+  }
+
+  function startStream(forceRestart = false) {
+    if (destroyed || document.hidden) return;
+    if (streamActive && !forceRestart) return;
+    if (forceRestart) {
+      stopStream();
+    } else if (streamTimer !== null) {
+      clearTimeout(streamTimer);
+      streamTimer = null;
+    }
+    streamGen += 1;
+    const myGen = streamGen;
+    const nextSrc = "/video?t=" + Date.now() + "-" + myGen;
+    expectedSrc = nextSrc;
+    streamActive = true;
+    cam.onload = () => {
+      if (destroyed || document.hidden || myGen !== streamGen || cam.getAttribute("src") !== expectedSrc) return;
+      streamDelayMs = 500;
+    };
+    const onStreamFail = () => scheduleStreamRetry(myGen);
+    cam.onerror = onStreamFail;
+    cam.onabort = onStreamFail;
+    cam.onstalled = onStreamFail;
+    cam.src = nextSrc;
+  }
+
+  window.addEventListener("online", () => {
+    if (destroyed || document.hidden) return;
+    streamDelayMs = 500;
+    startStream(true);
+    if (needsFramingSse() && !es) {
+      sseDelayMs = 500;
+      connectSse();
     }
   });
 
@@ -659,6 +691,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   let connGen = 0;
   let sseRetryTimer = null;
   let sseDelayMs = 500;
+  let sseHadError = false;
 
   function needsFramingSse() {
     return debugMode || (isDynamicShape(shape) && motionEnabled);
@@ -766,6 +799,11 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     src.onopen = () => {
       if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       sseDelayMs = 500;
+      if (sseHadError) {
+        sseHadError = false;
+        streamDelayMs = 500;
+        startStream(true);
+      }
     };
     src.onmessage = (ev) => {
       if (myGen !== connGen || destroyed || es !== src) return;
@@ -775,6 +813,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
       es = null;
+      sseHadError = true;
       resetMotionInput();
       if (sseRetryTimer !== null) {
         clearTimeout(sseRetryTimer);
@@ -788,11 +827,14 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      sseHadError = false;
       stopStream();
       stopDynamicMask();
       particles.length = 0;
       disconnectSse();
     } else {
+      streamDelayMs = 500;
+      sseDelayMs = 500;
       startStream();
       startDynamicMask();
       connectSse();
@@ -803,6 +845,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   window.addEventListener("beforeunload", () => { destroyed = true; stopStream(); stopDynamicMask(); disconnectSse(); });
 
   window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "r" || e.key === "R") {
       fetch("/api/framing/reset", { method: "POST" }).catch(() => {});
     } else if (e.key === "m" || e.key === "M") {
@@ -814,7 +857,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       applyStaticShapeStyles();
       if (isDynamicShape(shape)) {
         startDynamicMask();
-        connectSse();
+        if (!es && sseRetryTimer === null) connectSse();
       } else {
         stopDynamicMask();
         if (!needsFramingSse()) disconnectSse();

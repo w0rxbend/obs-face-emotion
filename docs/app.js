@@ -3,26 +3,40 @@
   // 1. Copy-to-Clipboard Helpers
   // ---------------------------------------------------------------------------
   async function copyText(text, btn) {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
+    let ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) {
       const ta = document.createElement("textarea");
       ta.value = text;
+      ta.setAttribute("readonly", "");
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
+      try {
+        ta.select();
+        ok = typeof document.execCommand === "function" && document.execCommand("copy") === true;
+      } catch {
+        ok = false;
+      } finally {
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
+      }
     }
     if (!btn) return;
     const prev = btn.dataset.prevText || btn.textContent;
     btn.dataset.prevText = prev;
-    btn.classList.add("copied");
-    btn.textContent = "Copied!";
+    btn.classList.toggle("copied", ok);
+    btn.classList.toggle("copy-failed", !ok);
+    btn.textContent = ok ? "Copied!" : "Copy failed";
     clearTimeout(btn._copyTimer);
     btn._copyTimer = setTimeout(() => {
-      btn.classList.remove("copied");
+      btn.classList.remove("copied", "copy-failed");
       btn.textContent = prev;
     }, 1600);
   }
@@ -81,6 +95,7 @@
       }
     } else {
       stopMaskDemoLoop();
+      releaseMaskRingBuf();
       if (document.hidden) maskParticles.length = 0;
     }
   }
@@ -222,10 +237,21 @@
   // ---------------------------------------------------------------------------
   const sensorCanvas = document.getElementById("gimbal-sensor");
   const outputCanvas = document.getElementById("gimbal-output");
-  const gimbalStats = document.getElementById("gimbal-stats");
   const faceDistSlider = document.getElementById("gimbal-size");
   const shapeBtns = document.querySelectorAll("[data-gimbal-shape]");
   const recenterBtn = document.getElementById("gimbal-recenter");
+
+  function getStatTextNode(id) {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    if (!el.firstChild || el.firstChild.nodeType !== Node.TEXT_NODE) {
+      el.textContent = el.textContent || "";
+    }
+    return el.firstChild;
+  }
+  const gimbalZoomNode = getStatTextNode("gimbal-stat-zoom");
+  const gimbalCropNode = getStatTextNode("gimbal-stat-crop");
+  const gimbalAnchorNode = getStatTextNode("gimbal-stat-anchor");
 
   let gimbalShape = "rect";
   let gimbalRaf = null;
@@ -257,6 +283,7 @@
   }
 
   function clampVal(v, lo, hi) {
+    if (typeof v !== "number" || Number.isNaN(v)) return lo;
     return v < lo ? lo : v > hi ? hi : v;
   }
 
@@ -291,8 +318,9 @@
   if (sensorCanvas) {
     const updateFromEvent = (e) => {
       const r = sensorCanvas.getBoundingClientRect();
-      const nx = clampVal((e.clientX - r.left) / r.width, 0.14, 0.86);
-      const ny = clampVal((e.clientY - r.top) / r.height, 0.18, 0.82);
+      if (r.width <= 0 || r.height <= 0) return;
+      const nx = clampVal((e.clientX - r.left) / Math.max(1, r.width), 0.14, 0.86);
+      const ny = clampVal((e.clientY - r.top) / Math.max(1, r.height), 0.18, 0.82);
       sim.faceX = nx;
       sim.faceY = ny;
       sim.pointerInside = true;
@@ -392,23 +420,34 @@
     const desiredCx = sim.faceX;
     const desiredCy = sim.faceY + (0.5 - 0.42) * targetCropH;
 
-    // Soft deadzone check matching AutoFramer behavior
-    const dx = desiredCx - sim.cx;
-    const dy = desiredCy - sim.cy;
-    const dist = Math.hypot(dx, dy);
-    const dz = 0.045 * (baseW / sim.zoom);
-    let targetCx = sim.cx;
-    let targetCy = sim.cy;
-    if (sim.deadzoneUnlocked || dist > dz) {
-      const pull = sim.deadzoneUnlocked ? 1.0 : (dist - dz) / dist;
-      targetCx = sim.cx + dx * pull;
-      targetCy = sim.cy + dy * pull;
-      if (dist < 0.008) sim.deadzoneUnlocked = false;
-    }
+    let dz = 0.045 * (baseW / sim.zoom);
+    if (singleShot || reducedMotion) {
+      sim.cx = desiredCx;
+      sim.cy = desiredCy;
+      sim.zoom = desiredZoom;
+      sim.vx = 0;
+      sim.vy = 0;
+      sim.vz = 0;
+      sim.deadzoneUnlocked = false;
+      dz = 0.045 * (baseW / sim.zoom);
+    } else {
+      // Soft deadzone check matching AutoFramer behavior
+      const dx = desiredCx - sim.cx;
+      const dy = desiredCy - sim.cy;
+      const dist = Math.hypot(dx, dy);
+      let targetCx = sim.cx;
+      let targetCy = sim.cy;
+      if (sim.deadzoneUnlocked || dist > dz) {
+        const pull = sim.deadzoneUnlocked ? 1.0 : (dist - dz) / dist;
+        targetCx = sim.cx + dx * pull;
+        targetCy = sim.cy + dy * pull;
+        if (dist < 0.008) sim.deadzoneUnlocked = false;
+      }
 
-    [sim.cx, sim.vx] = stepCriticallyDamped(sim.cx, sim.vx, targetCx, 0.45, dt);
-    [sim.cy, sim.vy] = stepCriticallyDamped(sim.cy, sim.vy, targetCy, 0.45, dt);
-    [sim.zoom, sim.vz] = stepCriticallyDamped(sim.zoom, sim.vz, desiredZoom, 0.45 * 2.2, dt);
+      [sim.cx, sim.vx] = stepCriticallyDamped(sim.cx, sim.vx, targetCx, 0.45, dt);
+      [sim.cy, sim.vy] = stepCriticallyDamped(sim.cy, sim.vy, targetCy, 0.45, dt);
+      [sim.zoom, sim.vz] = stepCriticallyDamped(sim.zoom, sim.vz, desiredZoom, 0.45 * 2.2, dt);
+    }
 
     const cropW = baseW / sim.zoom;
     const cropH = baseH / sim.zoom;
@@ -575,12 +614,17 @@
       }
     }
 
-    if (gimbalStats) {
-      gimbalStats.innerHTML =
-        `<div>Zoom: <strong>${sim.zoom.toFixed(2)}×</strong></div>` +
-        `<div>Crop: <strong>${Math.round(cropW * 1280)}×${Math.round(cropH * 720)}</strong></div>` +
-        `<div>Anchor: <strong>(${cx.toFixed(2)}, ${cy.toFixed(2)})</strong></div>` +
-        `<div>Spring: <strong>Crit. Damped</strong></div>`;
+    if (gimbalZoomNode) {
+      const zoomTxt = `${sim.zoom.toFixed(2)}×`;
+      if (gimbalZoomNode.nodeValue !== zoomTxt) gimbalZoomNode.nodeValue = zoomTxt;
+    }
+    if (gimbalCropNode) {
+      const cropTxt = `${Math.round(cropW * 1280)}×${Math.round(cropH * 720)}`;
+      if (gimbalCropNode.nodeValue !== cropTxt) gimbalCropNode.nodeValue = cropTxt;
+    }
+    if (gimbalAnchorNode) {
+      const anchorTxt = `(${cx.toFixed(2)}, ${cy.toFixed(2)})`;
+      if (gimbalAnchorNode.nodeValue !== anchorTxt) gimbalAnchorNode.nodeValue = anchorTxt;
     }
 
     if (!singleShot && gimbalActive && !document.hidden && !reducedMotion) {
@@ -626,6 +670,27 @@
     return `rgba(${c[0]},${c[1]},${c[2]},${clampVal(a, 0, 1).toFixed(3)})`;
   }
 
+  const maskParticleGlowCache = new Map();
+  function getMaskParticleGlowSprite(key) {
+    let spr = maskParticleGlowCache.get(key);
+    if (spr) return spr;
+    const pal = MASK_PALETTES[key] || MASK_PALETTES.fire;
+    const s = 64;
+    const half = s * 0.5;
+    const c = document.createElement("canvas");
+    c.width = s;
+    c.height = s;
+    const g = c.getContext("2d");
+    const grad = g.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, mRgba(pal.core, 1.0));
+    grad.addColorStop(0.5, mRgba(pal.inner, 0.65));
+    grad.addColorStop(1.0, mRgba(pal.outer, 0.0));
+    g.fillStyle = grad;
+    g.fillRect(0, 0, s, s);
+    maskParticleGlowCache.set(key, c);
+    return c;
+  }
+
   let maskStyle = "fireball";
   let maskView = "camera";
   let maskPalette = "fire";
@@ -648,6 +713,13 @@
   maskRingBuf.height = 0;
   const maskRingCtx = maskRingBuf.getContext("2d");
 
+  function releaseMaskRingBuf() {
+    if (maskRingBuf.width !== 0 || maskRingBuf.height !== 0) {
+      maskRingBuf.width = 0;
+      maskRingBuf.height = 0;
+    }
+  }
+
   function resizeMaskCanvas() {
     if (!maskCanvas) return false;
     const rect = maskCanvas.getBoundingClientRect();
@@ -662,8 +734,8 @@
       maskCanvas.width = targetW;
       maskCanvas.height = targetH;
     }
-    const ringW = maskView === "ring" ? targetW : 0;
-    const ringH = maskView === "ring" ? targetH : 0;
+    const ringW = (maskDemoActive && maskView === "ring") ? targetW : 0;
+    const ringH = (maskDemoActive && maskView === "ring") ? targetH : 0;
     if (maskRingBuf.width !== ringW || maskRingBuf.height !== ringH) {
       maskRingBuf.width = ringW;
       maskRingBuf.height = ringH;
@@ -671,12 +743,20 @@
     return true;
   }
 
-  window.addEventListener("resize", () => {
+  const onMaskResize = () => {
     if (maskDemoActive) {
-      resizeMaskCanvas();
-      if (reducedMotion) renderMaskDemo(performance.now(), true);
+      if (resizeMaskCanvas() && reducedMotion) {
+        renderMaskDemo(performance.now(), true);
+      }
     }
-  });
+  };
+  window.addEventListener("resize", onMaskResize);
+
+  let maskRo = null;
+  if (maskCanvas && typeof ResizeObserver !== "undefined") {
+    maskRo = new ResizeObserver(onMaskResize);
+    maskRo.observe(maskCanvas);
+  }
 
   maskStyleBtns.forEach((b) => b.addEventListener("click", () => {
     if (maskStyle !== b.dataset.maskStyle) {
@@ -722,6 +802,7 @@
   if (maskCanvas) {
     const onPtr = (e) => {
       const r = maskCanvas.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
       const nx = clampVal((e.clientX - r.left) / Math.max(1, r.width), 0, 1);
       const ny = clampVal((e.clientY - r.top) / Math.max(1, r.height), 0, 1);
       const now = performance.now();
@@ -748,6 +829,19 @@
       mp.rawVx = 0;
       mp.rawVy = 0;
       mp.rawE = 0;
+      if (reducedMotion) {
+        mp.vx = 0;
+        mp.vy = 0;
+        mp.energy = 0;
+        mp.surge = 0;
+        mp.sloshX = 0;
+        mp.sloshY = 0;
+        mp.sloshVx = 0;
+        mp.sloshVy = 0;
+        mp.faceX = 0.5;
+        mp.faceY = 0.5;
+        if (maskDemoActive) renderMaskDemo(performance.now(), true);
+      }
     });
   }
 
@@ -761,8 +855,7 @@
   }
 
   function renderMaskDemo(now, singleShot = false) {
-    if (!maskCanvas) return;
-    if (!resizeMaskCanvas()) {
+    if (!maskCanvas || maskCanvas.width <= 0 || maskCanvas.height <= 0) {
       maskRaf = null;
       return;
     }
@@ -923,6 +1016,7 @@
       }
       if (maskParticles.length === 0) return;
 
+      const glowSprite = whiteOnly ? null : getMaskParticleGlowSprite(maskPalette);
       c.save();
       if (!whiteOnly) c.globalCompositeOperation = "lighter";
       for (let i = maskParticles.length - 1; i >= 0; i--) {
@@ -943,6 +1037,7 @@
           c.arc(pt.x, pt.y, rd, 0, Math.PI * 2);
           c.fill();
         } else {
+          c.globalAlpha = 1.0;
           c.strokeStyle = mRgba(k < 0.35 ? pal.core : (k < 0.7 ? pal.inner : pal.mid), al * 0.9);
           c.lineWidth = rd * 0.95;
           c.lineCap = "round";
@@ -950,14 +1045,9 @@
           c.moveTo(pt.x - pt.vx * 0.032, pt.y - pt.vy * 0.032);
           c.lineTo(pt.x, pt.y);
           c.stroke();
-          const g = c.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, rd * 2.2);
-          g.addColorStop(0, mRgba(pal.core, al));
-          g.addColorStop(0.5, mRgba(pal.inner, al * 0.65));
-          g.addColorStop(1, mRgba(pal.outer, 0));
-          c.fillStyle = g;
-          c.beginPath();
-          c.arc(pt.x, pt.y, rd * 2.2, 0, Math.PI * 2);
-          c.fill();
+          const gr = rd * 2.2;
+          c.globalAlpha = al;
+          c.drawImage(glowSprite, pt.x - gr, pt.y - gr, gr * 2, gr * 2);
         }
       }
       c.restore();
@@ -971,6 +1061,10 @@
       drawParticles(mc, true, maskStyle !== "fluid" || act > 0.25);
       mc.restore();
     } else if (maskView === "ring") {
+      if (maskRingBuf.width !== mw || maskRingBuf.height !== mh) {
+        maskRingBuf.width = mw;
+        maskRingBuf.height = mh;
+      }
       maskRingCtx.clearRect(0, 0, mw, mh);
       const bg = maskRingCtx.createRadialGradient(cx, cy, r0 * 0.78, cx, cy, r0 * (1.45 + 0.25 * act));
       bg.addColorStop(0, mRgba(pal.inner, 0));
@@ -1087,8 +1181,9 @@
 
   document.addEventListener("visibilitychange", syncPlaygroundLoops);
 
+  let onReducedMotionChange = null;
   if (reducedMotionQuery) {
-    const onReducedMotionChange = (e) => {
+    onReducedMotionChange = (e) => {
       reducedMotion = e.matches;
       syncPlaygroundLoops();
     };
@@ -1099,16 +1194,40 @@
     }
   }
 
+  let io = null;
   const playgroundShell = document.querySelector(".playground-shell");
   if (playgroundShell && typeof IntersectionObserver !== "undefined") {
-    const io = new IntersectionObserver((entries) => {
-      const entry = entries[0];
+    io = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
       if (!entry) return;
       playgroundVisible = entry.isIntersecting;
       syncPlaygroundLoops();
     }, { threshold: 0.01 });
     io.observe(playgroundShell);
   }
+
+  let tornDown = false;
+  function teardownPlayground() {
+    if (tornDown) return;
+    tornDown = true;
+    stopGimbalLoop();
+    stopMaskDemoLoop();
+    maskParticles.length = 0;
+    releaseMaskRingBuf();
+    if (vfxEngine) vfxEngine.destroy();
+    if (io) { io.disconnect(); io = null; }
+    if (maskRo) { maskRo.disconnect(); maskRo = null; }
+    window.removeEventListener("resize", onMaskResize);
+    document.removeEventListener("visibilitychange", syncPlaygroundLoops);
+    if (reducedMotionQuery && onReducedMotionChange) {
+      if (typeof reducedMotionQuery.removeEventListener === "function") {
+        reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
+      } else if (typeof reducedMotionQuery.removeListener === "function") {
+        reducedMotionQuery.removeListener(onReducedMotionChange);
+      }
+    }
+  }
+  window.addEventListener("pagehide", teardownPlayground);
 
   // ---------------------------------------------------------------------------
   // 6. Interactive OBS Browser Source URL Builder

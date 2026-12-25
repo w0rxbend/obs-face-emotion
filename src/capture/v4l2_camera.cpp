@@ -1,16 +1,18 @@
 #include "v4l2_camera.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <string_view>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <turbojpeg.h>
 #include <unistd.h>
 
@@ -19,7 +21,22 @@ namespace ofe {
 namespace {
 
 constexpr int kMaxImageDim = 8192;
-constexpr std::streamoff kMaxJpegFileBytes = 64 * 1024 * 1024; // 64 MiB
+constexpr off_t kMaxJpegFileBytes = 64 * 1024 * 1024; // 64 MiB
+constexpr uint32_t kMaxV4L2Buffers = 32;
+constexpr int kMinFps = 1;
+constexpr int kMaxFps = 1000;
+
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f) : fd(f) {}
+    ~FdGuard() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+};
 
 struct TjDecompressGuard {
     tjhandle handle = nullptr;
@@ -32,6 +49,36 @@ struct TjDecompressGuard {
     TjDecompressGuard(const TjDecompressGuard&) = delete;
     TjDecompressGuard& operator=(const TjDecompressGuard&) = delete;
 };
+
+bool contains_icase(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool is_tj_decode_failure(tjhandle handle, std::string& msg_out) {
+    const int code = tjGetErrorCode(handle);
+    const char* raw = tjGetErrorStr2(handle);
+    msg_out = raw ? raw : "unknown TurboJPEG error";
+    if (code == TJERR_FATAL) {
+        return true;
+    }
+    // Reject truncated/premature-end warnings while allowing benign UVC padding warnings.
+    if (contains_icase(msg_out, "premature end")) {
+        return true;
+    }
+    return false;
+}
 
 int xioctl(int fd, unsigned long req, void* arg) {
     int r;
@@ -59,7 +106,7 @@ std::string bounded_v4l2_string(const uint8_t (&arr)[N]) {
 }
 
 inline bool is_disconnect_errno(int e) {
-    return e == ENODEV || e == ENXIO;
+    return e == ENODEV || e == ENXIO || e == ESHUTDOWN;
 }
 
 inline uint8_t clamp_u8(int v) {
@@ -128,58 +175,102 @@ std::vector<VideoDeviceInfo> list_video_devices() {
     return result;
 }
 
-bool load_jpeg_file(const std::string& path, FrameRGB& out, std::string& err) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        err = "Failed to open JPEG file: " + path;
+bool decode_mjpeg_frame(void* tj_handle, const uint8_t* src, size_t len,
+                        int expected_w, int expected_h, FrameRGB& out, std::string& err) {
+    if (!src || len == 0 ||
+        len > static_cast<size_t>(std::numeric_limits<unsigned long>::max())) {
+        err = "Empty or invalid MJPEG buffer";
         return false;
     }
-    const std::streampos end_pos = ifs.tellg();
-    if (end_pos <= 0) {
-        err = "Empty or unreadable JPEG file: " + path;
-        return false;
-    }
-    const std::streamoff sz = static_cast<std::streamoff>(end_pos);
-    if (sz > kMaxJpegFileBytes) {
-        err = "JPEG file exceeds 64 MiB limit: " + path;
+    if (expected_w < 0 || expected_h < 0 ||
+        (expected_w == 0) != (expected_h == 0) ||
+        expected_w > kMaxImageDim || expected_h > kMaxImageDim) {
+        err = "Invalid expected MJPEG frame dimensions";
         return false;
     }
 
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    ifs.seekg(0, std::ios::beg);
-    ifs.read(reinterpret_cast<char*>(buf.data()), sz);
-    if (!ifs.good() || ifs.gcount() != sz) {
-        err = "Failed to read complete JPEG file: " + path;
-        return false;
-    }
-
-    TjDecompressGuard tj(tjInitDecompress());
-    if (!tj.handle) {
+    TjDecompressGuard temp_tj(tj_handle ? nullptr : tjInitDecompress());
+    tjhandle active_tj = tj_handle ? static_cast<tjhandle>(tj_handle) : temp_tj.handle;
+    if (!active_tj) {
         err = "tjInitDecompress failed";
         return false;
     }
-    int w = 0, h = 0, subsamp = 0, colorspace = 0;
-    if (tjDecompressHeader3(tj.handle, buf.data(), static_cast<unsigned long>(buf.size()),
-                            &w, &h, &subsamp, &colorspace) != 0) {
-        err = std::string("JPEG header error: ") + tjGetErrorStr2(tj.handle);
+
+    int jw = 0, jh = 0, subsamp = 0, colorspace = 0;
+    if (tjDecompressHeader3(active_tj, src, static_cast<unsigned long>(len),
+                            &jw, &jh, &subsamp, &colorspace) != 0) {
+        std::string tj_msg;
+        if (is_tj_decode_failure(active_tj, tj_msg)) {
+            err = "JPEG header error: " + tj_msg;
+            return false;
+        }
+    }
+    if (jw <= 0 || jh <= 0 || jw > kMaxImageDim || jh > kMaxImageDim) {
+        err = "JPEG dimensions out of supported range (1..8192)";
         return false;
     }
-    if (w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim) {
-        err = "JPEG dimensions out of supported range (1..8192)";
+    if (expected_w > 0 && (jw != expected_w || jh != expected_h)) {
+        err = "MJPEG frame dimensions mismatch";
         return false;
     }
 
     FrameRGB decoded;
-    decoded.width = w;
-    decoded.height = h;
-    decoded.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
-    if (tjDecompress2(tj.handle, buf.data(), static_cast<unsigned long>(buf.size()),
-                      decoded.data.data(), w, 0, h, TJPF_RGB, TJFLAG_FASTDCT) != 0) {
-        err = std::string("JPEG decode error: ") + tjGetErrorStr2(tj.handle);
-        return false;
+    decoded.width = jw;
+    decoded.height = jh;
+    decoded.data.resize(static_cast<size_t>(jw) * static_cast<size_t>(jh) * 3);
+    if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
+                      decoded.data.data(), jw, 0, jh, TJPF_RGB, TJFLAG_FASTDCT) != 0) {
+        std::string tj_msg;
+        if (is_tj_decode_failure(active_tj, tj_msg)) {
+            err = "JPEG decode error: " + tj_msg;
+            return false;
+        }
     }
     out = std::move(decoded);
     return true;
+}
+
+bool load_jpeg_file(const std::string& path, FrameRGB& out, std::string& err) {
+    FdGuard fd(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (fd.fd < 0) {
+        err = "Failed to open JPEG file: " + path + " (" + std::strerror(errno) + ")";
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd.fd, &st) != 0) {
+        err = "Failed to stat JPEG file: " + path + " (" + std::strerror(errno) + ")";
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        err = "JPEG path is not a regular file: " + path;
+        return false;
+    }
+    if (st.st_size <= 0) {
+        err = "Empty or unreadable JPEG file: " + path;
+        return false;
+    }
+    if (st.st_size > kMaxJpegFileBytes) {
+        err = "JPEG file exceeds 64 MiB limit: " + path;
+        return false;
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+    size_t total_read = 0;
+    while (total_read < buf.size()) {
+        const ssize_t n = ::read(fd.fd, buf.data() + total_read, buf.size() - total_read);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            err = "Failed to read JPEG file: " + path + " (" + std::strerror(errno) + ")";
+            return false;
+        }
+        if (n == 0) {
+            err = "Failed to read complete JPEG file: " + path;
+            return false;
+        }
+        total_read += static_cast<size_t>(n);
+    }
+
+    return decode_mjpeg_frame(nullptr, buf.data(), buf.size(), 0, 0, out, err);
 }
 
 bool decode_yuyv_frame(const uint8_t* src, size_t len, int width, int height,
@@ -302,20 +393,26 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     height_ = static_cast<int>(active_fmt.fmt.pix.height);
     pixfmt_ = active_fmt.fmt.pix.pixelformat;
     pixfmt_str_ = fourcc_to_string(pixfmt_);
-    bytesperline_ = std::max<size_t>(active_fmt.fmt.pix.bytesperline, static_cast<size_t>(width_) * 2);
+    if (pixfmt_ == V4L2_PIX_FMT_YUYV) {
+        bytesperline_ = std::max<size_t>(active_fmt.fmt.pix.bytesperline, static_cast<size_t>(width_) * 2);
+    } else {
+        bytesperline_ = active_fmt.fmt.pix.bytesperline;
+    }
 
+    const int clamped_req_fps = std::clamp(req_fps, kMinFps, kMaxFps);
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     parm.parm.capture.timeperframe.numerator = 1;
-    parm.parm.capture.timeperframe.denominator = static_cast<uint32_t>(req_fps);
+    parm.parm.capture.timeperframe.denominator = static_cast<uint32_t>(clamped_req_fps);
     if (xioctl(fd_, VIDIOC_S_PARM, &parm) == 0 &&
         parm.parm.capture.timeperframe.numerator > 0 &&
         parm.parm.capture.timeperframe.denominator > 0) {
         const uint32_t negotiated_fps =
             parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
-        fps_ = negotiated_fps > 0 ? static_cast<int>(negotiated_fps) : req_fps;
+        fps_ = static_cast<int>(std::clamp<uint32_t>(
+            negotiated_fps, static_cast<uint32_t>(kMinFps), static_cast<uint32_t>(kMaxFps)));
     } else {
-        fps_ = req_fps;
+        fps_ = clamped_req_fps;
     }
 
     v4l2_requestbuffers req{};
@@ -327,8 +424,9 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         close();
         return false;
     }
-    if (req.count < 2) {
-        err = "VIDIOC_REQBUFS allocated insufficient buffers (" + std::to_string(req.count) + " < 2)";
+    if (req.count < 2 || req.count > kMaxV4L2Buffers) {
+        err = "VIDIOC_REQBUFS allocated invalid buffer count (" + std::to_string(req.count) +
+              ", expected 2.." + std::to_string(kMaxV4L2Buffers) + ")";
         close();
         return false;
     }
@@ -354,12 +452,9 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     }
 
     for (uint32_t i = 0; i < req.count; ++i) {
-        v4l2_buffer buf{};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (xioctl(fd_, VIDIOC_QBUF, &buf) != 0) {
-            err = "VIDIOC_QBUF failed: " + std::string(std::strerror(errno));
+        int q_err = 0;
+        if (!requeue_buffer(i, &q_err)) {
+            err = "VIDIOC_QBUF failed: " + std::string(std::strerror(q_err));
             close();
             return false;
         }
@@ -413,32 +508,28 @@ void V4L2Camera::close() {
     disconnected_ = false;
 }
 
-bool V4L2Camera::decode_mjpeg(const uint8_t* src, size_t len, FrameRGB& out, std::string& err) {
-    if (!tj_handle_ || !src || len == 0) {
-        err = "Empty or invalid MJPEG buffer";
-        return false;
-    }
-    int jw = 0, jh = 0, subsamp = 0, colorspace = 0;
-    if (tjDecompressHeader3(tj_handle_, src, static_cast<unsigned long>(len),
-                            &jw, &jh, &subsamp, &colorspace) != 0) {
-        err = std::string("MJPEG header warning: ") + tjGetErrorStr2(tj_handle_);
-        return false;
-    }
-    if (jw <= 0 || jh <= 0 || jw > kMaxImageDim || jh > kMaxImageDim ||
-        jw != width_ || jh != height_) {
-        err = "MJPEG frame dimensions mismatch or out of range";
-        return false;
-    }
-
-    out.width = width_;
-    out.height = height_;
-    out.data.resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 3);
-    if (tjDecompress2(tj_handle_, src, static_cast<unsigned long>(len),
-                      out.data.data(), width_, 0, height_, TJPF_RGB, TJFLAG_FASTDCT) != 0) {
-        err = std::string("MJPEG decode warning: ") + tjGetErrorStr2(tj_handle_);
+bool V4L2Camera::requeue_buffer(uint32_t index, int* out_errno) {
+    v4l2_buffer buf{};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = index;
+    if (xioctl(fd_, VIDIOC_QBUF, &buf) != 0) {
+        const int q_err = errno;
+        if (out_errno) *out_errno = q_err;
+        if (is_disconnect_errno(q_err)) {
+            disconnected_ = true;
+        }
         return false;
     }
     return true;
+}
+
+bool V4L2Camera::decode_mjpeg(const uint8_t* src, size_t len, FrameRGB& out, std::string& err) {
+    if (!tj_handle_) {
+        err = "MJPEG decompressor not initialized";
+        return false;
+    }
+    return decode_mjpeg_frame(tj_handle_, src, len, width_, height_, out, err);
 }
 
 bool V4L2Camera::decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) const {
@@ -469,10 +560,11 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         return false;
     }
 
-    // Drain queued buffers to always grab the freshest frame.
+    // Drain up to buffers_.size() queued buffers to grab the freshest frame without livelocking.
     v4l2_buffer latest{};
     bool got = false;
-    while (true) {
+    const size_t max_drain = buffers_.size();
+    for (size_t drained = 0; drained < max_drain; ++drained) {
         v4l2_buffer buf{};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
@@ -482,22 +574,17 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
             if (is_disconnect_errno(dq_err)) {
                 disconnected_ = true;
             }
-            if (got) {
-                if (xioctl(fd_, VIDIOC_QBUF, &latest) != 0 && is_disconnect_errno(errno)) {
-                    disconnected_ = true;
-                }
+            if (got && latest.index < buffers_.size()) {
+                (void)requeue_buffer(latest.index);
             }
             err = "VIDIOC_DQBUF failed: " + std::string(std::strerror(dq_err));
             return false;
         }
         if (got) {
-            if (xioctl(fd_, VIDIOC_QBUF, &latest) != 0) {
-                const int q_err = errno;
-                if (is_disconnect_errno(q_err)) {
-                    disconnected_ = true;
-                }
-                if (xioctl(fd_, VIDIOC_QBUF, &buf) != 0 && is_disconnect_errno(errno)) {
-                    disconnected_ = true;
+            int q_err = 0;
+            if (!requeue_buffer(latest.index, &q_err)) {
+                if (buf.index < buffers_.size()) {
+                    (void)requeue_buffer(buf.index);
                 }
                 err = "VIDIOC_QBUF failed while draining: " + std::string(std::strerror(q_err));
                 return false;
@@ -528,9 +615,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         } else {
             err = "V4L2 buffer bytesused exceeds mapped buffer length";
         }
-        if (xioctl(fd_, VIDIOC_QBUF, &latest) != 0 && is_disconnect_errno(errno)) {
-            disconnected_ = true;
-        }
+        (void)requeue_buffer(latest.index);
         return false;
     }
 
@@ -546,11 +631,8 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         }
     }
 
-    if (xioctl(fd_, VIDIOC_QBUF, &latest) != 0) {
-        const int q_err = errno;
-        if (is_disconnect_errno(q_err)) {
-            disconnected_ = true;
-        }
+    int q_err = 0;
+    if (!requeue_buffer(latest.index, &q_err)) {
         err = "VIDIOC_QBUF failed: " + std::string(std::strerror(q_err));
         return false;
     }

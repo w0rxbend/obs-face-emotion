@@ -1,9 +1,11 @@
 #include "app_config.hpp"
+#include "features/format_utils.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -77,6 +79,14 @@ int main() {
         std::cout.rdbuf(old_buf);
         CHECK(sink.str().find("Usage:") != std::string::npos);
         CHECK(sink.str().find("--frame-size") != std::string::npos);
+
+        // print_cli_help null / empty argv0 guard
+        std::ostringstream sink_null;
+        old_buf = std::cout.rdbuf(sink_null.rdbuf());
+        print_cli_help(nullptr);
+        print_cli_help("");
+        std::cout.rdbuf(old_buf);
+        CHECK(sink_null.str().find("  obs-smartcam [options]") != std::string::npos);
     }
 
     // 2. Module toggles & single-module combinations
@@ -438,6 +448,150 @@ int main() {
         CHECK(cmax.port == 65535 && cmax.jpeg_quality == 98 &&
               std::abs(cmax.framing.min_zoom - 6.0f) < 1e-5f &&
               std::abs(cmax.framing.max_zoom - 6.0f) < 1e-5f);
+
+        // Valid upper boundaries for runtime-capped flags
+        AppConfig ccap;
+        CHECK(parse_args({
+                             "--width", "8192",
+                             "--height", "8192",
+                             "--face-size", "4096",
+                             "--threads", "64",
+                             "--fps", "1000",
+                             "--hand-skip", "1000",
+                             "--hold-ms", "600000",
+                             "--frame-lost-ms", "600000",
+                             "--reaction-hold-ms", "600000",
+                             "--reaction-cooldown-ms", "600000",
+                             "--calibrate-ms", "60000",
+                             "--host", "0.0.0.0",
+                             "--out-svg", "./emotion.svg",
+                         },
+                         ccap, err));
+        CHECK(ccap.width == 8192 && ccap.height == 8192 && ccap.face_input_size == 4096 &&
+              ccap.threads == 64 && ccap.fps == 1000 && ccap.hand_skip == 1000 &&
+              ccap.trigger.hold_ms == 600000 && ccap.framing.lost_hold_ms == 600000 &&
+              ccap.reactions.hold_ms == 600000 && ccap.reactions.cooldown_ms == 600000 &&
+              ccap.calibrate_ms == 60000 && ccap.host == "0.0.0.0" &&
+              ccap.out_svg == "./emotion.svg");
+    }
+
+    // 9. Upper-bound rejections, --host IPv4 validation, --out-svg directory rejection, validate_app_config
+    {
+        std::string err;
+        auto expect_fail = [&](std::initializer_list<const char*> args) {
+            AppConfig c;
+            CHECK(!parse_args(args, c, err));
+            CHECK(!err.empty());
+        };
+
+        // Upper bounds exceeded (including INT64_MAX and INT_MAX boundary checks)
+        expect_fail({"--width", "8193"});
+        expect_fail({"--width", "2147483647"});
+        expect_fail({"--height", "8193"});
+        expect_fail({"--height", "2147483647"});
+        expect_fail({"--face-size", "4097"});
+        expect_fail({"--threads", "65"});
+        expect_fail({"--threads", "2147483647"});
+        expect_fail({"--fps", "1001"});
+        expect_fail({"--hand-skip", "1001"});
+        expect_fail({"--hold-ms", "600001"});
+        expect_fail({"--hold-ms", "9223372036854775807"});
+        expect_fail({"--hold-ms", "9223372036854775808"});
+        expect_fail({"--frame-lost-ms", "600001"});
+        expect_fail({"--frame-lost-ms", "9223372036854775807"});
+        expect_fail({"--frame-lost-ms", "9223372036854775808"});
+        expect_fail({"--reaction-hold-ms", "600001"});
+        expect_fail({"--reaction-hold-ms", "9223372036854775807"});
+        expect_fail({"--reaction-cooldown-ms", "600001"});
+        expect_fail({"--reaction-cooldown-ms", "9223372036854775807"});
+        expect_fail({"--calibrate-ms", "60001"});
+        expect_fail({"--calibrate-ms", "9223372036854775807"});
+
+        // Hex floats & leading whitespace rejected by from_chars
+        expect_fail({"--threshold", "0x1p-1"});
+        expect_fail({"--threshold", "0X1.0P-1"});
+        expect_fail({"--threshold", " 0.5"});
+        expect_fail({"--port", " 8787"});
+        expect_fail({"--hold-ms", " 100"});
+
+        // --host IPv4 validation
+        expect_fail({"--host", ""});
+        expect_fail({"--host", "localhost"});
+        expect_fail({"--host", "999.0.0.1"});
+        expect_fail({"--host", "::1"});
+        expect_fail({"--host", "127.0.0.1:8787"});
+
+        AppConfig ok_lan;
+        CHECK(parse_args({"--host", "192.168.1.50"}, ok_lan, err));
+        CHECK(ok_lan.host == "192.168.1.50");
+
+        // --out-svg directory path rejection
+        expect_fail({"--out-svg", "/"});
+        expect_fail({"--out-svg", "/tmp/"});
+        expect_fail({"--out-svg", "out/"});
+        expect_fail({"--out-svg", "."});
+        expect_fail({"--out-svg", ".."});
+        expect_fail({"--out-svg", "/tmp/."});
+        expect_fail({"--out-svg", "/tmp/.."});
+
+        AppConfig ok_svg;
+        CHECK(parse_args({"--out-svg", ".hidden.svg"}, ok_svg, err));
+        CHECK(ok_svg.out_svg == ".hidden.svg");
+
+        // Direct validate_app_config() checks (including NaN fields)
+        AppConfig direct{};
+        CHECK(validate_app_config(direct, err));
+        direct.trigger.threshold = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!validate_app_config(direct, err));
+    }
+
+    // 10. format_utils strict parsers (std::from_chars) and write_json_string escaping
+    {
+        int vi = 42;
+        CHECK(parse_strict_int("0", vi) && vi == 0);
+        CHECK(parse_strict_int("-12345", vi) && vi == -12345);
+        vi = 42;
+        CHECK(!parse_strict_int("", vi) && vi == 42);
+        CHECK(!parse_strict_int(" 10", vi) && vi == 42);
+        CHECK(!parse_strict_int("10 ", vi) && vi == 42);
+        CHECK(!parse_strict_int("+10", vi) && vi == 42);
+        CHECK(!parse_strict_int("10abc", vi) && vi == 42);
+        CHECK(!parse_strict_int("99999999999999999999", vi) && vi == 42);
+
+        int64_t v64 = 77;
+        CHECK(parse_strict_int64("600000", v64) && v64 == 600000);
+        CHECK(parse_strict_int64("-9223372036854775808", v64) &&
+              v64 == std::numeric_limits<int64_t>::min());
+        v64 = 77;
+        CHECK(!parse_strict_int64(" 600", v64) && v64 == 77);
+        CHECK(!parse_strict_int64("600ms", v64) && v64 == 77);
+        CHECK(!parse_strict_int64("99999999999999999999999", v64) && v64 == 77);
+
+        float vf = 3.25f;
+        CHECK(parse_strict_float("0.5", vf) && std::abs(vf - 0.5f) < 1e-6f);
+        CHECK(parse_strict_float("-1.25e2", vf) && std::abs(vf - (-125.0f)) < 1e-4f);
+        vf = 3.25f;
+        CHECK(!parse_strict_float("", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float(" 0.5", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("0x1p2", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("0X1.4P+2", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("-0x1.8p1", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("0.5f", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("nan", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("inf", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("-inf", vf) && vf == 3.25f);
+        CHECK(!parse_strict_float("1e100", vf) && vf == 3.25f);
+
+        // write_json_string escaping & stream formatting preservation
+        std::ostringstream os = make_json_stream(4);
+        std::string tricky = "a\"b\\c\nd\re\tf";
+        tricky.push_back('\x00');
+        tricky.push_back('\x08');
+        tricky.push_back('\x1f');
+        tricky += "😄";
+        write_json_string(os, tricky);
+        os << "," << 1.25f;
+        CHECK(os.str() == "\"a\\\"b\\\\c\\nd\\re\\tf\\u0000\\u0008\\u001f😄\",1.2500");
     }
 
     std::cout << "All AppConfig CLI tests passed!\n";

@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "vision/embedded_models.hpp"
+
 namespace ofe {
 
 struct FaceLandmark {
@@ -42,6 +44,10 @@ public:
     bool load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
               bool use_vulkan, int cpu_threads, std::string& err, int target_size = 480);
 
+    // Load model from a bounded embedded descriptor using param_size directly (no strnlen).
+    bool load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
+                          bool use_vulkan, int cpu_threads, std::string& err, int target_size = 480);
+
     // Load model from in-memory buffers (e.g. embedded .rodata models).
     // Preconditions:
     // - param_mem must be NUL-terminated plain ncnn param text.
@@ -61,6 +67,7 @@ public:
 
 private:
     void prepare_metadata(FaceModelKind kind, int target_size);
+    bool probe_inference();
     void warmup();
     std::vector<FaceBox> detect_scrfd(const uint8_t* rgb, int width, int height,
                                       float conf_thres, float nms_thres);
