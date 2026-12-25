@@ -1664,11 +1664,12 @@ void test_sse_channel_unit() {
 
         ch.publish(R"({"delta":"SOCKETPAIR_DELTA_OK"})");
 
+        const std::string expected_delta = "data: {\"delta\":\"SOCKETPAIR_DELTA_OK\"}\n\n";
         std::string stream;
         char buf[16384];
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
         while (std::chrono::steady_clock::now() < deadline &&
-               stream.find("\"delta\":\"SOCKETPAIR_DELTA_OK\"") == std::string::npos) {
+               stream.find(expected_delta) == std::string::npos) {
             const ssize_t n = ::recv(sp[1], buf, sizeof(buf), MSG_DONTWAIT);
             if (n > 0) {
                 stream.append(buf, static_cast<size_t>(n));
@@ -1681,7 +1682,7 @@ void test_sse_channel_unit() {
         CHECK(ch.client_count() == 1);
         CHECK(stream.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
         CHECK(stream.find("IIIIIIIIIIIIIIII") != std::string::npos);
-        CHECK(stream.find("data: {\"delta\":\"SOCKETPAIR_DELTA_OK\"}\n\n") != std::string::npos);
+        CHECK(stream.find(expected_delta) != std::string::npos);
 
         ch.close_all();
         CHECK(ch.client_count() == 0);

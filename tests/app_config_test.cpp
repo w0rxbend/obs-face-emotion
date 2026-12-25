@@ -527,9 +527,9 @@ int main() {
         // Programmatic AppConfig::host with embedded NUL byte must be rejected by validate_app_config()
         {
             const std::string nul_hosts[] = {
-                std::string("127.0.0.1\0trailing", 18),
-                std::string("127.0.0.1\0", 10),
-                std::string("\0127.0.0.1", 10),
+                std::string("127.0.0.1") + '\0' + "trailing",
+                std::string("127.0.0.1") + '\0',
+                std::string(1, '\0') + "127.0.0.1",
             };
             for (const std::string& bad_host : nul_hosts) {
                 AppConfig c_nul{};
