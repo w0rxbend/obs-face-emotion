@@ -71,8 +71,9 @@ else
     VERSION="$(awk -F'VERSION ' '/project\(obs-smartcam VERSION/ { split($2, a, " "); print a[1]; exit }' "${ROOT_DIR}/CMakeLists.txt")"
 fi
 VERSION="${VERSION#[vV]}"
-if [[ ! "${VERSION}" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]]; then
-    echo "ERROR: Invalid version '${VERSION}' (must match ^[0-9][0-9A-Za-z.+~-]*$)" >&2
+VERSION_REGEX='^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+if [[ ! "${VERSION}" =~ ${VERSION_REGEX} ]]; then
+    echo "ERROR: Invalid version '${VERSION}' (must match ${VERSION_REGEX})" >&2
     exit 1
 fi
 
@@ -107,6 +108,7 @@ cmake -S . -B "${BUILD_DIR}" -G Ninja \
     -DSMARTCAM_VERSION="${VERSION}" \
     -DSMARTCAM_EMBED_MODELS=ON \
     -DSMARTCAM_STATIC_TURBOJPEG=ON \
+    -DSMARTCAM_REQUIRE_STATIC_TURBOJPEG=ON \
     -DSMARTCAM_SANITIZERS=OFF \
     -DSMARTCAM_TSAN=OFF
 
@@ -132,7 +134,7 @@ cp -- "${BUILD_DIR}/obs-smartcam" "${STAGED_BIN}"
 strip --strip-unneeded -- "${STAGED_BIN}"
 chmod 0755 -- "${STAGED_BIN}"
 
-# 2. Strict ELF architecture, DT_NEEDED, GNU_STACK, and version audits on staged binary
+# 2. Strict ELF architecture, DT_NEEDED, hardening, and version audits on staged binary
 echo "==> Auditing ELF Machine header (${STAGED_BIN})"
 READELF_HEADER="$(LC_ALL=C readelf -h -- "${STAGED_BIN}")"
 ELF_MACHINE="$(awk '/^[[:space:]]*Machine:/ { sub(/^[[:space:]]*Machine:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' <<< "${READELF_HEADER}")"
@@ -169,13 +171,62 @@ if (( ${#BAD_DEPS[@]} > 0 )); then
 fi
 echo "==> Dependency audit passed: 100% self-contained (glibc base only)"
 
-echo "==> Auditing GNU_STACK flags (${STAGED_BIN})"
+echo "==> Auditing ELF hardening (GNU_STACK, PIE, Full RELRO, no RPATH/RUNPATH) (${STAGED_BIN})"
 READELF_SEGMENTS="$(LC_ALL=C readelf -W -l -- "${STAGED_BIN}")"
 STACK_FLAGS="$(awk '$1 == "GNU_STACK" { print $7 }' <<< "${READELF_SEGMENTS}")"
 if [[ "${STACK_FLAGS}" != "RW" ]]; then
     echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'" >&2
     exit 1
 fi
+
+ELF_TYPE="$(awk '/^[[:space:]]*Type:/ { print $2; exit }' <<< "${READELF_HEADER}")"
+HAS_PIE_FLAG="$(awk '
+    $2 == "(FLAGS_1)" {
+        for (i = 3; i <= NF; i++) {
+            if ($i == "PIE") {
+                print "1"
+                exit
+            }
+        }
+    }
+' <<< "${READELF_DYNAMIC}")"
+if [[ "${ELF_TYPE}" != "DYN" || "${HAS_PIE_FLAG}" != "1" ]]; then
+    echo "ERROR: Expected PIE binary (ELF Type 'DYN' and FLAGS_1 'PIE'), got Type='${ELF_TYPE}' FLAGS_1_PIE='${HAS_PIE_FLAG:-0}'" >&2
+    exit 1
+fi
+
+HAS_GNU_RELRO="$(awk '$1 == "GNU_RELRO" { print "1"; exit }' <<< "${READELF_SEGMENTS}")"
+HAS_BIND_NOW="$(awk '
+    $2 == "(BIND_NOW)" { print "1"; exit }
+    $2 == "(FLAGS)" {
+        for (i = 3; i <= NF; i++) {
+            if ($i == "BIND_NOW") {
+                print "1"
+                exit
+            }
+        }
+    }
+    $2 == "(FLAGS_1)" {
+        for (i = 3; i <= NF; i++) {
+            if ($i == "NOW") {
+                print "1"
+                exit
+            }
+        }
+    }
+' <<< "${READELF_DYNAMIC}")"
+if [[ "${HAS_GNU_RELRO}" != "1" || "${HAS_BIND_NOW}" != "1" ]]; then
+    echo "ERROR: Expected Full RELRO (GNU_RELRO segment and BIND_NOW/NOW dynamic flag), got GNU_RELRO='${HAS_GNU_RELRO:-0}' BIND_NOW='${HAS_BIND_NOW:-0}'" >&2
+    exit 1
+fi
+
+RPATH_ENTRIES="$(awk '$2 == "(RPATH)" || $2 == "(RUNPATH)" { print }' <<< "${READELF_DYNAMIC}")"
+if [[ -n "${RPATH_ENTRIES}" ]]; then
+    echo "ERROR: Unexpected RPATH/RUNPATH dynamic entries found in self-contained binary:" >&2
+    printf '%s\n' "${RPATH_ENTRIES}" >&2
+    exit 1
+fi
+echo "==> Hardening audit passed: NX GNU_STACK (RW), PIE, Full RELRO, no RPATH/RUNPATH"
 
 echo "==> Auditing version & embedded models metadata (${STAGED_BIN})"
 VER_OUT="$("${STAGED_BIN}" --version)"

@@ -1,3 +1,4 @@
+#include "server/mjpeg_channel.hpp"
 #include "server/obs_server.hpp"
 #include "server/socket_io.hpp"
 #include "server/sse_channel.hpp"
@@ -20,6 +21,7 @@
 #include <poll.h>
 #include <sstream>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1138,6 +1140,10 @@ int main() {
         const std::string react_html = http_request(port, "GET", "/reactions");
         CHECK(react_html.find("200 OK") != std::string::npos);
         CHECK(react_html.find("tid < lastTriggerId") != std::string::npos);
+        CHECK(react_html.find("typeof st.trigger_id !== \"number\" || !Number.isFinite(st.trigger_id)") !=
+              std::string::npos);
+        CHECK(react_html.find("b.prevDt") != std::string::npos);
+        CHECK(react_html.find("Math.pow(0.91, dt * 60)") != std::string::npos);
         CHECK(react_html.find("effects.length = 0;") != std::string::npos);
         CHECK(react_html.find("es !== src") != std::string::npos);
         CHECK(react_html.find("if (debugMode) {\n    const PREVIEW") != std::string::npos);
@@ -1164,7 +1170,10 @@ int main() {
         CHECK(mask_html.find("/api/framing/events") != std::string::npos);
         CHECK(mask_html.find("baseRadiusFor(") != std::string::npos);
         CHECK(mask_html.find("mode === \"mask\" && featherPx > 0") != std::string::npos);
-        CHECK(mask_html.find("document.addEventListener(\"pointerleave\"") != std::string::npos);
+        CHECK(mask_html.find("document.documentElement.addEventListener(\"pointerleave\"") != std::string::npos);
+        CHECK(mask_html.find("document.addEventListener(\"mouseleave\"") != std::string::npos);
+        CHECK(mask_html.find("let lastHudText = \"\";") != std::string::npos);
+        CHECK(mask_html.find("if (hudText !== lastHudText)") != std::string::npos);
         CHECK(mask_html.find("window.addEventListener(\"blur\"") != std::string::npos);
         CHECK(mask_html.find("connectFrameSse") != std::string::npos);
         CHECK(mask_html.find("connectEmoSse") != std::string::npos);
@@ -1233,6 +1242,7 @@ int main() {
             CHECK(cam_html.find("const v = Number(s);") != std::string::npos);
             CHECK(cam_html.find("clamp(parseNum(radiusParam, 24), 0, 4096)") != std::string::npos);
             CHECK(cam_html.find("clamp(parseNum(radiusParam, 0), 0, 4096)") != std::string::npos);
+            CHECK(cam_html.find("clamp(parseNum(blobRadiusParam, defaultRadius), 0.20, 0.49)") != std::string::npos);
             CHECK(cam_html.find("startStream(true);\n      sseHadError = false;") != std::string::npos);
             CHECK(cam_html.find("sseDelayMs = 500;\n      resizeFx();\n      startStream();") != std::string::npos);
         }
@@ -1246,6 +1256,7 @@ int main() {
         CHECK(emo_html.find("SAFE_SVG_TAGS") != std::string::npos);
         CHECK(emo_html.find("renderedEmotion") != std::string::npos);
         CHECK(emo_html.find("animation-play-state: paused !important;") != std::string::npos);
+        CHECK(emo_html.find("animation: aura-switch-flare 340ms ease-out both;") != std::string::npos);
         CHECK(emo_html.find("es !== src") != std::string::npos);
         CHECK(emo_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string::npos);
         CHECK(emo_html.find("SVG_RETRY_COOLDOWN_MS = 2000") != std::string::npos);
@@ -1902,13 +1913,13 @@ int main() {
             srv.stop();
         }
 
-        // (d) HTTP accept-queue saturation (>36 simultaneous idle sockets) -> clean FD closure & /health recovery
+        // (d) HTTP accept-queue saturation (>40 simultaneous idle sockets) -> clean FD closure & /health recovery
         {
             ObsServer srv;
             ServerConfig scfg;
             const int port = start_test_server(srv, scfg, 19610);
 
-            constexpr int kTotalIdle = 44; // exceeds 4 workers + 32 queue = 36
+            constexpr int kTotalIdle = 48; // exceeds 8 workers + 32 queue = 40
             std::vector<int> idle_fds;
             idle_fds.reserve(kTotalIdle);
             for (int i = 0; i < kTotalIdle; ++i) {
@@ -1917,7 +1928,7 @@ int main() {
                     idle_fds.push_back(fd);
                 }
             }
-            CHECK(idle_fds.size() >= 40);
+            CHECK(idle_fds.size() >= 44);
 
             // Wait briefly for accept_loop to accept and close overflow sockets beyond 36
             int closed_overflow = 0;
@@ -2804,6 +2815,563 @@ int main() {
             CHECK(stop_ms < 1000);
             CHECK(srv.video_client_count() == 0);
             CHECK(srv.sse_client_count() == 0);
+        }
+    }
+
+    // 13. Batch B5 regressions:
+    //     (a) Deterministic socketpair + eventfd unit tests for all 5 socket_io functions
+    //     (b) Deterministic socketpair unit tests for MjpegChannel
+    //     (c) Cross-site loopback-Origin ACAO omission on 405/404/open routes & CORP on protected GET 405s
+    //     (d) Live-server EADDRINUSE preservation when rebinding to a busy different port (+ free & same-port rebind)
+    //     (e) Body-less HEAD 431, mid-header EOF 400, HEAD * HTTP/1.1 400, and 500ms first-byte idle timeout
+    {
+        // (a) Deterministic socketpair + eventfd tests for all 5 socket_io functions
+        {
+            // (a1) Negative FD & nullptr guards
+            std::atomic<bool> running{true};
+            const SendContext ok_ctx{-1, running, std::chrono::steady_clock::now() + std::chrono::seconds(1)};
+            CHECK(peer_disconnected(-1));
+            CHECK(!send_iov_all_until(-1, nullptr, 0, ok_ctx));
+            CHECK(!send_iov_all_until(-1, nullptr, 1, ok_ctx));
+            CHECK(!send_all_until(-1, "", ok_ctx));
+            CHECK(!send_all_until(-1, "abc", ok_ctx));
+            CHECK(!send_all_cancellable(-1, "abc", -1, running));
+            graceful_close_http_socket(-1, running);
+
+            int sp[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            CHECK(!send_iov_all_until(sp[0], nullptr, 1, ok_ctx));
+            CHECK(send_iov_all_until(sp[0], nullptr, 0, ok_ctx));
+            CHECK(send_all_until(sp[0], "", ok_ctx));
+            ::close(sp[0]);
+            ::close(sp[1]);
+
+            // (a2) Multi-iovec partial writes + leading/middle/trailing zero-length iovecs
+            {
+                int pair[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+                int small_buf = 4096;
+                ::setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
+                ::setsockopt(pair[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+
+                std::string p1(24 * 1024, 'A');
+                std::string p2(24 * 1024, 'B');
+                std::string p3(16 * 1024, 'C');
+                const std::string expected = p1 + p2 + p3;
+
+                std::string got;
+                got.reserve(expected.size());
+                std::thread reader([&]() {
+                    char buf[2048];
+                    while (got.size() < expected.size()) {
+                        const ssize_t n = ::recv(pair[1], buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        got.append(buf, static_cast<size_t>(n));
+                    }
+                });
+
+                iovec iovs[6]{
+                    {nullptr, 0},
+                    {p1.data(), p1.size()},
+                    {nullptr, 0},
+                    {p2.data(), p2.size()},
+                    {p3.data(), p3.size()},
+                    {nullptr, 0},
+                };
+                // Also exercises rem_ms clamping with a huge deadline (> INT_MAX ms)
+                const SendContext huge_ctx{
+                    -1, running, std::chrono::steady_clock::now() + std::chrono::hours(24LL * 365 * 100)};
+                CHECK(send_iov_all_until(pair[0], iovs, 6, huge_ctx));
+                ::shutdown(pair[0], SHUT_WR);
+                reader.join();
+                CHECK(got == expected);
+                ::close(pair[0]);
+                ::close(pair[1]);
+            }
+
+            // (a3) wake_fd cancellation (eventfd POLLIN), wake_fd error (POLLNVAL), vs deadline expiry
+            {
+                int pair[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+                int small_buf = 4096;
+                ::setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
+                ::setsockopt(pair[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+
+                // Fill socket buffer until EAGAIN
+                const std::string fill_chunk(4096, 'F');
+                while (::send(pair[0], fill_chunk.data(), fill_chunk.size(), MSG_NOSIGNAL | MSG_DONTWAIT) > 0) {
+                }
+
+                // Eventfd wake_fd cancellation must abort promptly (far before 5s timeout)
+                int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                CHECK(efd >= 0);
+                std::thread waker([&]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    const uint64_t one = 1;
+                    CHECK(::write(efd, &one, sizeof(one)) == static_cast<ssize_t>(sizeof(one)));
+                });
+                const auto t0 = std::chrono::steady_clock::now();
+                CHECK(!send_all_cancellable(pair[0], "blocked", efd, running, std::chrono::milliseconds(5000)));
+                const auto cancel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count();
+                waker.join();
+                CHECK(cancel_ms < 500);
+
+                // Closed wake_fd triggers POLLNVAL -> must fail closed immediately without spinning
+                const int invalid_wake_fd = efd;
+                ::close(efd);
+                const auto t_nval = std::chrono::steady_clock::now();
+                CHECK(!send_all_cancellable(pair[0], "blocked", invalid_wake_fd, running,
+                                            std::chrono::milliseconds(5000)));
+                const auto nval_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - t_nval)
+                                         .count();
+                CHECK(nval_ms < 250);
+
+                // Deadline expiry with unsignaled wake_fd -> fails after ~60ms
+                int efd2 = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                CHECK(efd2 >= 0);
+                const auto t_exp = std::chrono::steady_clock::now();
+                CHECK(!send_all_cancellable(pair[0], "blocked", efd2, running, std::chrono::milliseconds(60)));
+                const auto exp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t_exp)
+                                        .count();
+                CHECK(exp_ms >= 45 && exp_ms < 500);
+                ::close(efd2);
+                ::close(pair[0]);
+                ::close(pair[1]);
+            }
+
+            // (a4) peer_disconnected(): MSG_PEEK non-destructive unread data vs SHUT_WR vs close
+            {
+                int pair[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+                CHECK(!peer_disconnected(pair[0]));
+
+                const char msg[] = "peek-safe";
+                CHECK(::send(pair[1], msg, sizeof(msg) - 1, MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(sizeof(msg) - 1));
+                CHECK(!peer_disconnected(pair[0]));
+
+                // Verify MSG_PEEK did not consume any unread bytes
+                char verify[32]{};
+                const ssize_t rn = ::recv(pair[0], verify, sizeof(verify), MSG_DONTWAIT);
+                CHECK(rn == static_cast<ssize_t>(sizeof(msg) - 1));
+                CHECK(std::string_view(verify, static_cast<size_t>(rn)) == "peek-safe");
+
+                // Peer SHUT_WR -> peer_disconnected returns true
+                CHECK(::shutdown(pair[1], SHUT_WR) == 0);
+                CHECK(peer_disconnected(pair[0]));
+                ::close(pair[0]);
+                ::close(pair[1]);
+            }
+
+            // (a5) graceful_close_http_socket(): SHUT_WR EOF + 16 KiB drain cap + running=false no-op
+            {
+                int pair[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+                int big_buf = 64 * 1024;
+                ::setsockopt(pair[0], SOL_SOCKET, SO_RCVBUF, &big_buf, sizeof(big_buf));
+                ::setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &big_buf, sizeof(big_buf));
+
+                // running=false must be a safe no-op (does not SHUT_WR or drain)
+                std::atomic<bool> stopped{false};
+                const std::string payload(24 * 1024, 'D');
+                CHECK(::send(pair[1], payload.data(), payload.size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(payload.size()));
+                graceful_close_http_socket(pair[0], stopped);
+                int avail_before = 0;
+                ::ioctl(pair[0], FIONREAD, &avail_before);
+                CHECK(avail_before == 24 * 1024);
+
+                // running=true signals SHUT_WR to peer and drains at most 16 KiB
+                graceful_close_http_socket(pair[0], running);
+                char eof_buf = 0;
+                CHECK(::recv(pair[1], &eof_buf, 1, MSG_DONTWAIT) == 0);
+
+                int avail_after = 0;
+                ::ioctl(pair[0], FIONREAD, &avail_after);
+                CHECK(avail_after == 8 * 1024);
+                ::close(pair[0]);
+                ::close(pair[1]);
+            }
+        }
+
+        // (b) Deterministic socketpair unit tests for MjpegChannel
+        {
+            // (b1) Scatter-gather framing, loopback ACAO vs empty origin, and idle-frame reclamation on disconnect
+            {
+                MjpegChannel ch;
+                ch.reset();
+                CHECK(!ch.wants_frame());
+                CHECK(ch.client_count() == 0);
+                CHECK(ch.attach_stream(-1, "") == MjpegChannel::AttachResult::Failed);
+
+                int sp[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+                timeval tv{1, 0};
+                ::setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+                CHECK(ch.attach_stream(sp[0], "http://localhost:8787") == MjpegChannel::AttachResult::Attached);
+                CHECK(ch.client_count() == 1);
+                CHECK(ch.wants_frame());
+
+                // Read HTTP response headers
+                std::string stream_data;
+                char buf[2048];
+                while (stream_data.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(sp[1], buf, sizeof(buf), 0);
+                    CHECK(n > 0);
+                    stream_data.append(buf, static_cast<size_t>(n));
+                }
+                CHECK(stream_data.find("200 OK") != std::string::npos);
+                CHECK(stream_data.find("multipart/x-mixed-replace; boundary=frame") != std::string::npos);
+                CHECK(stream_data.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                CHECK(stream_data.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
+
+                // Publish two frames and verify exact scatter-gather multipart framing
+                const std::vector<uint8_t> jpg1 = {0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9};
+                const std::vector<uint8_t> jpg2 = {0xFF, 0xD8, 0x33, 0x44, 0x55, 0xFF, 0xD9};
+                const std::string exp1 =
+                    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\n" +
+                    std::string(reinterpret_cast<const char*>(jpg1.data()), jpg1.size()) + "\r\n";
+                const std::string exp2 =
+                    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 7\r\n\r\n" +
+                    std::string(reinterpret_cast<const char*>(jpg2.data()), jpg2.size()) + "\r\n";
+
+                ch.publish(jpg1);
+                for (int i = 0; i < 32 && stream_data.find(exp1) == std::string::npos; ++i) {
+                    const ssize_t n = ::recv(sp[1], buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    stream_data.append(buf, static_cast<size_t>(n));
+                }
+                CHECK(stream_data.find(exp1) != std::string::npos);
+
+                ch.publish(jpg2);
+                for (int i = 0; i < 32 && stream_data.find(exp2) == std::string::npos; ++i) {
+                    const ssize_t n = ::recv(sp[1], buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    stream_data.append(buf, static_cast<size_t>(n));
+                }
+                CHECK(stream_data.find(exp2) != std::string::npos);
+
+                // Disconnect last client -> ScopeExit reclaims idle frame immediately
+                ::close(sp[1]);
+                for (int i = 0; i < 40 && ch.client_count() > 0; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+                CHECK(ch.client_count() == 0);
+                ch.reap_finished();
+                CHECK(!ch.wants_frame());
+                // Even though jpg2 was published <500ms ago, last-client disconnect cleared latest_jpeg_
+                CHECK(ch.wait_snapshot(std::chrono::milliseconds(40)) == nullptr);
+                ch.close_all();
+            }
+
+            // (b2) Stalled-peer wake_fd cancellation
+            {
+                MjpegChannel ch;
+                ch.reset();
+                int sp[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+                int small_buf = 4096;
+                ::setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
+                ::setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+
+                int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                CHECK(efd >= 0);
+
+                CHECK(ch.attach_stream(sp[0], "", efd) == MjpegChannel::AttachResult::Attached);
+                CHECK(ch.client_count() == 1);
+
+                // Publish oversized frame without reading from sp[1] -> client_loop blocks in send_iov_all_until
+                std::vector<uint8_t> big_jpg(256 * 1024, 0xAB);
+                ch.publish(big_jpg);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                CHECK(ch.client_count() == 1);
+
+                // Signal wake_fd -> stalled client exits immediately (far below 2000ms timeout)
+                const auto t0 = std::chrono::steady_clock::now();
+                const uint64_t one = 1;
+                CHECK(::write(efd, &one, sizeof(one)) == static_cast<ssize_t>(sizeof(one)));
+                for (int i = 0; i < 50 && ch.client_count() > 0; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count();
+                CHECK(ch.client_count() == 0);
+                CHECK(dt_ms < 500);
+                ch.reap_finished();
+                ch.close_all();
+                ::close(efd);
+                ::close(sp[1]);
+            }
+
+            // (b3) Snapshot freshness, concurrent sibling waiter races, idle-frame reclamation,
+            //      client cap (12), and close_all() / reset() lifecycle
+            {
+                MjpegChannel ch;
+                ch.reset();
+
+                // Idle publish -> first wait_snapshot() reuses fresh frame & clears it, second times out
+                const std::vector<uint8_t> f_idle = {0xFF, 0xD8, 0x01, 0xFF, 0xD9};
+                ch.publish(f_idle);
+                auto s1 = ch.wait_snapshot(std::chrono::milliseconds(50));
+                CHECK(s1 != nullptr && *s1 == f_idle);
+                CHECK(ch.wait_snapshot(std::chrono::milliseconds(40)) == nullptr);
+
+                // Idle publish -> stale after >500ms -> reap_finished() reclaims it
+                ch.publish(f_idle);
+                std::this_thread::sleep_for(std::chrono::milliseconds(530));
+                ch.reap_finished();
+                CHECK(ch.wait_snapshot(std::chrono::milliseconds(40)) == nullptr);
+
+                // Concurrent sibling waiters race on a single publish
+                std::shared_ptr<const std::vector<uint8_t>> w1;
+                std::shared_ptr<const std::vector<uint8_t>> w2;
+                std::thread t1([&]() { w1 = ch.wait_snapshot(std::chrono::milliseconds(500)); });
+                std::thread t2([&]() { w2 = ch.wait_snapshot(std::chrono::milliseconds(500)); });
+                for (int i = 0; i < 40 && !ch.wants_frame(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                CHECK(ch.wants_frame());
+                const std::vector<uint8_t> f_race = {0xFF, 0xD8, 0x77, 0x88, 0xFF, 0xD9};
+                ch.publish(f_race);
+                t1.join();
+                t2.join();
+                CHECK(w1 != nullptr && *w1 == f_race);
+                CHECK(w2 != nullptr && *w2 == f_race);
+                CHECK(!ch.wants_frame());
+
+                // close_all() immediately unblocks an in-flight wait_snapshot() and rejects attach_stream()
+                std::shared_ptr<const std::vector<uint8_t>> w_closed;
+                const auto tc0 = std::chrono::steady_clock::now();
+                std::thread t_wait([&]() { w_closed = ch.wait_snapshot(std::chrono::milliseconds(2000)); });
+                for (int i = 0; i < 40 && !ch.wants_frame(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                ch.close_all();
+                t_wait.join();
+                const auto close_wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - tc0)
+                                               .count();
+                CHECK(w_closed == nullptr);
+                CHECK(close_wake_ms < 500);
+
+                int sp_rej[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp_rej) == 0);
+                CHECK(ch.attach_stream(sp_rej[0], "") == MjpegChannel::AttachResult::Closed);
+                ::close(sp_rej[0]);
+                ::close(sp_rej[1]);
+
+                // reset() reopens and enforces 12-client cap
+                ch.reset();
+                std::vector<int> peer_fds;
+                peer_fds.reserve(12);
+                for (int i = 0; i < 12; ++i) {
+                    int p[2]{-1, -1};
+                    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0);
+                    CHECK(ch.attach_stream(p[0], "") == MjpegChannel::AttachResult::Attached);
+                    peer_fds.push_back(p[1]);
+                }
+                CHECK(ch.client_count() == 12);
+                int extra[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, extra) == 0);
+                CHECK(ch.attach_stream(extra[0], "") == MjpegChannel::AttachResult::TooManyClients);
+                ::close(extra[0]);
+                ::close(extra[1]);
+
+                ch.close_all();
+                CHECK(ch.client_count() == 0);
+                for (int pfd : peer_fds) ::close(pfd);
+            }
+        }
+
+        // (c) Cross-site loopback-Origin ACAO omission on 405/404/open routes & CORP on protected GET 405s
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.auto_frame_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 19980);
+
+            const std::string xsite_hdr = "Origin: http://localhost:8787\r\nSec-Fetch-Site: cross-site\r\n";
+            const std::string same_hdr = "Origin: http://localhost:8787\r\nSec-Fetch-Site: same-origin\r\n";
+
+            // Open GET routes + pages + emoji: cross-site loopback Origin MUST omit ACAO, same-origin MUST reflect
+            for (const char* open_path : {"/health", "/api/status", "/", "/camera", "/emotion",
+                                          "/reactions", "/mask", "/emoji/Happiness.svg"}) {
+                const std::string rx = http_request(port, "GET", open_path, xsite_hdr);
+                CHECK(rx.find("200 OK") != std::string::npos);
+                CHECK(rx.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+                const std::string rs = http_request(port, "GET", open_path, same_hdr);
+                CHECK(rs.find("200 OK") != std::string::npos);
+                CHECK(rs.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
+
+                // 405 on open routes also omits ACAO under cross-site
+                const std::string r405x = http_request(port, "POST", open_path, xsite_hdr);
+                CHECK(r405x.find("405 Method Not Allowed") != std::string::npos);
+                CHECK(r405x.find("Access-Control-Allow-Origin:") == std::string::npos);
+                CHECK(r405x.find("Cross-Origin-Resource-Policy:") == std::string::npos);
+            }
+
+            // 404 omits ACAO under cross-site, reflects under same-origin
+            {
+                const std::string r404x = http_request(port, "GET", "/does-not-exist", xsite_hdr);
+                CHECK(r404x.find("404 Not Found") != std::string::npos);
+                CHECK(r404x.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+                const std::string r404s = http_request(port, "GET", "/does-not-exist", same_hdr);
+                CHECK(r404s.find("404 Not Found") != std::string::npos);
+                CHECK(r404s.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
+            }
+
+            // All CORP-protected GET routes MUST emit CORP on 405 and omit ACAO under cross-site
+            for (const char* prot_get : {"/video", "/stream", "/camera.mjpg", "/snapshot.jpg",
+                                         "/api/emotion/events", "/api/framing/events",
+                                         "/api/reactions/events", "/events",
+                                         "/api/emotion/state", "/api/framing/state",
+                                         "/api/reactions/state", "/api/state"}) {
+                const std::string r405x = http_request(port, "POST", prot_get, xsite_hdr);
+                CHECK(r405x.find("405 Method Not Allowed") != std::string::npos);
+                CHECK(r405x.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                CHECK(r405x.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+                const std::string r405s = http_request(port, "POST", prot_get, same_hdr);
+                CHECK(r405s.find("405 Method Not Allowed") != std::string::npos);
+                CHECK(r405s.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                CHECK(r405s.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
+            }
+            srv.stop();
+        }
+
+        // (d) Live-server EADDRINUSE preservation when rebinding to a busy different port,
+        //     plus successful rebind to a free different port and exact same-port restart
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_rebind_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            const std::string live_svg = base_dir + "/live.svg";
+            const std::string failed_svg = base_dir + "/failed.svg";
+
+            ObsServer blocker;
+            ServerConfig bcfg;
+            const int busy_port = start_test_server(blocker, bcfg, 20010);
+
+            ObsServer srv;
+            ServerConfig live_cfg;
+            live_cfg.emotion_enabled = true;
+            live_cfg.out_svg_path = live_svg;
+            const int live_port = start_test_server(srv, live_cfg, busy_port + 2);
+            CHECK(std::filesystem::exists(live_svg));
+            CHECK(http_request(live_port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            // Rebinding a running server to an occupied DIFFERENT port must fail and keep live_port serving!
+            ServerConfig busy_rebind = live_cfg;
+            busy_rebind.port = busy_port;
+            busy_rebind.out_svg_path = failed_svg;
+            std::string err;
+            CHECK(!srv.start(busy_rebind, err));
+            CHECK(err.find("bind(") != std::string::npos);
+            CHECK(srv.base_url() == "http://127.0.0.1:" + std::to_string(live_port) + "/");
+            CHECK(!std::filesystem::exists(failed_svg));
+            CHECK(http_request(live_port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            // Rebinding to a DIFFERENT free port succeeds and cleanly transitions
+            ServerConfig new_cfg = live_cfg;
+            const int new_port = start_test_server(srv, new_cfg, live_port + 2);
+            CHECK(new_port != live_port);
+            CHECK(http_request(new_port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            // Restarting on the EXACT same running (host, port) succeeds cleanly
+            new_cfg.port = new_port;
+            CHECK(srv.start(new_cfg, err));
+            CHECK(http_request(new_port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            srv.stop();
+            blocker.stop();
+            std::error_code ec;
+            std::filesystem::remove_all(base_dir, ec);
+        }
+
+        // (e) Body-less HEAD 431, mid-header EOF 400, HEAD * HTTP/1.1 400, and 500ms first-byte idle timeout
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            const int port = start_test_server(srv, scfg, 20040);
+
+            auto check_zero_body_head = [](const std::string& resp, const char* expected_status) {
+                CHECK(resp.find(expected_status) != std::string::npos);
+                const size_t sep = resp.find("\r\n\r\n");
+                CHECK(sep != std::string::npos && sep + 4 == resp.size());
+            };
+
+            // HEAD 431 (>8192 bytes) -> zero body
+            std::string huge_head = "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
+            huge_head.append(9000, 'h');
+            huge_head += "\r\n\r\n";
+            check_zero_body_head(raw_http_request(port, huge_head), "431 Request Header Fields Too Large");
+
+            // HEAD mid-header EOF -> 400 with zero body
+            check_zero_body_head(
+                raw_http_request(port, "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1", true),
+                "400 Bad Request");
+
+            // HEAD * HTTP/1.1 -> 400 with zero body
+            check_zero_body_head(
+                raw_http_request(port, "HEAD * HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+                "400 Bad Request");
+
+            // Non-HEAD prefix ("HEADS") still returns normal 400 body
+            const std::string heads_bad =
+                raw_http_request(port, "HEADS * HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            CHECK(heads_bad.find("400 Bad Request") != std::string::npos);
+            CHECK(heads_bad.find("\r\n\r\nBad Request") != std::string::npos);
+
+            // 500ms first-byte idle timeout closes idle socket promptly (<1200ms)
+            {
+                int idle_fd = connect_local(port);
+                CHECK(idle_fd >= 0);
+                const auto t0 = std::chrono::steady_clock::now();
+                char b = 0;
+                const ssize_t n = ::recv(idle_fd, &b, 1, 0);
+                const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - t0)
+                                         .count();
+                CHECK(n == 0);
+                CHECK(idle_ms >= 400 && idle_ms < 1200);
+                ::close(idle_fd);
+            }
+
+            // Once first bytes arrive, total 2000ms deadline applies (>500ms pause between chunks succeeds)
+            {
+                int slow_fd = connect_local(port);
+                CHECK(slow_fd >= 0);
+                const char part1[] = "GET /hea";
+                const char part2[] = "lth HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                CHECK(::send(slow_fd, part1, sizeof(part1) - 1, MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(sizeof(part1) - 1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(650));
+                CHECK(::send(slow_fd, part2, sizeof(part2) - 1, MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(sizeof(part2) - 1));
+                std::string resp;
+                char buf[1024];
+                while (true) {
+                    const ssize_t n = ::recv(slow_fd, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    resp.append(buf, static_cast<size_t>(n));
+                }
+                ::close(slow_fd);
+                CHECK(resp.find("200 OK") != std::string::npos);
+            }
+
+            srv.stop();
         }
     }
 

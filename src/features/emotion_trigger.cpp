@@ -183,11 +183,18 @@ EmotionPrediction NeutralCalibrator::apply(const EmotionPrediction& pred) const 
     for (int i = 0; i < kNumEmotions; ++i) {
         if (!std::isfinite(pred.logits[i])) {
             EmotionPrediction safe = pred;
+            int best = 5; // default to Neutral if all probs sanitize to 0.0f
+            float best_p = 0.0f;
             for (int j = 0; j < kNumEmotions; ++j) {
                 safe.logits[j] = sanitize_finite(safe.logits[j], 0.0f);
                 safe.probs[j] = clamp_finite(safe.probs[j], 0.0f, 1.0f, 0.0f);
+                if (safe.probs[j] > best_p) {
+                    best_p = safe.probs[j];
+                    best = j;
+                }
             }
-            safe.top_confidence = clamp_finite(safe.top_confidence, 0.0f, 1.0f, 0.0f);
+            safe.top_index = best;
+            safe.top_confidence = safe.probs[best];
             safe.valence = sanitize_finite(safe.valence, 0.0f);
             safe.arousal = sanitize_finite(safe.arousal, 0.0f);
             return safe;
@@ -195,6 +202,10 @@ EmotionPrediction NeutralCalibrator::apply(const EmotionPrediction& pred) const 
     }
 
     EmotionPrediction out = pred;
+    out.valence = sanitize_finite(out.valence, 0.0f);
+    out.arousal = sanitize_finite(out.arousal, 0.0f);
+    constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
+    constexpr double kMinFloat = static_cast<double>(std::numeric_limits<float>::lowest());
     std::array<double, kNumEmotions> adj_d{};
     for (int i = 0; i < kNumEmotions; ++i) {
         double adj = static_cast<double>(pred.logits[i]) - static_cast<double>(baseline_[i]);
@@ -202,11 +213,7 @@ EmotionPrediction NeutralCalibrator::apply(const EmotionPrediction& pred) const 
             adj += static_cast<double>(neutral_bias_);
         }
         adj_d[i] = adj;
-        const float adj_f = static_cast<float>(adj);
-        out.logits[i] = std::isfinite(adj_f)
-                            ? adj_f
-                            : (adj > 0.0 ? std::numeric_limits<float>::max()
-                                         : std::numeric_limits<float>::lowest());
+        out.logits[i] = static_cast<float>(std::clamp(adj, kMinFloat, kMaxFloat));
     }
 
     double max_l = adj_d[0];

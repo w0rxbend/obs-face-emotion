@@ -107,8 +107,18 @@ case "${TARGET_DIR}" in
   *) ;;
 esac
 TARGET_PREFIX="${TARGET_DIR%/}"
+check_target_dir_not_root() {
+  RESOLVED_TARGET_DIR="$(CDPATH='' cd -- "${TARGET_DIR}" && pwd -P)" || err "Cannot access installation directory: ${TARGET_DIR}"
+  if [ "${RESOLVED_TARGET_DIR}" = "/" ]; then
+    err "INSTALL_DIR must not resolve to '/'"
+  fi
+}
+
 if [ -e "${TARGET_DIR}" ] || [ -L "${TARGET_DIR}" ]; then
   [ -d "${TARGET_DIR}" ] || err "Installation directory path exists and is not a directory: ${TARGET_DIR}"
+fi
+if [ -d "${TARGET_DIR}" ]; then
+  check_target_dir_not_root
 fi
 [ ! -d "${TARGET_PREFIX}/${BIN_NAME}" ] || err "Installation target is an existing directory: ${TARGET_PREFIX}/${BIN_NAME}"
 
@@ -195,6 +205,7 @@ else
 fi
 
 mkdir -p -- "${TARGET_DIR}"
+check_target_dir_not_root
 TMP_TARGET="$(mktemp "${TARGET_PREFIX}/.${BIN_NAME}.XXXXXX")"
 cp -- "${TMP_DIR}/${ASSET}" "${TMP_TARGET}"
 chmod 0755 -- "${TMP_TARGET}"

@@ -282,7 +282,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     animation: emo-switch-pop 340ms cubic-bezier(0.22, 1.36, 0.36, 1) both;
   }
   #emoji-stage.switching #aura::after {
-    animation: aura-switch-flare 380ms ease-out both;
+    animation: aura-switch-flare 340ms ease-out both;
   }
 
   /* Emoji visual container & per-emotion idle choreography */

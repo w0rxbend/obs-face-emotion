@@ -2,7 +2,6 @@
 #include "vision/ncnn_loader.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include "net.h"
 
@@ -82,29 +81,11 @@ std::vector<Prior> build_retina_priors() {
     return priors;
 }
 
-struct ScrfdAnchor {
-    float x0;
-    float y0;
-    float w;
-    float h;
-};
-
-std::array<ScrfdAnchor, 2> build_scrfd_anchors(int base_size) {
-    // ratio=1.0, scales={1.0, 2.0} matching InsightFace SCRFD config
-    std::array<ScrfdAnchor, 2> anchors{};
-    const float scales[2] = {1.0f, 2.0f};
-    for (int i = 0; i < 2; ++i) {
-        const float s = static_cast<float>(base_size) * scales[i];
-        anchors[i] = {-s * 0.5f, -s * 0.5f, s, s};
-    }
-    return anchors;
-}
-
-void decode_scrfd_stride(const std::array<ScrfdAnchor, 2>& anchors, int feat_stride,
+void decode_scrfd_stride(int feat_stride,
                          const ncnn::Mat& score_blob, const ncnn::Mat& bbox_blob,
                          const ncnn::Mat& kps_blob, float prob_thres,
                          std::vector<FaceBox>& proposals) {
-    if (!std::isfinite(prob_thres)) return;
+    if (!std::isfinite(prob_thres) || prob_thres > 1.0f) return;
     if (!is_unpacked_fp32_mat(score_blob) || !is_unpacked_fp32_mat(bbox_blob)) return;
     if (score_blob.d != 1 || bbox_blob.d != 1) return;
     const int w = score_blob.w;
@@ -119,14 +100,11 @@ void decode_scrfd_stride(const std::array<ScrfdAnchor, 2>& anchors, int feat_str
 
     for (int q = 0; q < 2; ++q) {
         if (q >= score_blob.c || (q * 4 + 3) >= bbox_blob.c) break;
-        const auto& a = anchors[q];
         const ncnn::Mat score = score_blob.channel(q);
         const ncnn::Mat bbox = bbox_blob.channel_range(q * 4, 4);
         const ncnn::Mat kps = has_kps ? kps_blob.channel_range(q * 10, 10) : ncnn::Mat();
 
-        float anchor_y = a.y0;
         for (int i = 0; i < h; ++i) {
-            float anchor_x = a.x0;
             for (int j = 0; j < w; ++j) {
                 const int idx = i * w + j;
                 const float prob = score[idx];
@@ -136,8 +114,8 @@ void decode_scrfd_stride(const std::array<ScrfdAnchor, 2>& anchors, int feat_str
                     const float dw = bbox.channel(2)[idx] * feat_stride;
                     const float dh = bbox.channel(3)[idx] * feat_stride;
 
-                    const float cx = anchor_x + a.w * 0.5f;
-                    const float cy = anchor_y + a.h * 0.5f;
+                    const float cx = static_cast<float>(j * feat_stride);
+                    const float cy = static_cast<float>(i * feat_stride);
 
                     FaceBox box{};
                     box.x1 = cx - dx;
@@ -156,9 +134,7 @@ void decode_scrfd_stride(const std::array<ScrfdAnchor, 2>& anchors, int feat_str
                         proposals.push_back(box);
                     }
                 }
-                anchor_x += static_cast<float>(feat_stride);
             }
-            anchor_y += static_cast<float>(feat_stride);
         }
     }
 }
@@ -222,16 +198,9 @@ std::vector<FaceBox> nms(std::vector<FaceBox>& candidates, float nms_thres) {
 struct FaceDetector::Impl {
     ncnn::Net net;
     std::vector<Prior> retina_priors;
-    std::array<ScrfdAnchor, 2> scrfd_anchors8{};
-    std::array<ScrfdAnchor, 2> scrfd_anchors16{};
-    std::array<ScrfdAnchor, 2> scrfd_anchors32{};
 };
 
-FaceDetector::FaceDetector() : impl_(std::make_unique<Impl>()) {
-    impl_->scrfd_anchors8 = build_scrfd_anchors(16);
-    impl_->scrfd_anchors16 = build_scrfd_anchors(64);
-    impl_->scrfd_anchors32 = build_scrfd_anchors(256);
-}
+FaceDetector::FaceDetector() : impl_(std::make_unique<Impl>()) {}
 
 FaceDetector::~FaceDetector() = default;
 
@@ -413,7 +382,8 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,
 std::vector<FaceBox> FaceDetector::detect_rgb(const uint8_t* rgb, int width, int height,
                                               float conf_thres, float nms_thres) const {
     if (!loaded_ || !rgb || !is_valid_rgb24_dims(width, height) ||
-        !std::isfinite(conf_thres) || !std::isfinite(nms_thres)) {
+        !std::isfinite(conf_thres) || conf_thres > 1.0f ||
+        !std::isfinite(nms_thres)) {
         return {};
     }
     if (kind_ == FaceModelKind::RetinaFace320) {
@@ -467,9 +437,9 @@ std::vector<FaceBox> FaceDetector::detect_scrfd(const uint8_t* rgb, int width, i
 
     std::vector<FaceBox> proposals;
     proposals.reserve(64);
-    decode_scrfd_stride(impl_->scrfd_anchors8, 8, s8, b8, k8, conf_thres, proposals);
-    decode_scrfd_stride(impl_->scrfd_anchors16, 16, s16, b16, k16, conf_thres, proposals);
-    decode_scrfd_stride(impl_->scrfd_anchors32, 32, s32, b32, k32, conf_thres, proposals);
+    decode_scrfd_stride(8, s8, b8, k8, conf_thres, proposals);
+    decode_scrfd_stride(16, s16, b16, k16, conf_thres, proposals);
+    decode_scrfd_stride(32, s32, b32, k32, conf_thres, proposals);
 
     std::vector<FaceBox> kept = nms(proposals, nms_thres);
     const float pad_x = static_cast<float>(wpad / 2);

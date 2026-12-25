@@ -1105,6 +1105,82 @@ int main() {
         }
     }
 
+    // 10. ReactionTrigger::expire_active(): zero-inference expiry, backwards-ts guard, and idempotency
+    {
+        ReactionConfig ecfg;
+        ecfg.hold_ms = 300;
+        ecfg.cooldown_ms = 2000;
+        ecfg.duration_ms = 1000;
+        ecfg.release_ms = 200;
+        ReactionTrigger et(ecfg);
+
+        // Inactive initial state -> returns false without touching seq or timestamp_ms
+        CHECK(!et.expire_active(1000));
+        CHECK(!et.state().active && et.state().seq == 0 && et.state().timestamp_ms == 0);
+
+        // Fire via gesture update at t=1300 (active_until = 2300, last_ms = 1300)
+        CHECK(!et.update({pc1}, 1280, 720, 1000).active);
+        const auto fired = et.update({pc1}, 1280, 720, 1300);
+        CHECK(fired.active && fired.reaction == ReactionKind::Balloons && fired.trigger_id == 1);
+        const uint64_t seq_fired = fired.seq;
+
+        // Backwards timestamp and pre-expiry timestamp both return false without mutating state
+        CHECK(!et.expire_active(1200));
+        CHECK(et.state().active && et.state().seq == seq_fired && et.state().timestamp_ms == 1300);
+        CHECK(!et.expire_active(2299));
+        CHECK(et.state().active && et.state().seq == seq_fired && et.state().timestamp_ms == 1300);
+
+        // Exact active_until_ms_ transitions true -> false, updates timestamp_ms, increments seq
+        CHECK(et.expire_active(2300));
+        CHECK(!et.state().active);
+        CHECK(et.state().timestamp_ms == 2300);
+        CHECK(et.state().seq == seq_fired + 1);
+        CHECK(et.state().reaction == ReactionKind::Balloons && et.state().trigger_id == 1);
+
+        // Subsequent calls return false without incrementing seq
+        CHECK(!et.expire_active(2300));
+        CHECK(!et.expire_active(3000));
+        CHECK(et.state().seq == seq_fired + 1 && et.state().timestamp_ms == 2300);
+
+        // Manual reaction expiry via expire_active()
+        ReactionTrigger mt(ecfg);
+        const auto man = mt.trigger_manual(ReactionKind::Hearts, 5000);
+        CHECK(man.active && man.reaction == ReactionKind::Hearts && man.trigger_id == 1);
+        const uint64_t man_seq = man.seq;
+        CHECK(!mt.expire_active(5999));
+        CHECK(mt.state().active && mt.state().seq == man_seq);
+        CHECK(mt.expire_active(6000));
+        CHECK(!mt.state().active && mt.state().timestamp_ms == 6000 && mt.state().seq == man_seq + 1);
+        CHECK(!mt.expire_active(6500));
+        CHECK(mt.state().seq == man_seq + 1);
+
+        // Backwards timestamp rejected even when now_ms >= active_until_ms_
+        ReactionTrigger bt(ecfg);
+        bt.update({}, 1280, 720, 5000); // sets last_ms_ = 5000
+        const auto bm = bt.trigger_manual(ReactionKind::Lasers, 1000); // active_until = 2000
+        CHECK(bm.active);
+        const uint64_t bm_seq = bm.seq;
+        CHECK(!bt.expire_active(2500)); // >= active_until (2000), but < last_ms_ (5000) -> ignored!
+        CHECK(bt.state().active && bt.state().seq == bm_seq);
+        CHECK(bt.expire_active(5000)); // >= last_ms_ and >= active_until -> expires!
+        CHECK(!bt.state().active && bt.state().seq == bm_seq + 1 && bt.state().timestamp_ms == 5000);
+
+        // Negative timestamp & INT64_MAX boundary safety
+        ReactionTrigger neg_et(ecfg);
+        const auto nm = neg_et.trigger_manual(ReactionKind::Rain, -5000); // active_until = -4000
+        CHECK(nm.active);
+        CHECK(!neg_et.expire_active(-4001));
+        CHECK(neg_et.expire_active(-4000));
+        CHECK(!neg_et.state().active && neg_et.state().timestamp_ms == -4000);
+
+        ReactionTrigger max_et(ecfg);
+        const int64_t near_max = std::numeric_limits<int64_t>::max() - 10;
+        CHECK(max_et.trigger_manual(ReactionKind::Confetti, near_max).active);
+        CHECK(!max_et.expire_active(std::numeric_limits<int64_t>::max() - 1));
+        CHECK(max_et.expire_active(std::numeric_limits<int64_t>::max()));
+        CHECK(!max_et.state().active);
+    }
+
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";
     return 0;
 }

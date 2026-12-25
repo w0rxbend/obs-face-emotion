@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cmath>
 #include <iostream>
 #include <netinet/in.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <thread>
 
 namespace ofe {
@@ -59,6 +61,13 @@ bool validate_out_svg_path(const std::string& out_svg, std::string& err) {
         }
         if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
             err = "Invalid --out-svg path (target must be a regular file or symlink): '" + out_svg + "'";
+            return false;
+        }
+    } else {
+        const int err_no = errno;
+        if (err_no != ENOENT) {
+            err = "Invalid --out-svg path ('" + out_svg + "'): " +
+                  std::generic_category().message(err_no);
             return false;
         }
     }
@@ -224,6 +233,299 @@ bool validate_and_normalize_models(AppConfig& cfg, std::string& err) {
     return true;
 }
 
+enum class FlagParseStatus {
+    NotMatched,
+    Matched,
+    Error,
+};
+
+FlagParseStatus from_parse_ok(bool ok) {
+    return ok ? FlagParseStatus::Matched : FlagParseStatus::Error;
+}
+
+struct DeferredCliOptions {
+    std::string emotions_csv;
+    bool has_emotions_arg = false;
+    bool include_neutral = false;
+    std::string frame_aspect;
+    bool has_frame_aspect = false;
+    std::string frame_size;
+    bool has_frame_size = false;
+};
+
+class CliArgCursor {
+public:
+    CliArgCursor(int argc, char** argv, std::string& err)
+        : argc_(argc), argv_(argv), err_(err) {}
+
+    bool has_next() const { return index_ < argc_; }
+
+    bool next_flag(std::string& flag) {
+        if (argv_[index_] == nullptr) {
+            err_ = "Invalid CLI argument (null entry)";
+            return false;
+        }
+        flag = argv_[index_++];
+        return true;
+    }
+
+    bool need_val(const std::string& flag, std::string& out) {
+        if (index_ >= argc_ || argv_[index_] == nullptr) {
+            err_ = "Missing value for " + flag;
+            return false;
+        }
+        out = argv_[index_++];
+        return true;
+    }
+
+    bool need_non_empty_val(const std::string& flag, std::string& out) {
+        std::string val;
+        if (!need_val(flag, val)) return false;
+        if (val.empty()) {
+            err_ = "Empty value for " + flag;
+            return false;
+        }
+        out = std::move(val);
+        return true;
+    }
+
+    bool need_non_blank_val(const std::string& flag, std::string& out) {
+        std::string val;
+        if (!need_val(flag, val)) return false;
+        if (trim(val).empty()) {
+            err_ = "Empty value for " + flag;
+            return false;
+        }
+        out = std::move(val);
+        return true;
+    }
+
+    bool parse_int(const std::string& flag, int& target) {
+        std::string val;
+        if (!need_val(flag, val)) return false;
+        if (!parse_strict_int(val, target)) {
+            err_ = "Invalid integer value for " + flag + ": '" + val + "'";
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_i64(const std::string& flag, int64_t& target) {
+        std::string val;
+        if (!need_val(flag, val)) return false;
+        if (!parse_strict_int64(val, target)) {
+            err_ = "Invalid integer value for " + flag + ": '" + val + "'";
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_float(const std::string& flag, float& target) {
+        std::string val;
+        if (!need_val(flag, val)) return false;
+        if (!parse_strict_float(val, target)) {
+            err_ = "Invalid numeric value for " + flag + ": '" + val + "'";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    int argc_ = 0;
+    char** argv_ = nullptr;
+    int index_ = 1;
+    std::string& err_;
+};
+
+bool parse_module_flag(const std::string& flag, AppConfig& cfg) {
+    if (flag == "-l" || flag == "--list-devices") {
+        cfg.list_devices = true;
+    } else if (flag == "--emotion") {
+        cfg.enable_emotion = true;
+    } else if (flag == "--no-emotion") {
+        cfg.enable_emotion = false;
+    } else if (flag == "--camera") {
+        cfg.enable_camera = true;
+    } else if (flag == "--no-camera") {
+        cfg.enable_camera = false;
+    } else if (flag == "--reactions") {
+        cfg.enable_reactions = true;
+    } else if (flag == "--no-reactions") {
+        cfg.enable_reactions = false;
+    } else if (flag == "--auto-frame") {
+        cfg.framing.enabled = true;
+    } else if (flag == "--no-auto-frame") {
+        cfg.framing.enabled = false;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+FlagParseStatus parse_capture_flag(const std::string& flag, CliArgCursor& cursor, AppConfig& cfg) {
+    if (flag == "-d" || flag == "--device") {
+        return from_parse_ok(cursor.need_non_empty_val(flag, cfg.device));
+    }
+    if (flag == "--image") {
+        return from_parse_ok(cursor.need_non_empty_val(flag, cfg.image_path));
+    }
+    if (flag == "--width") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.width));
+    }
+    if (flag == "--height") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.height));
+    }
+    if (flag == "--fps") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.fps));
+    }
+    if (flag == "--face-model") {
+        return from_parse_ok(cursor.need_val(flag, cfg.face_model));
+    }
+    if (flag == "--face-size") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.face_input_size));
+    }
+    if (flag == "--face-conf") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.face_conf));
+    }
+    return FlagParseStatus::NotMatched;
+}
+
+FlagParseStatus parse_emotion_flag(const std::string& flag, CliArgCursor& cursor,
+                                   AppConfig& cfg, DeferredCliOptions& deferred) {
+    if (flag == "-m" || flag == "--model") {
+        return from_parse_ok(cursor.need_val(flag, cfg.emotion_model));
+    }
+    if (flag == "-t" || flag == "--threshold") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.trigger.threshold));
+    }
+    if (flag == "--hysteresis") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.trigger.hysteresis));
+    }
+    if (flag == "--hold-ms") {
+        return from_parse_ok(cursor.parse_i64(flag, cfg.trigger.hold_ms));
+    }
+    if (flag == "--smooth") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.trigger.smooth_alpha));
+    }
+    if (flag == "--emotions") {
+        if (!cursor.need_val(flag, deferred.emotions_csv)) return FlagParseStatus::Error;
+        deferred.has_emotions_arg = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--include-neutral") {
+        deferred.include_neutral = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--calibrate") {
+        cfg.calibrate = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--calibrate-ms") {
+        if (!cursor.parse_i64(flag, cfg.calibrate_ms)) return FlagParseStatus::Error;
+        cfg.calibrate = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--neutral-bias") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.neutral_bias));
+    }
+    if (flag == "--out-svg") {
+        return from_parse_ok(cursor.need_non_empty_val(flag, cfg.out_svg));
+    }
+    return FlagParseStatus::NotMatched;
+}
+
+FlagParseStatus parse_framing_flag(const std::string& flag, CliArgCursor& cursor,
+                                   AppConfig& cfg, DeferredCliOptions& deferred) {
+    if (flag == "--frame-aspect") {
+        if (!cursor.need_non_blank_val(flag, deferred.frame_aspect)) return FlagParseStatus::Error;
+        deferred.has_frame_aspect = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--frame-size") {
+        if (!cursor.need_non_blank_val(flag, deferred.frame_size)) return FlagParseStatus::Error;
+        deferred.has_frame_size = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--frame-fill") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.framing.face_fill));
+    }
+    if (flag == "--frame-headroom") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.framing.headroom));
+    }
+    if (flag == "--frame-min-zoom") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.framing.min_zoom));
+    }
+    if (flag == "--frame-max-zoom") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.framing.max_zoom));
+    }
+    if (flag == "--frame-smooth") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.framing.smooth_tau_sec));
+    }
+    if (flag == "--frame-deadzone") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.framing.deadzone));
+    }
+    if (flag == "--frame-lost-ms") {
+        return from_parse_ok(cursor.parse_i64(flag, cfg.framing.lost_hold_ms));
+    }
+    if (flag == "--jpeg-quality") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.jpeg_quality));
+    }
+    return FlagParseStatus::NotMatched;
+}
+
+FlagParseStatus parse_reactions_flag(const std::string& flag, CliArgCursor& cursor, AppConfig& cfg) {
+    if (flag == "--reaction-hold-ms") {
+        return from_parse_ok(cursor.parse_i64(flag, cfg.reactions.hold_ms));
+    }
+    if (flag == "--reaction-cooldown-ms") {
+        return from_parse_ok(cursor.parse_i64(flag, cfg.reactions.cooldown_ms));
+    }
+    if (flag == "--hand-conf") {
+        return from_parse_ok(cursor.parse_float(flag, cfg.hand_conf));
+    }
+    if (flag == "--hand-skip") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.hand_skip));
+    }
+    return FlagParseStatus::NotMatched;
+}
+
+FlagParseStatus parse_server_and_runtime_flag(const std::string& flag, CliArgCursor& cursor, AppConfig& cfg) {
+    if (flag == "--host") {
+        return from_parse_ok(cursor.need_val(flag, cfg.host));
+    }
+    if (flag == "-p" || flag == "--port") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.port));
+    }
+    if (flag == "--models-dir") {
+        return from_parse_ok(cursor.need_non_empty_val(flag, cfg.models_dir));
+    }
+    if (flag == "--cpu") {
+        cfg.use_vulkan = false;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--threads") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.threads));
+    }
+    if (flag == "--max-frames") {
+        return from_parse_ok(cursor.parse_int(flag, cfg.max_frames));
+    }
+    if (flag == "-q" || flag == "--quiet") {
+        cfg.quiet = true;
+        return FlagParseStatus::Matched;
+    }
+    return FlagParseStatus::NotMatched;
+}
+
+FlagParseStatus dispatch_cli_flag(const std::string& flag, CliArgCursor& cursor,
+                                  AppConfig& cfg, DeferredCliOptions& deferred) {
+    if (parse_module_flag(flag, cfg)) return FlagParseStatus::Matched;
+    if (const auto st = parse_capture_flag(flag, cursor, cfg); st != FlagParseStatus::NotMatched) return st;
+    if (const auto st = parse_emotion_flag(flag, cursor, cfg, deferred); st != FlagParseStatus::NotMatched) return st;
+    if (const auto st = parse_framing_flag(flag, cursor, cfg, deferred); st != FlagParseStatus::NotMatched) return st;
+    if (const auto st = parse_reactions_flag(flag, cursor, cfg); st != FlagParseStatus::NotMatched) return st;
+    return parse_server_and_runtime_flag(flag, cursor, cfg);
+}
+
 } // namespace
 
 void print_cli_help(const char* argv0) {
@@ -299,176 +601,27 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
 
     cfg.threads = std::min(8, static_cast<int>(std::max(1u, std::thread::hardware_concurrency())));
 
-    std::string emotions_csv;
-    bool has_emotions_arg = false;
-    bool include_neutral = false;
-    std::string frame_aspect;
-    bool has_frame_aspect = false;
-    std::string frame_size;
-    bool has_frame_size = false;
-
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == nullptr) {
-            err = "Invalid CLI argument (null entry)";
+    CliArgCursor cursor(argc, argv, err);
+    DeferredCliOptions deferred;
+    while (cursor.has_next()) {
+        std::string flag;
+        if (!cursor.next_flag(flag)) {
             return false;
         }
-        const std::string a = argv[i];
-        auto need_val = [&](const std::string& flag, std::string& out) -> bool {
-            if (i + 1 >= argc || argv[i + 1] == nullptr) {
-                err = "Missing value for " + flag;
-                return false;
-            }
-            out = argv[++i];
-            return true;
-        };
-        auto need_non_empty_val = [&](const std::string& flag, std::string& out) -> bool {
-            std::string val;
-            if (!need_val(flag, val)) return false;
-            if (val.empty()) {
-                err = "Empty value for " + flag;
-                return false;
-            }
-            out = std::move(val);
-            return true;
-        };
-        auto parse_int_arg = [&](const std::string& flag, int& target) -> bool {
-            std::string val;
-            if (!need_val(flag, val)) return false;
-            if (!parse_strict_int(val, target)) {
-                err = "Invalid integer value for " + flag + ": '" + val + "'";
-                return false;
-            }
-            return true;
-        };
-        auto parse_i64_arg = [&](const std::string& flag, int64_t& target) -> bool {
-            std::string val;
-            if (!need_val(flag, val)) return false;
-            if (!parse_strict_int64(val, target)) {
-                err = "Invalid integer value for " + flag + ": '" + val + "'";
-                return false;
-            }
-            return true;
-        };
-        auto parse_float_arg = [&](const std::string& flag, float& target) -> bool {
-            std::string val;
-            if (!need_val(flag, val)) return false;
-            if (!parse_strict_float(val, target)) {
-                err = "Invalid numeric value for " + flag + ": '" + val + "'";
-                return false;
-            }
-            return true;
-        };
-
-        if (a == "-h" || a == "--help") {
+        if (flag == "-h" || flag == "--help") {
             cfg.show_help = true;
             return true;
-        } else if (a == "-v" || a == "--version") {
+        }
+        if (flag == "-v" || flag == "--version") {
             cfg.show_version = true;
             return true;
-        } else if (a == "-l" || a == "--list-devices") {
-            cfg.list_devices = true;
-        } else if (a == "--emotion") {
-            cfg.enable_emotion = true;
-        } else if (a == "--no-emotion") {
-            cfg.enable_emotion = false;
-        } else if (a == "--camera") {
-            cfg.enable_camera = true;
-        } else if (a == "--no-camera") {
-            cfg.enable_camera = false;
-        } else if (a == "--reactions") {
-            cfg.enable_reactions = true;
-        } else if (a == "--no-reactions") {
-            cfg.enable_reactions = false;
-        } else if (a == "--auto-frame") {
-            cfg.framing.enabled = true;
-        } else if (a == "--no-auto-frame") {
-            cfg.framing.enabled = false;
-        } else if (a == "-d" || a == "--device") {
-            if (!need_non_empty_val(a, cfg.device)) return false;
-        } else if (a == "--image") {
-            if (!need_non_empty_val(a, cfg.image_path)) return false;
-        } else if (a == "--models-dir") {
-            if (!need_non_empty_val(a, cfg.models_dir)) return false;
-        } else if (a == "-m" || a == "--model") {
-            if (!need_val(a, cfg.emotion_model)) return false;
-        } else if (a == "-t" || a == "--threshold") {
-            if (!parse_float_arg(a, cfg.trigger.threshold)) return false;
-        } else if (a == "--hysteresis") {
-            if (!parse_float_arg(a, cfg.trigger.hysteresis)) return false;
-        } else if (a == "--hold-ms") {
-            if (!parse_i64_arg(a, cfg.trigger.hold_ms)) return false;
-        } else if (a == "--smooth") {
-            if (!parse_float_arg(a, cfg.trigger.smooth_alpha)) return false;
-        } else if (a == "--emotions") {
-            if (!need_val(a, emotions_csv)) return false;
-            has_emotions_arg = true;
-        } else if (a == "--include-neutral") {
-            include_neutral = true;
-        } else if (a == "--calibrate") {
-            cfg.calibrate = true;
-        } else if (a == "--calibrate-ms") {
-            if (!parse_i64_arg(a, cfg.calibrate_ms)) return false;
-            cfg.calibrate = true;
-        } else if (a == "--neutral-bias") {
-            if (!parse_float_arg(a, cfg.neutral_bias)) return false;
-        } else if (a == "--face-model") {
-            if (!need_val(a, cfg.face_model)) return false;
-        } else if (a == "--face-size") {
-            if (!parse_int_arg(a, cfg.face_input_size)) return false;
-        } else if (a == "--face-conf") {
-            if (!parse_float_arg(a, cfg.face_conf)) return false;
-        } else if (a == "--frame-aspect") {
-            if (!need_non_empty_val(a, frame_aspect)) return false;
-            has_frame_aspect = true;
-        } else if (a == "--frame-size") {
-            if (!need_non_empty_val(a, frame_size)) return false;
-            has_frame_size = true;
-        } else if (a == "--frame-fill") {
-            if (!parse_float_arg(a, cfg.framing.face_fill)) return false;
-        } else if (a == "--frame-headroom") {
-            if (!parse_float_arg(a, cfg.framing.headroom)) return false;
-        } else if (a == "--frame-min-zoom") {
-            if (!parse_float_arg(a, cfg.framing.min_zoom)) return false;
-        } else if (a == "--frame-max-zoom") {
-            if (!parse_float_arg(a, cfg.framing.max_zoom)) return false;
-        } else if (a == "--frame-smooth") {
-            if (!parse_float_arg(a, cfg.framing.smooth_tau_sec)) return false;
-        } else if (a == "--frame-deadzone") {
-            if (!parse_float_arg(a, cfg.framing.deadzone)) return false;
-        } else if (a == "--frame-lost-ms") {
-            if (!parse_i64_arg(a, cfg.framing.lost_hold_ms)) return false;
-        } else if (a == "--jpeg-quality") {
-            if (!parse_int_arg(a, cfg.jpeg_quality)) return false;
-        } else if (a == "--reaction-hold-ms") {
-            if (!parse_i64_arg(a, cfg.reactions.hold_ms)) return false;
-        } else if (a == "--reaction-cooldown-ms") {
-            if (!parse_i64_arg(a, cfg.reactions.cooldown_ms)) return false;
-        } else if (a == "--hand-conf") {
-            if (!parse_float_arg(a, cfg.hand_conf)) return false;
-        } else if (a == "--hand-skip") {
-            if (!parse_int_arg(a, cfg.hand_skip)) return false;
-        } else if (a == "--host") {
-            if (!need_val(a, cfg.host)) return false;
-        } else if (a == "-p" || a == "--port") {
-            if (!parse_int_arg(a, cfg.port)) return false;
-        } else if (a == "--out-svg") {
-            if (!need_non_empty_val(a, cfg.out_svg)) return false;
-        } else if (a == "--width") {
-            if (!parse_int_arg(a, cfg.width)) return false;
-        } else if (a == "--height") {
-            if (!parse_int_arg(a, cfg.height)) return false;
-        } else if (a == "--fps") {
-            if (!parse_int_arg(a, cfg.fps)) return false;
-        } else if (a == "--cpu") {
-            cfg.use_vulkan = false;
-        } else if (a == "--threads") {
-            if (!parse_int_arg(a, cfg.threads)) return false;
-        } else if (a == "--max-frames") {
-            if (!parse_int_arg(a, cfg.max_frames)) return false;
-        } else if (a == "-q" || a == "--quiet") {
-            cfg.quiet = true;
-        } else {
-            err = "Unknown option: " + a + " (use --help)";
+        }
+        const FlagParseStatus st = dispatch_cli_flag(flag, cursor, cfg, deferred);
+        if (st == FlagParseStatus::Error) {
+            return false;
+        }
+        if (st == FlagParseStatus::NotMatched) {
+            err = "Unknown option: " + flag + " (use --help)";
             return false;
         }
     }
@@ -477,24 +630,20 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         return true;
     }
 
-    if (has_emotions_arg) {
-        if (!parse_emotion_list(emotions_csv, cfg.trigger.enabled, err)) {
-            return false;
-        }
+    if (deferred.has_emotions_arg &&
+        !parse_emotion_list(deferred.emotions_csv, cfg.trigger.enabled, err)) {
+        return false;
     }
-    if (include_neutral) {
+    if (deferred.include_neutral) {
         cfg.trigger.enabled[5] = true;
     }
-
-    if (has_frame_aspect) {
-        if (!parse_aspect_ratio(frame_aspect, cfg.framing.target_aspect, err)) {
-            return false;
-        }
+    if (deferred.has_frame_aspect &&
+        !parse_aspect_ratio(deferred.frame_aspect, cfg.framing.target_aspect, err)) {
+        return false;
     }
-    if (has_frame_size) {
-        if (!parse_frame_size(frame_size, cfg.req_frame_width, cfg.req_frame_height, err)) {
-            return false;
-        }
+    if (deferred.has_frame_size &&
+        !parse_frame_size(deferred.frame_size, cfg.req_frame_width, cfg.req_frame_height, err)) {
+        return false;
     }
 
     return validate_app_config(cfg, err);

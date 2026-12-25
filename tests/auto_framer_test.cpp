@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -764,10 +765,36 @@ void test_async_video_worker_and_jpeg_edges() {
             worker.stop();
             CHECK(!worker.is_running());
         }
+
+        // Concurrent submit()/stop() stress test (verified under TSan and ASan/UBSan):
+        // multiple producer threads hammer submit() across stop() boundaries.
+        for (int iter = 0; iter < 25; ++iter) {
+            CHECK(worker.start(&srv, 64, 48, 80));
+            std::atomic<bool> stop_producers{false};
+            std::atomic<int> started_producers{0};
+            auto producer_fn = [&]() {
+                started_producers.fetch_add(1, std::memory_order_release);
+                while (!stop_producers.load(std::memory_order_acquire)) {
+                    worker.submit(valid_rgb, 64, 48, CropRect{0, 0, 64, 48});
+                }
+            };
+            std::thread p1(producer_fn);
+            std::thread p2(producer_fn);
+            while (started_producers.load(std::memory_order_acquire) < 2) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            worker.stop();
+            CHECK(!worker.is_running());
+            stop_producers.store(true, std::memory_order_release);
+            p1.join();
+            p2.join();
+            CHECK(worker.encode_error_count() == 0);
+        }
         srv.stop();
     }
 
-    // JpegEncoder edge cases (invalid dims, quality clamping, buffer grow & shrink reuse)
+    // JpegEncoder edge cases (invalid dims, quality clamping, buffer grow & shrink reuse, reset)
     {
         JpegEncoder enc;
         std::vector<uint8_t> out;
@@ -795,6 +822,13 @@ void test_async_video_worker_and_jpeg_edges() {
               out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
 
         CHECK(enc.encode_rgb(small_rgb.data(), 32, 24, 98, out, jerr));
+        CHECK(out.size() > 64 && out[0] == 0xFF && out[1] == 0xD8 &&
+              out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
+
+        // reset() releases internal compressor/buffer and allows clean subsequent re-encoding
+        enc.reset();
+        enc.reset();
+        CHECK(enc.encode_rgb(small_rgb.data(), 32, 24, 85, out, jerr));
         CHECK(out.size() > 64 && out[0] == 0xFF && out[1] == 0xD8 &&
               out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9);
     }
@@ -1736,6 +1770,315 @@ void test_capture_health_state_machine() {
     }
 }
 
+void test_b2_post_reset_blink_clamping_motion_and_blending() {
+    // (a) Post-reset single-frame blink honors lost_hold_ms without resetting 1-Euro filters,
+    //     while an immediate post-reset empty frame (no re-acquisition) still skips holding
+    {
+        AutoFrameConfig cfg;
+        cfg.face_fill = 0.35f;
+        cfg.min_zoom = 1.0f;
+        cfg.max_zoom = 3.0f;
+        cfg.smooth_tau_sec = 0.25f;
+        cfg.deadzone = 0.05f;
+        cfg.lost_hold_ms = 1000;
+        AutoFramer framer(cfg);
+
+        FaceBox left_f{180.0f, 250.0f, 280.0f, 390.0f, 0.98f, false, {}};
+        FaceBox right_f{920.0f, 250.0f, 1020.0f, 390.0f, 0.98f, false, {}};
+        FaceBox right_spike{820.0f, 140.0f, 1120.0f, 500.0f, 0.98f, false, {}}; // huge single-frame scale spike
+
+        framer.update({left_f}, 1280, 720, 1000);
+        framer.reset();
+
+        // Immediate empty frame after reset() skips holding (has_last_face_ == false)
+        const auto r_empty_after_reset = framer.update({}, 1280, 720, 1033);
+        CHECK(!r_empty_after_reset.state.tracking && !r_empty_after_reset.state.holding);
+
+        // Reset again, re-acquire face on far right (gimbal still slewing, force_recenter_ active)
+        framer.reset();
+        const auto r_acq = framer.update({right_f}, 1280, 720, 2000);
+        CHECK(r_acq.state.tracking && !r_acq.state.holding);
+
+        // Single-frame empty blink within lost_hold_ms MUST honor holding == true
+        const auto r_blink = framer.update({}, 1280, 720, 2033);
+        CHECK(!r_blink.state.tracking && r_blink.state.holding);
+
+        // Backwards-timestamp empty blink while post-reset holding also keeps holding == true
+        const auto r_blink_back = framer.update({}, 1280, 720, 2010);
+        CHECK(!r_blink_back.state.tracking && r_blink_back.state.holding);
+
+        // Compare resuming with a 2x scale spike after blink vs a fresh framer whose 1-Euro filter was reset:
+        // because the blink did NOT set face_lost_expired_, the +/-18% outlier clamp stays active!
+        AutoFramer fresh_framer(cfg);
+        fresh_framer.update({left_f}, 1280, 720, 1000);
+        fresh_framer.reset();
+        fresh_framer.update({right_f}, 1280, 720, 2000);
+        // Expire hold on fresh_framer so its 1-Euro filter WILL reset on re-acquisition
+        fresh_framer.update({}, 1280, 720, 3500);
+        const auto r_after_blink = framer.update({right_spike}, 1280, 720, 2066);
+        const auto r_after_expire = fresh_framer.update({right_spike}, 1280, 720, 3533);
+        CHECK(r_after_blink.state.tracking);
+        CHECK(r_after_blink.crop_px.h < r_after_expire.crop_px.h);
+    }
+
+    // (b) state.face.{x,y,w,h} strictly clamped to [0, 1] for off-frame and extreme boxes
+    {
+        for (bool enabled : {true, false}) {
+            AutoFrameConfig cfg;
+            cfg.enabled = enabled;
+            AutoFramer framer(cfg);
+
+            const FaceBox off_left_top{-300.0f, -200.0f, -50.0f, -20.0f, 0.95f, false, {}};
+            const auto r_lt = framer.update({off_left_top}, 1280, 720, 1000);
+            CHECK(r_lt.state.face.valid);
+            CHECK(r_lt.state.face.x == 0.0f && r_lt.state.face.y == 0.0f);
+            CHECK(r_lt.state.face.w >= 0.0f && r_lt.state.face.w <= 1.0f);
+            CHECK(r_lt.state.face.h >= 0.0f && r_lt.state.face.h <= 1.0f);
+
+            const FaceBox off_right_bot{1200.0f, 700.0f, 3000.0f, 2000.0f, 0.95f, false, {}};
+            const auto r_rb = framer.update({off_right_bot}, 1280, 720, 1033);
+            CHECK(r_rb.state.face.valid);
+            CHECK(r_rb.state.face.x == 1.0f && r_rb.state.face.y == 1.0f);
+            CHECK(r_rb.state.face.w == 1.0f && r_rb.state.face.h == 1.0f);
+
+            // Large finite boxes accepted by select_face() still clamp state.face.{x,y,w,h} to [0, 1]
+            const FaceBox huge_pos{1.0e18f, 1.0e18f, 1.0001e18f, 1.0001e18f, 0.95f, false, {}};
+            const auto r_hp = framer.update({huge_pos}, 1280, 720, 1066);
+            CHECK(r_hp.state.face.valid);
+            CHECK(r_hp.state.face.x == 1.0f && r_hp.state.face.y == 1.0f);
+            CHECK(r_hp.state.face.w == 1.0f && r_hp.state.face.h == 1.0f);
+
+            const FaceBox huge_neg{-1.0001e18f, -1.0001e18f, -1.0e18f, -1.0e18f, 0.95f, false, {}};
+            const auto r_hn = framer.update({huge_neg}, 1280, 720, 1100);
+            CHECK(r_hn.state.face.valid);
+            CHECK(r_hn.state.face.x == 0.0f && r_hn.state.face.y == 0.0f);
+            CHECK(r_hn.state.face.w == 1.0f && r_hn.state.face.h == 1.0f);
+
+            // Extreme-width finite box (3e38f wide, 1px tall) also clamps state.face.{x,w} to 1.0f
+            const FaceBox extreme_wide{0.0f, 100.0f, 3.0e38f, 101.0f, 0.95f, false, {}};
+            const auto r_ew = framer.update({extreme_wide}, 1280, 720, 1133);
+            CHECK(r_ew.state.face.valid);
+            CHECK(r_ew.state.face.x == 1.0f && r_ew.state.face.w == 1.0f);
+            CHECK(r_ew.state.face.y >= 0.0f && r_ew.state.face.y <= 1.0f);
+            CHECK(r_ew.state.face.h >= 0.0f && r_ew.state.face.h <= 1.0f);
+        }
+    }
+
+    // (c) Asymmetric landmark anchoring & extreme-landmark cand_cy overflow fallback
+    {
+        AutoFrameConfig cfg;
+        cfg.face_fill = 0.35f;
+        cfg.headroom = 0.40f;
+        cfg.min_zoom = 1.0f;
+        cfg.max_zoom = 2.5f;
+        cfg.deadzone = 0.0f;
+
+        FaceBox box_only{590.0f, 250.0f, 690.0f, 390.0f, 0.98f, false, {}};
+        FaceBox asym_lm = box_only;
+        asym_lm.has_landmarks = true;
+        asym_lm.landmarks = {{{660.0f, 270.0f}, {700.0f, 270.0f}, {690.0f, 300.0f},
+                              {665.0f, 340.0f}, {695.0f, 340.0f}}};
+
+        AutoFramer f_box(cfg);
+        AutoFramer f_lm(cfg);
+        const auto r_box = f_box.update({box_only}, 1280, 720, 1000);
+        const auto r_lm = f_lm.update({asym_lm}, 1280, 720, 1000);
+        // Eyes/nose shifted right (+40/+50px) and up -> crop shifts right & up relative to plain box center
+        CHECK(r_lm.crop_px.x > r_box.crop_px.x + 15.0f);
+        CHECK(r_lm.crop_px.y < r_box.crop_px.y - 10.0f);
+
+        // Extreme landmark cand_cy overflow (eye_mid_y + 0.16 * box_h -> +Inf) falls back to box_cx/box_cy
+        AutoFrameConfig port_cfg;
+        port_cfg.target_aspect = 0.5f; // max_w = 360, half_tw = 180 -> cx in [180, 1100]
+        port_cfg.min_zoom = 1.0f;
+        port_cfg.max_zoom = 2.0f;
+        AutoFramer f_ovf(port_cfg);
+
+        FaceBox ovf_lm{639.5f, 0.0f, 640.5f, 3.0e38f, 0.95f, true,
+                       {{{1200.0f, 3.3e38f}, {1200.0f, 3.3e38f}, {1200.0f, 3.3e38f},
+                         {1200.0f, 3.3e38f}, {1200.0f, 3.3e38f}}}};
+        const auto r_ovf = f_ovf.update({ovf_lm}, 1280, 720, 1000);
+        CHECK(r_ovf.tracked_face_index == 0);
+        // Fallback uses box_cx = 640 (crop_px.x == 460), NOT landmark-pulled cx = 920 (crop_px.x == 740)
+        CHECK(std::abs(r_ovf.crop_px.x - 460.0f) < 1.0f);
+        CHECK(std::isfinite(r_ovf.crop_px.y) && r_ovf.crop_px.y >= 0.0f);
+        CHECK(r_ovf.state.face.x >= 0.0f && r_ovf.state.face.x <= 1.0f);
+        CHECK(r_ovf.state.face.y >= 0.0f && r_ovf.state.face.y <= 1.0f);
+    }
+
+    // (d) Vertical motion_vy (down & up) and scale-only rvz energy
+    {
+        auto mk = [](float cx, float cy, float w, float h) {
+            return FaceBox{cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f, 0.96f, false, {}};
+        };
+
+        AutoFramer fv;
+        int64_t t = 1000;
+        fv.update({mk(640.0f, 160.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        FramingResult r_down{};
+        for (int i = 1; i <= 10; ++i) {
+            t += 33;
+            r_down = fv.update({mk(640.0f, 160.0f + i * 24.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        }
+        CHECK(r_down.state.motion_vy > 0.25f);
+        CHECK(std::abs(r_down.state.motion_vx) < 0.05f);
+        CHECK(r_down.state.motion_energy > 0.25f);
+
+        FramingResult r_up{};
+        for (int i = 1; i <= 14; ++i) {
+            t += 33;
+            r_up = fv.update({mk(640.0f, 400.0f - i * 20.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        }
+        CHECK(r_up.state.motion_vy < -0.25f);
+        CHECK(r_up.state.motion_energy > 0.25f);
+
+        // Scale-only (rvz): stationary center (640, 360) with steadily growing face size
+        AutoFramer fs;
+        int64_t ts = 1000;
+        fs.update({mk(640.0f, 360.0f, 90.0f, 110.0f)}, 1280, 720, ts);
+        FramingResult r_scale{};
+        for (int i = 1; i <= 10; ++i) {
+            ts += 33;
+            const float w = 90.0f + i * 16.0f;
+            const float h = 110.0f + i * 20.0f;
+            r_scale = fs.update({mk(640.0f, 360.0f, w, h)}, 1280, 720, ts);
+        }
+        CHECK(std::abs(r_scale.state.motion_vx) < 0.05f);
+        CHECK(std::abs(r_scale.state.motion_vy) < 0.05f);
+        CHECK(r_scale.state.motion_energy > 0.20f);
+    }
+
+    // (e) Boundary-contact velocity zeroing on pan & zoom reversal
+    {
+        AutoFrameConfig bcfg;
+        bcfg.face_fill = 0.35f;
+        bcfg.min_zoom = 1.0f;
+        bcfg.max_zoom = 2.5f;
+        bcfg.smooth_tau_sec = 0.12f;
+        bcfg.deadzone = 0.0f;
+        AutoFramer bf(bcfg);
+
+        // Start zoomed-in near right edge, then grow face (zooming out so right boundary contracts onto cur_cx_)
+        FaceBox small_right{1120.0f, 280.0f, 1200.0f, 380.0f, 0.98f, false, {}};
+        int64_t t = 1000;
+        auto r_edge = bf.update({small_right}, 1280, 720, t);
+        for (int i = 0; i < 15; ++i) {
+            t += 33;
+            r_edge = bf.update({small_right}, 1280, 720, t);
+        }
+        CHECK(std::abs((r_edge.crop_px.x + r_edge.crop_px.w) - 1280.0f) < 1.0f);
+
+        // Push outward against right border while expanding crop width (triggers boundary clamp & vel_cx_ = 0)
+        FaceBox wider_right{1060.0f, 220.0f, 1260.0f, 460.0f, 0.98f, false, {}};
+        for (int i = 0; i < 6; ++i) {
+            t += 33;
+            r_edge = bf.update({wider_right}, 1280, 720, t);
+        }
+        CHECK(r_edge.crop_px.x + r_edge.crop_px.w <= 1280.01f);
+
+        // Immediately reverse target to far left -> moves strictly left on the very first reversal step
+        FaceBox far_left{80.0f, 280.0f, 180.0f, 400.0f, 0.98f, false, {}};
+        t += 33;
+        const auto r_rev = bf.update({far_left}, 1280, 720, t);
+        CHECK(r_rev.crop_px.x < r_edge.crop_px.x);
+
+        // Zoom boundary contact (hit max_zoom = 2.5 -> min_crop_h = 288, then reverse to large face)
+        AutoFramer zf(bcfg);
+        FaceBox near_min{601.0f, 311.5f, 679.0f, 408.5f, 0.98f, false, {}}; // 78x97 -> desired_h ~= 287.7 <= 288
+        FaceBox huge_center{460.0f, 140.0f, 820.0f, 580.0f, 0.98f, false, {}};
+        int64_t tz = 1000;
+        auto r_zmin = zf.update({near_min}, 1280, 720, tz);
+        CHECK(std::abs(r_zmin.crop_px.h - (720.0f / 2.5f)) < 1.0f);
+        tz += 33;
+        const auto r_zrev = zf.update({huge_center}, 1280, 720, tz);
+        CHECK(r_zrev.crop_px.h > r_zmin.crop_px.h);
+    }
+
+    // (f) FrameMotionMeter: 349ms non-stall vs 350ms/351ms stall boundary (350*0.001 > 0.35 in binary64)
+    //     and 0 < w_sum <= 0.15f velocity decay
+    {
+        FrameMotionMeter m349;
+        FrameMotionMeter m350;
+        FrameMotionMeter m351;
+        const auto b0 = make_blob(128, 72, 16, 20, 24, 32);
+        const auto b1 = make_blob(128, 72, 40, 20, 24, 32);
+        const auto b2 = make_blob(128, 72, 88, 20, 24, 32);
+
+        m349.update(b0.data(), 128, 72, 1000);
+        m350.update(b0.data(), 128, 72, 1000);
+        m351.update(b0.data(), 128, 72, 1000);
+        const auto p349 = m349.update(b1.data(), 128, 72, 1033);
+        const auto p350 = m350.update(b1.data(), 128, 72, 1033);
+        const auto p351 = m351.update(b1.data(), 128, 72, 1033);
+        CHECK(p349.energy > 0.15f && std::abs(p349.energy - p351.energy) < 1e-6f);
+
+        // 349ms gap (raw_dt = 0.349 <= 0.35): normal measurement computes positive vx
+        const auto s349 = m349.update(b2.data(), 128, 72, 1033 + 349);
+        // 350ms (350 * 0.001 > 0.35 in IEEE-754 double) and 351ms: stall branch decays energy & clears centroid
+        const auto s350 = m350.update(b2.data(), 128, 72, 1033 + 350);
+        const auto s351 = m351.update(b2.data(), 128, 72, 1033 + 351);
+        CHECK(s349.vx > 0.10f);
+        CHECK(s350.vx == 0.0f && s351.vx == 0.0f);
+        CHECK(s349.energy > s350.energy && s349.energy > s351.energy);
+        CHECK(s350.energy < p350.energy && s351.energy < p351.energy);
+
+        // 0 < w_sum <= 0.15f velocity decay branch: single grid cell delta (~0.1189 in (0, 0.15])
+        FrameMotionMeter msub;
+        msub.update(b0.data(), 128, 72, 1000);
+        msub.update(b1.data(), 128, 72, 1033);
+        const auto s_fast = msub.update(b2.data(), 128, 72, 1066);
+        CHECK(s_fast.vx > 0.15f);
+
+        // Perturb only the sample point of grid cell (gx=0, gy=0) -> (sx=2, sy=2) by +40 luma
+        // gated = 40/255 - 0.038 ~= 0.1189 -> 0 < w_sum <= 0.15f
+        std::vector<uint8_t> sub_thresh = b2;
+        const size_t px_off = (static_cast<size_t>(2) * 128 + 2) * 3;
+        sub_thresh[px_off + 0] = 60;
+        sub_thresh[px_off + 1] = 60;
+        sub_thresh[px_off + 2] = 60;
+        const auto s_decay = msub.update(sub_thresh.data(), 128, 72, 1100);
+        CHECK(s_decay.vx > 0.0f && s_decay.vx < s_fast.vx);
+        // Because has_centroid_ was cleared in the else branch, jumping far left on the next frame
+        // does not spike negative velocity!
+        const auto s_after_clear = msub.update(b0.data(), 128, 72, 1133);
+        CHECK(s_after_clear.vx >= 0.0f);
+    }
+
+    // (g) blend_frame_motion intermediate smoothstep01 interpolation
+    {
+        // Exact midpoint of both smoothstep ramps:
+        // face_speed = 0.14 in [0.04, 0.24] -> t = 0.5 -> face_dom = 0.5
+        // body.energy = 0.125 in [0.05, 0.20] -> t = 0.5 -> body_dom = 0.5
+        // w_body = (1 - 0.5) * 0.5 = 0.25
+        FramingState st_mid{};
+        st_mid.motion_energy = 0.10f;
+        st_mid.motion_vx = 0.14f;
+        st_mid.motion_vy = 0.0f;
+        FrameMotionSample body_mid{0.125f, -0.80f, 0.80f}; // body_vx = -0.10, body_vy = +0.10
+        blend_frame_motion(st_mid, body_mid);
+        CHECK(std::abs(st_mid.motion_energy - 0.125f) < 1e-5f);
+        CHECK(std::abs(st_mid.motion_vx - 0.08f) < 1e-5f);
+        CHECK(std::abs(st_mid.motion_vy - 0.025f) < 1e-5f);
+
+        // Asymmetric cubic Hermite check:
+        // face_speed = 0.09 -> t_f = 0.25 -> face_dom = 3*(0.25)^2 - 2*(0.25)^3 = 0.15625
+        // body.energy = 0.1625 -> t_b = 0.75 -> body_dom = 3*(0.75)^2 - 2*(0.75)^3 = 0.84375
+        // w_body = (1 - 0.15625) * 0.84375 = 0.7119140625
+        FramingState st_asym{};
+        st_asym.motion_energy = 0.20f;
+        st_asym.motion_vx = 0.09f;
+        st_asym.motion_vy = 0.0f;
+        FrameMotionSample body_asym{0.1625f, 1.0f, -0.5f};
+        blend_frame_motion(st_asym, body_asym);
+        const float w_expected = (1.0f - 0.15625f) * 0.84375f;
+        const float exp_vx = 0.09f + (0.1625f - 0.09f) * w_expected;
+        const float exp_vy = 0.0f + (-0.08125f - 0.0f) * w_expected;
+        CHECK(std::abs(st_asym.motion_energy - 0.20f) < 1e-5f);
+        CHECK(std::abs(st_asym.motion_vx - exp_vx) < 1e-5f);
+        CHECK(std::abs(st_asym.motion_vy - exp_vy) < 1e-5f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1751,6 +2094,7 @@ int main() {
     test_bilinear_crop_and_reset_clamps();
     test_b02_numerical_stability_and_overflow_safety();
     test_capture_health_state_machine();
+    test_b2_post_reset_blink_clamping_motion_and_blending();
 
     std::cout << "All auto-framer, CaptureHealth, JPEG, and decoupled ObsServer tests passed!\n";
     return 0;

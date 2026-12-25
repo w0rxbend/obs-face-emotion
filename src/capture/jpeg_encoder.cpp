@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
 #include <turbojpeg.h>
 
 namespace ofe {
@@ -13,6 +14,10 @@ constexpr int kMaxJpegDim = 8192;
 } // namespace
 
 JpegEncoder::~JpegEncoder() {
+    reset();
+}
+
+void JpegEncoder::reset() {
     if (buf_) {
         tjFree(buf_);
         buf_ = nullptr;
@@ -82,7 +87,12 @@ bool JpegEncoder::encode_rgb(const uint8_t* rgb, int width, int height, int qual
     }
 
     const size_t sz = static_cast<size_t>(jpeg_size);
-    out.assign(buf_, buf_ + sz);
+    try {
+        out.assign(buf_, buf_ + sz);
+    } catch (const std::bad_alloc&) {
+        err = "JPEG encode OOM";
+        return false;
+    }
     return true;
 }
 

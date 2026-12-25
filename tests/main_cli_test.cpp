@@ -1,12 +1,16 @@
 #include "capture/jpeg_encoder.hpp"
+#include "cli_runtime.hpp"
 #include "test_macros.hpp"
 
 #include <cerrno>
+#include <climits>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <poll.h>
+#include <sstream>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -16,13 +20,21 @@ namespace {
 
 struct CmdResult {
     int exit_code = -1;
+    bool signaled = false;
+    int term_sig = 0;
     std::string out;
     std::string err;
 };
 
+struct RunBinaryOptions {
+    std::filesystem::path cwd{};
+    int signal_on_trigger = 0;
+    std::string trigger_substring{};
+};
+
 CmdResult run_binary(const std::string& bin_path,
                      const std::vector<std::string>& args,
-                     const std::filesystem::path& cwd = {}) {
+                     const RunBinaryOptions& opts = {}) {
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     CHECK(::pipe(out_pipe) == 0);
@@ -38,7 +50,7 @@ CmdResult run_binary(const std::string& bin_path,
         ::close(out_pipe[1]);
         ::close(err_pipe[0]);
         ::close(err_pipe[1]);
-        if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+        if (!opts.cwd.empty() && ::chdir(opts.cwd.c_str()) != 0) {
             _exit(126);
         }
 
@@ -57,6 +69,7 @@ CmdResult run_binary(const std::string& bin_path,
     ::close(err_pipe[1]);
 
     CmdResult res;
+    bool signal_sent = false;
     pollfd pfds[2] = {
         {out_pipe[0], POLLIN, 0},
         {err_pipe[0], POLLIN, 0},
@@ -64,7 +77,7 @@ CmdResult run_binary(const std::string& bin_path,
     int open_fds = 2;
     char buf[4096];
     while (open_fds > 0) {
-        const int pr = ::poll(pfds, 2, 10000);
+        const int pr = ::poll(pfds, 2, 45000);
         if (pr < 0 && errno == EINTR) continue;
         CHECK(pr > 0);
         for (int i = 0; i < 2; ++i) {
@@ -73,6 +86,11 @@ CmdResult run_binary(const std::string& bin_path,
                 const ssize_t n = ::read(pfds[i].fd, buf, sizeof(buf));
                 if (n > 0) {
                     (i == 0 ? res.out : res.err).append(buf, static_cast<size_t>(n));
+                    if (i == 0 && opts.signal_on_trigger != 0 && !signal_sent &&
+                        res.out.find(opts.trigger_substring) != std::string::npos) {
+                        CHECK(::kill(pid, opts.signal_on_trigger) == 0);
+                        signal_sent = true;
+                    }
                 } else if (n == 0 || (n < 0 && errno != EINTR)) {
                     ::close(pfds[i].fd);
                     pfds[i].fd = -1;
@@ -86,8 +104,662 @@ CmdResult run_binary(const std::string& bin_path,
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(status)) {
         res.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        res.signaled = true;
+        res.term_sig = WTERMSIG(status);
+    }
+    if (opts.signal_on_trigger != 0) {
+        CHECK(signal_sent);
     }
     return res;
+}
+
+void write_dummy_model_pair(const std::filesystem::path& dir, const std::string& stem) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    CHECK(!ec);
+    {
+        std::ofstream p(dir / (stem + ".ncnn.param"));
+        p << "7767517\n0 0\n";
+    }
+    {
+        std::ofstream b(dir / (stem + ".ncnn.bin"), std::ios::binary);
+        b << "bin";
+    }
+}
+
+void test_device_selection_seam() {
+    const std::vector<ofe::VideoDeviceInfo> sample_devs = {
+        {0, "/dev/video0", "Front Cam", "uvcvideo", "usb-0", {"MJPG", "YUYV"}},
+        {1, "/dev/video2", "USB Cam", "uvcvideo", "usb-1", {"MJPG"}},
+        {2, "/dev/video4", "Capture Card", "uvcvideo", "usb-2", {"YUYV"}},
+    };
+
+    // Explicit /dev/ path bypasses list_devices completely
+    {
+        bool listed = false;
+        ofe::DeviceSelectIO io{
+            [&]() {
+                listed = true;
+                return sample_devs;
+            },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            nullptr,
+            nullptr,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(ofe::select_device("/dev/video9", io, chosen, err));
+        CHECK(chosen == "/dev/video9");
+        CHECK(!listed);
+    }
+
+    // Invalid explicit --device fails before listing devices
+    {
+        bool listed = false;
+        ofe::DeviceSelectIO io{
+            [&]() {
+                listed = true;
+                return sample_devs;
+            },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            nullptr,
+            nullptr,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("bad0", io, chosen, err));
+        CHECK(err.find("Invalid --device argument: bad0") != std::string::npos);
+        CHECK(!listed);
+    }
+
+    // Explicit valid / out-of-range numeric index
+    {
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            nullptr,
+            nullptr,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(ofe::select_device("1", io, chosen, err));
+        CHECK(chosen == "/dev/video2");
+
+        CHECK(!ofe::select_device("7", io, chosen, err));
+        CHECK(err.find("Device index out of range: 7") != std::string::npos);
+    }
+
+    // Empty device list
+    {
+        ofe::DeviceSelectIO io{
+            []() { return std::vector<ofe::VideoDeviceInfo>{}; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            nullptr,
+            nullptr,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err.find("No V4L2 video capture devices found") != std::string::npos);
+    }
+
+    // Non-interactive stdin auto-selects first device
+    {
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return false; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            nullptr,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(ofe::select_device("", io, chosen, err));
+        CHECK(chosen == "/dev/video0");
+        CHECK(out.str().find("Non-interactive stdin: auto-selected [0] /dev/video0") != std::string::npos);
+    }
+
+    // Interactive: default Enter (empty line and whitespace-only line)
+    for (const char* input_line : {"\n", "   \t \n"}) {
+        std::istringstream in(input_line);
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(ofe::select_device("", io, chosen, err));
+        CHECK(chosen == "/dev/video0");
+        CHECK(out.str().find("Select device index [0]: ") != std::string::npos);
+    }
+
+    // Interactive: valid index (including surrounding whitespace)
+    {
+        std::istringstream in(" 2 \n");
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(ofe::select_device("", io, chosen, err));
+        CHECK(chosen == "/dev/video4");
+    }
+
+    // Interactive: out-of-range index
+    {
+        std::istringstream in("99\n");
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err == "Invalid selection: 99");
+    }
+
+    // Interactive: non-numeric / malformed inputs
+    for (const char* bad_input : {"abc\n", "-1\n", "+0\n", "1abc\n"}) {
+        std::istringstream in(bad_input);
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err.find("Invalid numeric selection:") != std::string::npos);
+    }
+
+    // Interactive: EOF on stdin
+    {
+        std::istringstream in("");
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Ready; },
+            []() { return false; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err.find("EOF or read error") != std::string::npos);
+    }
+
+    // Interactive: poll error on stdin
+    {
+        std::istringstream in("0\n");
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            []() { return ofe::InputWaitStatus::Error; },
+            []() { return false; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err.find("poll error on stdin") != std::string::npos);
+    }
+
+    // Interactive: interrupted during wait_for_input prints trailing '\n'
+    {
+        bool stopped = false;
+        std::istringstream in("0\n");
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            [&]() {
+                stopped = true;
+                return ofe::InputWaitStatus::Interrupted;
+            },
+            [&]() { return stopped; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err == "Interrupted");
+        CHECK(out.str().find("Select device index [0]: \n") != std::string::npos);
+    }
+
+    // Interactive: interrupted during stdin getline prints trailing '\n'
+    {
+        bool stopped = false;
+        std::istringstream in("");
+        std::ostringstream out;
+        ofe::DeviceSelectIO io{
+            [&]() { return sample_devs; },
+            []() { return true; },
+            [&]() {
+                stopped = true;
+                return ofe::InputWaitStatus::Ready;
+            },
+            [&]() { return stopped; },
+            &in,
+            &out,
+        };
+        std::string chosen;
+        std::string err;
+        CHECK(!ofe::select_device("", io, chosen, err));
+        CHECK(err == "Interrupted");
+        CHECK(out.str().find("Select device index [0]: \n") != std::string::npos);
+    }
+}
+
+void test_find_models_dir_seam(const std::filesystem::path& tmp_dir, const std::string& tag) {
+    const auto root = tmp_dir / ("smartcam_b04_find_models_" + tag);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    const auto bin_dir = root / "bin";
+    const auto fake_exe = bin_dir / "obs-smartcam";
+    const auto exe_models = bin_dir / "models";
+    const auto parent_models = root / "models";
+    const auto argv_dir = root / "argv_root";
+    const auto argv_exe = argv_dir / "obs-smartcam";
+    const auto argv_models = argv_dir / "models";
+
+    std::filesystem::create_directories(bin_dir, ec);
+    CHECK(!ec);
+    std::filesystem::create_directories(argv_dir, ec);
+    CHECK(!ec);
+
+    // Explicit --models-dir wins immediately
+    CHECK(ofe::find_models_dir(nullptr, "/custom/models", fake_exe) == "/custom/models");
+
+    // Empty candidates fall back to "models" even with nullptr argv0
+    const auto saved_cwd = std::filesystem::current_path(ec);
+    CHECK(!ec);
+    const auto isolated_cwd = root / "cwd";
+    std::filesystem::create_directories(isolated_cwd, ec);
+    CHECK(!ec);
+    std::filesystem::current_path(isolated_cwd, ec);
+    CHECK(!ec);
+
+    CHECK(ofe::find_models_dir(nullptr, "", fake_exe) == "models");
+    CHECK(ofe::find_models_dir(nullptr, "", std::filesystem::path{}) == "models");
+
+    // Dangling .param without .bin and directory-named pairs in exe_models are ignored
+    std::filesystem::create_directories(exe_models / "scrfd_10g_kps.ncnn.param", ec);
+    std::filesystem::create_directories(exe_models / "scrfd_10g_kps.ncnn.bin", ec);
+    {
+        std::ofstream dangling(exe_models / "RetinaFace_mobile320.ncnn.param");
+        dangling << "7767517\n0 0\n";
+    }
+    // Partial hand pair (palm_full without hand_full) must NOT match
+    write_dummy_model_pair(exe_models, "palm_full");
+    CHECK(ofe::find_models_dir(nullptr, "", fake_exe) == "models");
+
+    // Parent models directory with complete emotion pair is found
+    write_dummy_model_pair(parent_models, "enet_b0_8_best_vgaf");
+    CHECK(ofe::find_models_dir(nullptr, "", fake_exe) == parent_models.string());
+
+    // Completing hand_full in exe_models promotes exe_models over parent_models
+    write_dummy_model_pair(exe_models, "hand_full");
+    CHECK(ofe::find_models_dir(nullptr, "", fake_exe) == exe_models.string());
+
+    // Empty exe_path_override simulates /proc/self/exe failure -> uses argv0 parent / models
+    write_dummy_model_pair(argv_models, "mbf_va_mtl");
+    CHECK(ofe::find_models_dir(argv_exe.c_str(), "", std::filesystem::path{}) == argv_models.string());
+
+    std::filesystem::current_path(saved_cwd, ec);
+    std::filesystem::remove_all(root, ec);
+}
+
+struct FakeEmotionTrigger {
+    int64_t hold_until_ms = 0;
+    ofe::EmotionState st{};
+    int clear_calls = 0;
+
+    ofe::EmotionState update_no_face(int64_t now_ms) {
+        if (!st.visible || now_ms >= hold_until_ms) {
+            st.visible = false;
+            st.emotion_index = ofe::kNeutralEmotionIndex;
+            st.emotion = "Neutral";
+            st.emoji = "😐";
+            st.confidence = 0.0f;
+            st.valence = 0.0f;
+            st.arousal = 0.0f;
+        }
+        st.enabled = true;
+        st.face_box.valid = false;
+        st.framed_box.valid = false;
+        st.timestamp_ms = now_ms;
+        ++st.seq;
+        return st;
+    }
+
+    void clear_active() {
+        ++clear_calls;
+        hold_until_ms = 0;
+        st.visible = false;
+        st.emotion_index = ofe::kNeutralEmotionIndex;
+        st.emotion = "Neutral";
+        st.emoji = "😐";
+        st.confidence = 0.0f;
+        st.face_box.valid = false;
+        st.framed_box.valid = false;
+    }
+};
+
+struct FakeCalibrator {
+    bool calibrating = false;
+    int start_calls = 0;
+    int reset_calls = 0;
+    int64_t last_start_ms = 0;
+
+    bool is_calibrating() const { return calibrating; }
+    void start(int64_t now_ms) {
+        calibrating = true;
+        ++start_calls;
+        last_start_ms = now_ms;
+    }
+    void reset() {
+        calibrating = false;
+        ++reset_calls;
+    }
+};
+
+struct FakeAutoFramer {
+    int reset_calls = 0;
+    void reset() { ++reset_calls; }
+};
+
+struct FakeReactionTrigger {
+    ofe::ReactionState st{};
+    int64_t active_until_ms = 0;
+    int expire_calls = 0;
+
+    bool expire_active(int64_t now_ms) {
+        ++expire_calls;
+        if (!st.active || now_ms < active_until_ms) {
+            return false;
+        }
+        st.active = false;
+        st.timestamp_ms = now_ms;
+        ++st.seq;
+        return true;
+    }
+
+    ofe::ReactionState trigger_manual(ofe::ReactionKind kind, int64_t now_ms) {
+        st.active = (kind != ofe::ReactionKind::None);
+        st.reaction = kind;
+        st.reaction_id = (kind == ofe::ReactionKind::Fireworks) ? "fireworks" : "none";
+        st.timestamp_ms = now_ms;
+        ++st.trigger_id;
+        ++st.seq;
+        active_until_ms = now_ms + 3500;
+        return st;
+    }
+
+    const ofe::ReactionState& state() const { return st; }
+};
+
+struct FakeControlPublisher {
+    bool req_calibrate = false;
+    bool req_calibrate_reset = false;
+    bool req_framing_reset = false;
+    ofe::ReactionKind req_manual_reaction = ofe::ReactionKind::None;
+
+    std::vector<ofe::EmotionState> published_emotions;
+    std::vector<ofe::ReactionState> published_reactions;
+    std::vector<ofe::FramingState> published_framings;
+
+    bool take_calibrate_request() {
+        const bool v = req_calibrate;
+        req_calibrate = false;
+        return v;
+    }
+    bool take_calibrate_reset_request() {
+        const bool v = req_calibrate_reset;
+        req_calibrate_reset = false;
+        return v;
+    }
+    bool take_framing_reset_request() {
+        const bool v = req_framing_reset;
+        req_framing_reset = false;
+        return v;
+    }
+    ofe::ReactionKind take_manual_reaction_request() {
+        const auto v = req_manual_reaction;
+        req_manual_reaction = ofe::ReactionKind::None;
+        return v;
+    }
+    void publish_emotion(const ofe::EmotionState& st) { published_emotions.push_back(st); }
+    void publish_reaction(const ofe::ReactionState& st) { published_reactions.push_back(st); }
+    void publish_framing(const ofe::FramingState& st) { published_framings.push_back(st); }
+};
+
+void test_runtime_seams_and_capture_loss() {
+    // sanitize_emotion_index bounds checking (R04-06)
+    for (int i = 0; i < ofe::kNumEmotions; ++i) {
+        CHECK(ofe::sanitize_emotion_index(i) == i);
+    }
+    CHECK(ofe::sanitize_emotion_index(-1) == ofe::kNeutralEmotionIndex);
+    CHECK(ofe::sanitize_emotion_index(ofe::kNumEmotions) == ofe::kNeutralEmotionIndex);
+    CHECK(ofe::sanitize_emotion_index(INT_MIN) == ofe::kNeutralEmotionIndex);
+    CHECK(ofe::sanitize_emotion_index(INT_MAX) == ofe::kNeutralEmotionIndex);
+
+    // Skipped-frame reaction expiry helper publishes exactly once on true -> false
+    {
+        FakeReactionTrigger rt;
+        FakeControlPublisher pub;
+        rt.trigger_manual(ofe::ReactionKind::Fireworks, 1000);
+        CHECK(!ofe::expire_reaction_if_elapsed(rt, pub, 4499));
+        CHECK(pub.published_reactions.empty());
+        CHECK(ofe::expire_reaction_if_elapsed(rt, pub, 4500));
+        CHECK(pub.published_reactions.size() == 1);
+        CHECK(!pub.published_reactions.back().active);
+        CHECK(!ofe::expire_reaction_if_elapsed(rt, pub, 5000));
+        CHECK(pub.published_reactions.size() == 1);
+    }
+
+    // Capture-loss state settling across retries (R04-02)
+    {
+        ofe::FrameMotionMeter motion;
+        std::vector<uint8_t> dark(64 * 36 * 3, 20);
+        std::vector<uint8_t> bright(64 * 36 * 3, 230);
+        motion.update(dark.data(), 64, 36, 100);
+        const auto active_motion = motion.update(bright.data(), 64, 36, 133);
+        CHECK(active_motion.energy > 0.1f);
+
+        FakeEmotionTrigger emo_trigger;
+        emo_trigger.hold_until_ms = 2500;
+        emo_trigger.st.enabled = true;
+        emo_trigger.st.visible = true;
+        emo_trigger.st.emotion_index = 4;
+        emo_trigger.st.emotion = "Happiness";
+        emo_trigger.st.emoji = "😄";
+        emo_trigger.st.confidence = 0.91f;
+        emo_trigger.st.face_box = {true, 0.5f, 0.5f, 0.2f, 0.3f};
+        emo_trigger.st.framed_box = {true, 0.5f, 0.5f, 0.3f, 0.4f};
+        ofe::EmotionState emo_state = emo_trigger.st;
+
+        FakeCalibrator cal;
+        FakeReactionTrigger react_trigger;
+        react_trigger.trigger_manual(ofe::ReactionKind::Fireworks, 1000); // expires at 4500
+
+        ofe::FramingState last_framing{};
+        last_framing.camera_enabled = true;
+        last_framing.auto_frame = true;
+        last_framing.tracking = true;
+        last_framing.holding = false;
+        last_framing.x = 0.2f;
+        last_framing.y = 0.1f;
+        last_framing.w = 0.6f;
+        last_framing.h = 0.6f;
+        last_framing.zoom = 1.65f;
+        last_framing.motion_vx = 0.5f;
+        last_framing.motion_vy = -0.3f;
+        last_framing.motion_energy = 0.8f;
+        last_framing.face = {true, 0.5f, 0.5f, 0.2f, 0.3f};
+        last_framing.face_rel = {true, 0.5f, 0.5f, 0.3f, 0.4f};
+        last_framing.seq = 10;
+        uint64_t framing_seq = 10;
+        bool framing_settled = false;
+
+        FakeControlPublisher pub;
+        ofe::CaptureLossContext<FakeEmotionTrigger, FakeCalibrator,
+                                FakeReactionTrigger, FakeControlPublisher>
+            ctx{
+                .camera_enabled = true,
+                .auto_frame_enabled = true,
+                .emotion_enabled = true,
+                .reactions_active = true,
+                .frame_motion = motion,
+                .emotion_trigger = emo_trigger,
+                .calibrator = cal,
+                .emotion_state = emo_state,
+                .reaction_trigger = react_trigger,
+                .last_framing_state = last_framing,
+                .framing_seq = framing_seq,
+                .framing_settled = framing_settled,
+                .publisher = pub,
+            };
+
+        // Retry 1 (t=1500, inside emotion hold & before reaction expiry):
+        // resets motion, clears stale face box while preserving visible=true, settles framing once.
+        const auto r1 = ofe::settle_capture_loss_state(ctx, 1500);
+        CHECK(r1.published_emotion);
+        CHECK(!r1.published_reaction);
+        CHECK(r1.published_framing);
+        CHECK(emo_state.visible);
+        CHECK(!emo_state.face_box.valid);
+        CHECK(!emo_state.framed_box.valid);
+        CHECK(pub.published_framings.size() == 1);
+        const auto& settled_f = pub.published_framings.back();
+        CHECK(!settled_f.tracking);
+        CHECK(!settled_f.holding);
+        CHECK(settled_f.motion_vx == 0.0f);
+        CHECK(settled_f.motion_vy == 0.0f);
+        CHECK(settled_f.motion_energy == 0.0f);
+        CHECK(!settled_f.face.valid);
+        CHECK(!settled_f.face_rel.valid);
+        CHECK(settled_f.x == 0.2f && settled_f.zoom == 1.65f);
+        CHECK(settled_f.seq == 11);
+        // Verify FrameMotionMeter was actually reset (first update after reset returns zero energy)
+        const auto post_reset_motion = motion.update(bright.data(), 64, 36, 1533);
+        CHECK(post_reset_motion.energy == 0.0f);
+
+        // Retry 2 (t=2000, still inside hold & before reaction expiry): no duplicate publishes
+        const auto r2 = ofe::settle_capture_loss_state(ctx, 2000);
+        CHECK(!r2.published_emotion);
+        CHECK(!r2.published_reaction);
+        CHECK(!r2.published_framing);
+
+        // Retry 3 (t=2600, emotion hold expired): emotion transitions visible true -> false
+        const auto r3 = ofe::settle_capture_loss_state(ctx, 2600);
+        CHECK(r3.published_emotion);
+        CHECK(!r3.published_reaction);
+        CHECK(!r3.published_framing);
+        CHECK(!emo_state.visible);
+        CHECK(emo_state.emotion_index == ofe::kNeutralEmotionIndex);
+        CHECK(pub.published_emotions.size() == 2);
+
+        // Retry 4 (t=4600, reaction expired): reaction transitions active true -> false
+        const auto r4 = ofe::settle_capture_loss_state(ctx, 4600);
+        CHECK(!r4.published_emotion);
+        CHECK(r4.published_reaction);
+        CHECK(!r4.published_framing);
+        CHECK(pub.published_reactions.size() == 1);
+        CHECK(!pub.published_reactions.back().active);
+
+        // Calibrating state is preserved across capture loss (visible forced false)
+        cal.calibrating = true;
+        emo_state.calibrating = true;
+        emo_state.face_box.valid = true;
+        const auto r5 = ofe::settle_capture_loss_state(ctx, 5000);
+        CHECK(r5.published_emotion);
+        CHECK(emo_state.calibrating);
+        CHECK(!emo_state.visible);
+    }
+
+    // Control request polling helper
+    {
+        FakeEmotionTrigger emo_trigger;
+        FakeCalibrator cal;
+        ofe::EmotionState emo_state{};
+        FakeAutoFramer framer;
+        ofe::FrameMotionMeter motion;
+        FakeReactionTrigger react_trigger;
+        FakeControlPublisher server;
+        server.req_calibrate = true;
+        server.req_framing_reset = true;
+        server.req_manual_reaction = ofe::ReactionKind::Fireworks;
+
+        ofe::ControlPollContext<FakeEmotionTrigger, FakeCalibrator, FakeAutoFramer,
+                                FakeReactionTrigger, FakeControlPublisher>
+            ctx{
+                .emotion_enabled = true,
+                .camera_enabled = true,
+                .reactions_active = true,
+                .emotion_trigger = emo_trigger,
+                .calibrator = cal,
+                .emotion_state = emo_state,
+                .auto_framer = framer,
+                .frame_motion = motion,
+                .reaction_trigger = react_trigger,
+                .server = server,
+            };
+        const auto res = ofe::apply_control_requests(ctx, 2000);
+        CHECK(res.calibration_started);
+        CHECK(!res.calibration_reset);
+        CHECK(res.framing_reset);
+        CHECK(res.manual_reaction == ofe::ReactionKind::Fireworks);
+        CHECK(cal.calibrating);
+        CHECK(emo_state.calibrating);
+        CHECK(framer.reset_calls == 1);
+        CHECK(server.published_emotions.size() == 1);
+        CHECK(server.published_reactions.size() == 1);
+        CHECK(server.published_reactions.back().active);
+
+        server.req_calibrate_reset = true;
+        const auto res2 = ofe::apply_control_requests(ctx, 2500);
+        CHECK(res2.calibration_reset);
+        CHECK(!cal.calibrating);
+        CHECK(!emo_state.calibrating);
+        CHECK(server.published_emotions.size() == 2);
+    }
 }
 
 } // namespace
@@ -100,6 +772,14 @@ int main(int argc, char** argv) {
 #ifndef SMARTCAM_MODELS_DIR
 #define SMARTCAM_MODELS_DIR "models"
 #endif
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string tag = std::to_string(::getpid());
+
+    // 0. Direct unit tests for extracted CLI runtime seams (R04-01..06)
+    test_device_selection_seam();
+    test_find_models_dir_seam(tmp_dir, tag);
+    test_runtime_seams_and_capture_loss();
 
     // 1. Immediate CLI flags
     bool has_embedded_models = false;
@@ -115,8 +795,6 @@ int main(int argc, char** argv) {
     }
 
     // Create temporary valid JPEG and empty models directory for offline tests
-    const auto tmp_dir = std::filesystem::temp_directory_path();
-    const std::string tag = std::to_string(::getpid());
     const auto valid_jpg = tmp_dir / ("smartcam_b04_valid_" + tag + ".jpg");
     const auto empty_models = tmp_dir / ("smartcam_b04_empty_models_" + tag);
     std::error_code ec;
@@ -240,6 +918,80 @@ int main(int argc, char** argv) {
         CHECK(r_full.out.find("Hands detected:") != std::string::npos);
     }
 
+    // 7b. Face-detected + emotion + crop formatting path on models/test.jpg (R04-06)
+    {
+        const auto test_jpg = std::filesystem::path(SMARTCAM_MODELS_DIR) / "test.jpg";
+        CHECK(std::filesystem::exists(test_jpg));
+
+        std::vector<std::string> face_args = {
+            "--cpu",
+            "--image", test_jpg.string(),
+        };
+        if (!has_embedded_models) {
+            face_args.push_back("--models-dir");
+            face_args.push_back(SMARTCAM_MODELS_DIR);
+        }
+        const auto r_face = run_binary(bin, face_args);
+        CHECK(r_face.exit_code == 0);
+        CHECK(r_face.err.empty());
+        CHECK(r_face.out.find("Face @ (") != std::string::npos);
+        CHECK(r_face.out.find("score=") != std::string::npos);
+        CHECK(r_face.out.find("%)") != std::string::npos);
+        CHECK(r_face.out.find("| crop=(") != std::string::npos);
+        CHECK(r_face.out.find("| det=") != std::string::npos);
+        CHECK(r_face.out.find("emo=") != std::string::npos);
+        CHECK(r_face.out.find("total=") != std::string::npos);
+        CHECK(r_face.out.find("Hands detected:") != std::string::npos);
+
+        // Also exercise Valence/Arousal formatting branch via mbf_va_mtl
+        std::vector<std::string> va_args = {
+            "--cpu",
+            "--model", "mbf_va_mtl",
+            "--no-reactions",
+            "--image", test_jpg.string(),
+        };
+        if (!has_embedded_models) {
+            va_args.push_back("--models-dir");
+            va_args.push_back(SMARTCAM_MODELS_DIR);
+        }
+        const auto r_va = run_binary(bin, va_args);
+        CHECK(r_va.exit_code == 0);
+        CHECK(r_va.err.empty());
+        CHECK(r_va.out.find("Face @ (") != std::string::npos);
+        CHECK(r_va.out.find(" V=") != std::string::npos);
+        CHECK(r_va.out.find(" A=") != std::string::npos);
+        CHECK(r_va.out.find("| crop=(") != std::string::npos);
+        CHECK(r_va.out.find("Hands detected:") == std::string::npos);
+    }
+
+    // 7c. Subprocess SIGINT & SIGTERM clean exit-0 tests (R04-06)
+    {
+        const auto test_jpg = std::filesystem::path(SMARTCAM_MODELS_DIR) / "test.jpg";
+        CHECK(std::filesystem::exists(test_jpg));
+
+        for (int sig : {SIGINT, SIGTERM}) {
+            std::vector<std::string> sig_args = {
+                "--cpu",
+                "--threads", "1",
+                "--face-size", "1280",
+                "--image", test_jpg.string(),
+            };
+            if (!has_embedded_models) {
+                sig_args.push_back("--models-dir");
+                sig_args.push_back(SMARTCAM_MODELS_DIR);
+            }
+            const auto r_sig = run_binary(
+                bin,
+                sig_args,
+                RunBinaryOptions{.signal_on_trigger = sig, .trigger_substring = "Loaded models :"});
+            CHECK(!r_sig.signaled);
+            CHECK(r_sig.exit_code == 0);
+            CHECK(r_sig.err.empty());
+            CHECK(r_sig.out.find("Loaded models :") != std::string::npos);
+            CHECK(r_sig.out.find("Hands detected:") == std::string::npos);
+        }
+    }
+
     // 8. Model-pair validation (R04-05): dangling .param without .bin triggers fallback to complete RetinaFace pair,
     //    and a dangling RetinaFace .param without .bin must NOT trigger a bogus fallback warning.
     {
@@ -355,7 +1107,7 @@ int main(int argc, char** argv) {
             "--no-emotion",
             "--no-reactions",
             "--image", valid_jpg.string(),
-        }, isolated_cwd);
+        }, RunBinaryOptions{.cwd = isolated_cwd});
         CHECK(r_zero.exit_code == 0);
         CHECK(r_zero.out.find("Loaded models : none") != std::string::npos);
 
@@ -371,7 +1123,7 @@ int main(int argc, char** argv) {
                 "--calibrate-ms", "10",
                 "--frame-smooth", "0.0",
                 "--image", valid_jpg.string(),
-            }, isolated_cwd);
+            }, RunBinaryOptions{.cwd = isolated_cwd});
             CHECK(r_emb.exit_code == 0);
             CHECK(r_emb.out.find("Loaded models :") != std::string::npos);
             CHECK(r_emb.out.find("No face detected in ") != std::string::npos);

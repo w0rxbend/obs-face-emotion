@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <limits>
 #include <linux/videodev2.h>
+#include <new>
 #include <poll.h>
 #include <string_view>
 #include <sys/ioctl.h>
@@ -67,17 +68,6 @@ bool contains_icase(std::string_view haystack, std::string_view needle) {
         if (match) return true;
     }
     return false;
-}
-
-bool is_tj_header_failure(tjhandle handle, std::string& msg_out) {
-    const int code = tjGetErrorCode(handle);
-    const char* raw = tjGetErrorStr2(handle);
-    msg_out = raw ? raw : "unknown TurboJPEG error";
-    if (code != TJERR_WARNING) {
-        return true;
-    }
-    // Header-stage: allow benign UVC padding warnings before header markers.
-    return !contains_icase(msg_out, "extraneous bytes before marker");
 }
 
 bool is_tj_eoi_padding_warning(tjhandle handle, std::string& msg_out) {
@@ -155,11 +145,9 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
     int jw = 0, jh = 0, subsamp = 0, colorspace = 0;
     if (tjDecompressHeader3(active_tj, src, static_cast<unsigned long>(len),
                             &jw, &jh, &subsamp, &colorspace) != 0) {
-        std::string tj_msg;
-        if (is_tj_header_failure(active_tj, tj_msg)) {
-            err = "JPEG header error: " + tj_msg;
-            return false;
-        }
+        const char* raw = tjGetErrorStr2(active_tj);
+        err = std::string("JPEG header error: ") + (raw ? raw : "unknown TurboJPEG error");
+        return false;
     }
     if (jw <= 0 || jh <= 0 || jw > kMaxImageDim || jh > kMaxImageDim) {
         err = "JPEG dimensions out of supported range (1..8192)";
@@ -170,7 +158,12 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
         return false;
     }
 
-    scratch.resize(static_cast<size_t>(jw) * static_cast<size_t>(jh) * 3);
+    try {
+        scratch.resize(static_cast<size_t>(jw) * static_cast<size_t>(jh) * 3);
+    } catch (const std::bad_alloc&) {
+        err = "JPEG decode OOM";
+        return false;
+    }
     int decode_flags = TJFLAG_FASTDCT;
 #ifdef TJFLAG_LIMITSCANS
     decode_flags |= TJFLAG_LIMITSCANS;
@@ -365,7 +358,13 @@ bool load_jpeg_file(const std::string& path, FrameRGB& out, std::string& err) {
         return false;
     }
 
-    std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+    std::vector<uint8_t> buf;
+    try {
+        buf.resize(static_cast<size_t>(st.st_size));
+    } catch (const std::bad_alloc&) {
+        err = "JPEG read OOM";
+        return false;
+    }
     size_t total_read = 0;
     while (total_read < buf.size()) {
         const ssize_t n = ::read(fd.fd, buf.data() + total_read, buf.size() - total_read);
@@ -401,9 +400,13 @@ bool decode_yuyv_frame(const uint8_t* src, size_t len, int width, int height,
         return false;
     }
 
+    try {
+        out.data.resize(static_cast<size_t>(width) * uh * 3);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     out.width = width;
     out.height = height;
-    out.data.resize(static_cast<size_t>(width) * uh * 3);
 
     const size_t pairs_per_row = static_cast<size_t>(width) / 2;
     const size_t dst_row_bytes = static_cast<size_t>(width) * 3;
@@ -677,7 +680,7 @@ void V4L2Camera::close() {
     pixfmt_str_.clear();
     bytesperline_ = 0;
     disconnected_ = false;
-    decode_scratch_.clear();
+    std::vector<uint8_t>{}.swap(decode_scratch_);
 }
 
 bool V4L2Camera::requeue_buffer(uint32_t index, int* out_errno) {
@@ -754,12 +757,15 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
                 disconnected_ = true;
             }
             if (got) {
-                (void)requeue_buffer(latest.index);
+                if (!requeue_buffer(latest.index)) {
+                    disconnected_ = true;
+                }
             }
             err = "VIDIOC_DQBUF failed: " + format_errno(dq_err);
             return false;
         }
         if (buf.index >= buffers_.size()) {
+            disconnected_ = true;
             if (got) {
                 (void)requeue_buffer(latest.index);
             }
@@ -767,6 +773,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
             return false;
         }
         if (got && buf.index == latest.index) {
+            disconnected_ = true;
             (void)requeue_buffer(latest.index);
             err = "V4L2 returned duplicate dequeued buffer index";
             return false;
@@ -776,6 +783,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         if (!is_valid_v4l2_buffer(buf, buffers_[buf.index].length, last_bad_reason)) {
             int q_err = 0;
             if (!requeue_buffer(buf.index, &q_err)) {
+                disconnected_ = true;
                 if (got) {
                     (void)requeue_buffer(latest.index);
                 }
@@ -787,6 +795,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         if (got) {
             int q_err = 0;
             if (!requeue_buffer(latest.index, &q_err)) {
+                disconnected_ = true;
                 (void)requeue_buffer(buf.index);
                 err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
                 return false;
@@ -816,6 +825,7 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
 
     int q_err = 0;
     if (!requeue_buffer(latest.index, &q_err)) {
+        disconnected_ = true;
         err = "VIDIOC_QBUF failed: " + format_errno(q_err);
         return false;
     }

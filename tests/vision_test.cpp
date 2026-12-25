@@ -90,8 +90,24 @@ int main() {
         CHECK(!is_valid_rgb24_dims(26755, 26755));
         CHECK(!is_valid_rgb24_dims(30000, 30000));
 
-        // load_ncnn_net_with_probe helper: probe failure reports component + model name; success runs probe
+        // 1px padded ROI INT_MAX overflow rejection in ncnn_from_pixels_roi_resize_c3:
+        // frame_w=INT_MAX/3, frame_h=1 passes frame validation, but pad_h=2 overflows int32.
         {
+            const uint8_t dummy_rgb[3] = {10, 20, 30};
+            CHECK(ncnn_from_pixels_roi_resize_c3(
+                      dummy_rgb, ncnn::Mat::PIXEL_RGB, kMaxRgbDim, 1,
+                      0, 0, kMaxRgbDim, 1, 2, 2).empty());
+            CHECK(ncnn_from_pixels_roi_resize_c3(
+                      dummy_rgb, ncnn::Mat::PIXEL_RGB, 1, kMaxRgbDim,
+                      0, 0, 1, kMaxRgbDim, 2, 2).empty());
+            const ncnn::Mat ok_1px = ncnn_from_pixels_roi_resize_c3(
+                dummy_rgb, ncnn::Mat::PIXEL_RGB, 1, 1, 0, 0, 1, 1, 4, 4);
+            CHECK(!ok_1px.empty() && ok_1px.w == 4 && ok_1px.h == 4 && ok_1px.c == 3);
+        }
+
+        // load_ncnn_net_with_probe helpers (single-net and multi-net overloads)
+        {
+            CHECK(kVulkanWarmupPasses == 3);
             ncnn::Net test_net;
             std::string perr;
             int load_calls = 0;
@@ -113,6 +129,42 @@ int main() {
             perr.clear();
             CHECK(load_ncnn_net_with_probe(
                 test_net, {"Test component", "dummy_model", false, 2},
+                [&](std::string&) { return true; },
+                [&]() { return true; },
+                perr));
+            CHECK(perr.empty());
+
+            // Multi-net overload: empty/null rejection, success, and Vulkan parity mismatch rejection
+            ncnn::Net net_a;
+            ncnn::Net net_b;
+            CHECK(!load_ncnn_net_with_probe(
+                std::initializer_list<ncnn::Net*>{},
+                {"Multi component", {}, false, 2},
+                [&](std::string&) { return true; },
+                [&]() { return true; },
+                perr));
+            CHECK(!load_ncnn_net_with_probe(
+                {&net_a, nullptr},
+                {"Multi component", {}, false, 2},
+                [&](std::string&) { return true; },
+                [&]() { return true; },
+                perr));
+            perr.clear();
+            CHECK(!load_ncnn_net_with_probe(
+                {&net_a, &net_b},
+                {"Multi component", {}, false, 2},
+                [&](std::string&) {
+                    net_b.opt.use_vulkan_compute = !net_a.opt.use_vulkan_compute;
+                    return true;
+                },
+                [&]() { return true; },
+                perr));
+            CHECK(perr.find("Vulkan backend mismatch") != std::string::npos);
+
+            perr.clear();
+            CHECK(load_ncnn_net_with_probe(
+                {&net_a, &net_b},
+                {"Multi component", {}, false, 2},
                 [&](std::string&) { return true; },
                 [&]() { return true; },
                 perr));
@@ -314,6 +366,9 @@ int main() {
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::quiet_NaN(), 0.4f).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 0.45f, std::numeric_limits<float>::quiet_NaN()).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::infinity(), 0.4f).empty());
+        // conf_thres > 1.0f short-circuits immediately (matching HandDetector::detect_rgb)
+        CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 1.01f, 0.4f).empty());
+        CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 2.5f, 0.4f).empty());
         std::vector<uint8_t> one_px_f(3, 128);
         std::vector<uint8_t> two_px_f(2 * 2 * 3, 128);
         (void)fd.detect_rgb(one_px_f.data(), 1, 1);
@@ -343,6 +398,20 @@ int main() {
         CHECK(!fd.load_from_memory(FaceModelKind::RetinaFace320, param_txt.c_str(),
                                    trunc_bin, sizeof(trunc_bin), false, 2, err));
         CHECK(!fd.is_loaded() && fd.backend_label().empty() && fd.model_name().empty());
+    }
+
+    // FaceDetector SCRFD: short-circuit conf_thres > 1.0f and anchor-free decode safety
+    if (std::filesystem::exists(models_dir / "scrfd_2.5g_kps.ncnn.param") &&
+        std::filesystem::exists(models_dir / "scrfd_2.5g_kps.ncnn.bin")) {
+        FaceDetector scrfd;
+        CHECK(scrfd.load(FaceModelKind::Scrfd2_5gKps,
+                         (models_dir / "scrfd_2.5g_kps.ncnn.param").string(),
+                         (models_dir / "scrfd_2.5g_kps.ncnn.bin").string(),
+                         false, 2, err));
+        CHECK(scrfd.is_loaded());
+        CHECK(scrfd.detect_rgb(rgb64.data(), 64, 64, 1.01f, 0.4f).empty());
+        CHECK(scrfd.detect_rgb(rgb64.data(), 64, 64, 2.5f, 0.4f).empty());
+        (void)scrfd.detect_rgb(rgb64.data(), 64, 64, 0.0f, 0.4f);
     }
 
     // EmotionClassifier: real param + truncated bin rejected; real load + out-of-bounds & inverted ROIs

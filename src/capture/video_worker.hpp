@@ -53,11 +53,12 @@ public:
         out_w_ = out_w;
         out_h_ = out_h;
         quality_ = jpeg_quality;
-        staging_rgb_.clear();
-        framed_rgb_.clear();
-        encode_error_count_.store(0, std::memory_order_relaxed);
-        last_err_log_time_ = std::chrono::steady_clock::time_point{};
         {
+            std::lock_guard<std::mutex> slk(submit_mu_);
+            staging_rgb_.clear();
+            framed_rgb_.clear();
+            encode_error_count_.store(0, std::memory_order_relaxed);
+            last_err_log_time_ = std::chrono::steady_clock::time_point{};
             std::lock_guard<std::mutex> lk(mu_);
             pending_rgb_.clear();
             pending_w_ = 0;
@@ -100,11 +101,13 @@ public:
             worker_.join();
         }
         {
+            std::lock_guard<std::mutex> slk(submit_mu_);
+            std::vector<uint8_t>{}.swap(staging_rgb_);
             std::lock_guard<std::mutex> lk(mu_);
             std::vector<uint8_t>{}.swap(pending_rgb_);
         }
-        std::vector<uint8_t>{}.swap(staging_rgb_);
         std::vector<uint8_t>{}.swap(framed_rgb_);
+        encoder_.reset();
         server_ = nullptr;
         out_w_ = 0;
         out_h_ = 0;
@@ -114,8 +117,8 @@ public:
     uint64_t encode_error_count() const { return encode_error_count_.load(std::memory_order_relaxed); }
 
     // Submit the latest RGB frame + crop rect; overwrites any unconsumed previous slot immediately.
-    // Single-producer contract: must only be called from one producer thread at a time
-    // because `staging_rgb_` is owned by the producer without mutex protection.
+    // Thread-safe: `submit_mu_` serializes `staging_rgb_` and the enqueue handoff (strict lock order
+    // `submit_mu_ -> mu_`, never acquired by `worker_`).
     void submit(const std::vector<uint8_t>& rgb, int src_w, int src_h, const CropRect& crop) {
         if (!running_.load(std::memory_order_acquire)) return;
         if (src_w <= 0 || src_h <= 0 ||
@@ -126,16 +129,20 @@ public:
         const size_t required_bytes = uw * uh * 3;
         if (rgb.size() < required_bytes) return;
 
-        // Copy into producer-owned staging buffer outside mu_, then swap O(1) under mu_.
-        staging_rgb_.assign(rgb.data(), rgb.data() + required_bytes);
+        // Copy into staging buffer under submit_mu_ (outside mu_), then swap O(1) under mu_.
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!running_.load(std::memory_order_relaxed)) return;
-            pending_rgb_.swap(staging_rgb_);
-            pending_w_ = src_w;
-            pending_h_ = src_h;
-            pending_crop_ = crop;
-            has_pending_ = true;
+            std::lock_guard<std::mutex> slk(submit_mu_);
+            if (!running_.load(std::memory_order_acquire)) return;
+            staging_rgb_.assign(rgb.data(), rgb.data() + required_bytes);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!running_.load(std::memory_order_relaxed)) return;
+                pending_rgb_.swap(staging_rgb_);
+                pending_w_ = src_w;
+                pending_h_ = src_h;
+                pending_crop_ = crop;
+                has_pending_ = true;
+            }
         }
         cv_.notify_one();
     }
@@ -186,31 +193,30 @@ private:
             if (usw > std::numeric_limits<size_t>::max() / 3 / ush) continue;
             if (work_rgb.size() < usw * ush * 3) continue;
 
-            const uint8_t* encode_src = nullptr;
-            if (is_identity_full_frame(sw, sh, crop)) {
-                encode_src = work_rgb.data();
-            } else {
-                const size_t framed_bytes =
-                    static_cast<size_t>(out_w_) * static_cast<size_t>(out_h_) * 3;
-                if (framed_rgb_.size() != framed_bytes) {
-                    try {
+            try {
+                const uint8_t* encode_src = nullptr;
+                if (is_identity_full_frame(sw, sh, crop)) {
+                    encode_src = work_rgb.data();
+                } else {
+                    const size_t framed_bytes =
+                        static_cast<size_t>(out_w_) * static_cast<size_t>(out_h_) * 3;
+                    if (framed_rgb_.size() != framed_bytes) {
                         framed_rgb_.resize(framed_bytes);
-                    } catch (const std::bad_alloc&) {
-                        record_encode_error("out of memory allocating framed RGB buffer");
-                        continue;
                     }
+                    crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
+                    encode_src = framed_rgb_.data();
                 }
-                crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
-                encode_src = framed_rgb_.data();
-            }
-            if (!running_.load(std::memory_order_acquire)) break;
-            std::vector<uint8_t> jpeg_bytes;
-            std::string jerr;
-            if (encoder_.encode_rgb(encode_src, out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
                 if (!running_.load(std::memory_order_acquire)) break;
-                server_->publish_video(std::move(jpeg_bytes));
-            } else {
-                record_encode_error(jerr.c_str());
+                std::vector<uint8_t> jpeg_bytes;
+                std::string jerr;
+                if (encoder_.encode_rgb(encode_src, out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
+                    if (!running_.load(std::memory_order_acquire)) break;
+                    server_->publish_video(std::move(jpeg_bytes));
+                } else {
+                    record_encode_error(jerr.c_str());
+                }
+            } catch (const std::bad_alloc&) {
+                record_encode_error("out of memory while framing or encoding video frame");
             }
         }
     }
@@ -223,6 +229,8 @@ private:
     std::atomic<uint64_t> encode_error_count_{0};
     std::chrono::steady_clock::time_point last_err_log_time_{};
 
+    // Strict lock order: submit_mu_ -> mu_ (worker_ never acquires submit_mu_).
+    std::mutex submit_mu_;
     std::mutex mu_;
     std::condition_variable cv_;
     bool has_pending_ = false;

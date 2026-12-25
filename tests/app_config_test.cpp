@@ -2,6 +2,7 @@
 #include "features/format_utils.hpp"
 #include "test_macros.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 #include <vector>
 
@@ -839,6 +841,152 @@ int main() {
             int fw = 640, fh = 480;
             CHECK(parse_aspect_ratio("", ar, err) && ar == 0.0f);
             CHECK(parse_frame_size("", fw, fh, err) && fw == 0 && fh == 0);
+        }
+    }
+
+    // 12. B2 hardening & CLI coverage: ENOTDIR/ELOOP --out-svg, whitespace-only aspect/size,
+    //     repeated-flag last-wins, --calibrate-ms 0 enabling calibration, and --list-devices precedence
+    {
+        std::string err;
+
+        // (a) --out-svg rejects ENOTDIR (/dev/null/out.svg and file-as-dir) and ELOOP (symlink loop)
+        {
+            const std::string enotdir_msg = std::generic_category().message(ENOTDIR);
+            const std::string eloop_msg = std::generic_category().message(ELOOP);
+
+            AppConfig c_devnull_child{};
+            CHECK(!parse_args({"--out-svg", "/dev/null/out.svg"}, c_devnull_child, err));
+            CHECK(err.find(enotdir_msg) != std::string::npos);
+
+            AppConfig c_devnull_direct{};
+            c_devnull_direct.out_svg = "/dev/null/out.svg";
+            err.clear();
+            CHECK(!validate_app_config(c_devnull_direct, err));
+            CHECK(err.find(enotdir_msg) != std::string::npos);
+
+            const std::filesystem::path tmp_dir =
+                std::filesystem::temp_directory_path() /
+                ("obs_smartcam_cfg_b2_" + std::to_string(static_cast<long>(::getpid())));
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_dir, ec);
+            CHECK(std::filesystem::create_directories(tmp_dir, ec));
+
+            // Regular file used as directory component -> ENOTDIR
+            const std::filesystem::path reg_file = tmp_dir / "not_a_dir";
+            {
+                std::ofstream ofs(reg_file);
+                ofs << "x";
+            }
+            const std::string reg_child = (reg_file / "out.svg").string();
+            AppConfig c_reg_child{};
+            CHECK(!parse_args({"--out-svg", reg_child.c_str()}, c_reg_child, err));
+            CHECK(err.find(enotdir_msg) != std::string::npos);
+
+            // Symlink loop traversed as parent directory -> ELOOP
+            const std::filesystem::path loop_a = tmp_dir / "loop_a";
+            const std::filesystem::path loop_b = tmp_dir / "loop_b";
+            std::filesystem::create_symlink(loop_b, loop_a, ec);
+            CHECK(!ec);
+            std::filesystem::create_symlink(loop_a, loop_b, ec);
+            CHECK(!ec);
+            const std::string loop_child = (loop_a / "out.svg").string();
+
+            AppConfig c_loop_cli{};
+            CHECK(!parse_args({"--out-svg", loop_child.c_str()}, c_loop_cli, err));
+            CHECK(err.find(eloop_msg) != std::string::npos);
+
+            AppConfig c_loop_direct{};
+            c_loop_direct.out_svg = loop_child;
+            err.clear();
+            CHECK(!validate_app_config(c_loop_direct, err));
+            CHECK(err.find(eloop_msg) != std::string::npos);
+
+            std::filesystem::remove_all(tmp_dir, ec);
+        }
+
+        // (b) Whitespace-only values rejected for --frame-aspect / --frame-size on CLI,
+        //     while direct parse_aspect_ratio("") / parse_frame_size("") remain auto
+        {
+            for (const char* blank : {" ", "   ", "\t\n", " \r\t "}) {
+                AppConfig c_ar{};
+                CHECK(!parse_args({"--frame-aspect", blank}, c_ar, err));
+                CHECK(err == "Empty value for --frame-aspect");
+
+                AppConfig c_sz{};
+                CHECK(!parse_args({"--frame-size", blank}, c_sz, err));
+                CHECK(err == "Empty value for --frame-size");
+            }
+
+            float ar = 2.0f;
+            int fw = 800, fh = 600;
+            CHECK(parse_aspect_ratio("", ar, err) && ar == 0.0f);
+            ar = 2.0f;
+            CHECK(parse_aspect_ratio(" \t ", ar, err) && ar == 0.0f);
+            CHECK(parse_frame_size("", fw, fh, err) && fw == 0 && fh == 0);
+            fw = 800;
+            fh = 600;
+            CHECK(parse_frame_size(" \t ", fw, fh, err) && fw == 0 && fh == 0);
+        }
+
+        // (c) Repeated-flag last-wins semantics across value, boolean, and deferred flags
+        {
+            AppConfig rep{};
+            CHECK(parse_args({
+                                 "--port", "8080", "--port", "9191",
+                                 "--width", "640", "--width", "1920",
+                                 "--face-model", "retinaface_320", "--face-model", "scrfd_2.5g",
+                                 "--model", "mbf_va_mtl", "--model", "enet_b0_8_best_vgaf",
+                                 "--frame-aspect", "16:9", "--frame-aspect", "1:1",
+                                 "--frame-size", "640x480", "--frame-size", "1280x720",
+                                 "--emotions", "Anger", "--emotions", "Happiness,Surprise",
+                                 "--no-camera", "--camera", "--no-camera",
+                                 "--device", "/dev/video0", "-d", "/dev/video3",
+                             },
+                             rep, err));
+            CHECK(rep.port == 9191);
+            CHECK(rep.width == 1920);
+            CHECK(rep.face_model == "scrfd_2.5g_kps" && rep.face_model_kind == FaceModelKind::Scrfd2_5gKps);
+            CHECK(rep.emotion_model == "enet_b0_8_best_vgaf" &&
+                  rep.emotion_model_kind == EmotionModelKind::EnetB0BestVgaf);
+            CHECK(std::abs(rep.framing.target_aspect - 1.0f) < 1e-5f);
+            CHECK(rep.req_frame_width == 1280 && rep.req_frame_height == 720);
+            CHECK(!rep.trigger.enabled[0] && rep.trigger.enabled[4] && rep.trigger.enabled[7]);
+            CHECK(!rep.enable_camera);
+            CHECK(rep.device == "/dev/video3");
+        }
+
+        // (d) --calibrate-ms 0 enables cfg.calibrate == true
+        {
+            AppConfig cal0{};
+            CHECK(parse_args({"--calibrate-ms", "0"}, cal0, err));
+            CHECK(cal0.calibrate);
+            CHECK(cal0.calibrate_ms == 0);
+        }
+
+        // (e) --list-devices precedence (skips validation/deferred parsers, yields to --help/--version,
+        //     but still rejects unknown options encountered in argv)
+        {
+            AppConfig ld1{};
+            CHECK(parse_args({"--list-devices", "--no-emotion", "--no-camera", "--no-reactions"}, ld1, err));
+            CHECK(ld1.list_devices);
+
+            AppConfig ld2{};
+            CHECK(parse_args({"-l", "--port", "0", "--host", "invalid",
+                              "--emotions", "NotReal", "--frame-aspect", "bogus"},
+                             ld2, err));
+            CHECK(ld2.list_devices);
+
+            AppConfig ld_help{};
+            CHECK(parse_args({"--list-devices", "--help", "--unknown-flag"}, ld_help, err));
+            CHECK(ld_help.show_help);
+
+            AppConfig ver_short{};
+            CHECK(parse_args({"--version", "--unknown-flag"}, ver_short, err));
+            CHECK(ver_short.show_version);
+
+            AppConfig ld_bad{};
+            CHECK(!parse_args({"--list-devices", "--unknown-flag"}, ld_bad, err));
+            CHECK(err.find("Unknown option") != std::string::npos);
         }
     }
 

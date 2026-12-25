@@ -13,10 +13,14 @@
       }
     }
     if (!ok) {
+      const prevFocus = document.activeElement;
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
+      ta.setAttribute("aria-hidden", "true");
       ta.style.position = "fixed";
+      ta.style.top = "0";
+      ta.style.left = "0";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       try {
@@ -26,6 +30,9 @@
         ok = false;
       } finally {
         if (ta.parentNode) ta.parentNode.removeChild(ta);
+        if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected !== false) {
+          prevFocus.focus({ preventScroll: true });
+        }
       }
     }
     if (!btn) return;
@@ -262,6 +269,7 @@
   let gimbalRaf = null;
   let gimbalSingleRaf = null;
   let gimbalLast = performance.now();
+  let gimbalPhase = 0;
 
   function scheduleGimbalReducedRedraw() {
     if (!reducedMotion || !gimbalActive || document.hidden || gimbalSingleRaf !== null) return;
@@ -440,6 +448,10 @@
     const dt = singleShot ? 0.016 : Math.min(0.05, Math.max(0.001, (now - gimbalLast) * 0.001));
     gimbalLast = now;
 
+    if (!reducedMotion && !singleShot) {
+      gimbalPhase += dt * 2.2;
+    }
+
     if (!sim.pointerInside && !reducedMotion && now >= sim.manualHoldUntil) {
       if (sim.swayStartTs === null) {
         sim.swayStartTs = now;
@@ -576,7 +588,7 @@
       octx.save();
       const maskCenterY = gimbalShape === "flame" ? oh * 0.54 : oh * 0.5;
       const traceGimbalMask = (rScale) => {
-        const t = now * 0.0022;
+        const t = gimbalPhase;
         const rad = Math.min(ow, oh) * (gimbalShape === "fluid" ? 0.43 : 0.37) * rScale;
         const gvx = clampVal(sim.vx * 2.5, -1, 1);
         const gvy = clampVal(sim.vy * 2.5, -1, 1);
@@ -848,6 +860,13 @@
     maskRo.observe(maskCanvas);
   }
 
+  function syncMaskPaletteButtons() {
+    const disabled = maskView === "mask";
+    maskPaletteBtns.forEach((b) => {
+      b.disabled = disabled;
+    });
+  }
+
   maskStyleBtns.forEach((b) => b.addEventListener("click", () => {
     if (maskStyle !== b.dataset.maskStyle) {
       maskStyle = b.dataset.maskStyle;
@@ -871,6 +890,7 @@
       x.classList.toggle("on", on);
       x.setAttribute("aria-pressed", on ? "true" : "false");
     });
+    syncMaskPaletteButtons();
     if (reducedMotion && maskDemoActive) renderMaskDemo(performance.now(), true);
   }));
   maskPaletteBtns.forEach((b) => b.addEventListener("click", () => {
@@ -882,6 +902,7 @@
     });
     if (reducedMotion && maskDemoActive) renderMaskDemo(performance.now(), true);
   }));
+  syncMaskPaletteButtons();
   if (maskIntensitySlider) {
     maskIntensitySlider.addEventListener("input", () => {
       maskIntensity = parseFloat(maskIntensitySlider.value) || 1.0;

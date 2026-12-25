@@ -81,18 +81,24 @@ jobs:
           NCNN_URL="https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip"
           NCNN_SHA256="699d9acc67489eee0993a551ca1ebc247bbf0f4e33babe1dec810e6a9a52b988"
           TMP_ZIP="$(mktemp "${RUNNER_TEMP:-/tmp}/ncnn-20261020.XXXXXX.zip")"
-          trap 'rm -f -- "${TMP_ZIP}"' EXIT
-          mkdir -p third_party/ncnn
+          TMP_DIR=""
+          trap 'rm -rf -- "${TMP_ZIP}" ${TMP_DIR:+"${TMP_DIR}"}' EXIT
+          mkdir -p third_party
+          TMP_DIR="$(mktemp -d "third_party/.ncnn-20261020.XXXXXX")"
           curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 5 \
             -o "${TMP_ZIP}" "${NCNN_URL}"
           printf '%s  %s\n' "${NCNN_SHA256}" "${TMP_ZIP}" | sha256sum -c -
-          unzip -q "${TMP_ZIP}" -d third_party/ncnn
+          unzip -oq "${TMP_ZIP}" -d "${TMP_DIR}"
+          chmod 0755 -- "${TMP_DIR}"
+          rm -rf -- third_party/ncnn
+          mv -- "${TMP_DIR}" third_party/ncnn
+          TMP_DIR=""
 
       - name: Cache ccache (${{ matrix.arch }})
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v1-${{ matrix.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**') }}
+          key: ccache-v1-${{ matrix.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**') }}
           restore-keys: |
             ccache-v1-${{ matrix.arch }}-
 
@@ -113,8 +119,9 @@ jobs:
           if [[ -n "${VERSION_OVERRIDE}" ]]; then
             export SMARTCAM_VERSION="${VERSION_OVERRIDE}"
           elif [[ "${REF_TYPE}" == "tag" ]]; then
-            if [[ ! "${REF_NAME}" =~ ^v[0-9][0-9A-Za-z.+~-]*$ ]]; then
-              echo "ERROR: Invalid release tag '${REF_NAME}' (must match ^v[0-9][0-9A-Za-z.+~-]*$)" >&2
+            TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+            if [[ ! "${REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "ERROR: Invalid release tag '${REF_NAME}' (must match ${TAG_REGEX})" >&2
               exit 1
             fi
             export SMARTCAM_VERSION="${REF_NAME}"
@@ -126,8 +133,6 @@ jobs:
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           cmake -S . -B build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -137,6 +142,21 @@ jobs:
           JOBS="$(nproc)"
           cmake --build build-asan -j"${JOBS}"
           ctest --test-dir build-asan --output-on-failure
+
+      - name: Run TSan unit tests (tsan_safe)
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSMARTCAM_TSAN=ON \
+            -DSMARTCAM_EMBED_MODELS=OFF \
+            -DSMARTCAM_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-tsan -j"${JOBS}" --target \
+            trigger_test auto_framer_test reactions_test obs_server_test app_config_test
+          ctest --test-dir build-tsan -L tsan_safe --output-on-failure
 
       - name: Verify standalone binary from empty directory (zero external files)
         env:
@@ -242,8 +262,9 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if [[ ! "${TAG}" =~ ^v[0-9][0-9A-Za-z.+~-]*$ ]]; then
-            echo "ERROR: Invalid release tag '${TAG}' (must match ^v[0-9][0-9A-Za-z.+~-]*$)" >&2
+          TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ ! "${TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: Invalid release tag '${TAG}' (must match ${TAG_REGEX})" >&2
             exit 1
           fi
           VERSION="${TAG#v}"
@@ -300,8 +321,9 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if [[ ! "${TAG}" =~ ^v[0-9][0-9A-Za-z.+~-]*$ ]]; then
-            echo "ERROR: Invalid release tag '${TAG}' (must match ^v[0-9][0-9A-Za-z.+~-]*$)" >&2
+          TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ ! "${TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: Invalid release tag '${TAG}' (must match ${TAG_REGEX})" >&2
             exit 1
           fi
           VERSION="${TAG#v}"

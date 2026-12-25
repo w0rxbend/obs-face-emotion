@@ -10,6 +10,7 @@ endif()
 
 option(SMARTCAM_EMBED_MODELS "Embed ncnn AI models directly in .rodata for a single self-contained binary" ON)
 option(SMARTCAM_STATIC_TURBOJPEG "Statically link libturbojpeg.a when available for a self-contained binary" ON)
+option(SMARTCAM_REQUIRE_STATIC_TURBOJPEG "Fail configure if SMARTCAM_STATIC_TURBOJPEG=ON and libturbojpeg.a is not found" OFF)
 option(SMARTCAM_SANITIZERS "Enable ASan+UBSan on obs-smartcam libraries, executable, and test targets" OFF)
 option(SMARTCAM_TSAN "Enable ThreadSanitizer on obs-smartcam libraries, executable, and test targets" OFF)
 
@@ -66,6 +67,8 @@ if(SMARTCAM_STATIC_TURBOJPEG)
         endif()
         set(SMARTCAM_TURBOJPEG_TARGET smartcam_turbojpeg)
         message(STATUS "obs-smartcam: statically linking ${TURBOJPEG_STATIC_LIB}")
+    elseif(SMARTCAM_REQUIRE_STATIC_TURBOJPEG)
+        message(FATAL_ERROR "obs-smartcam: SMARTCAM_REQUIRE_STATIC_TURBOJPEG=ON, but libturbojpeg.a was not found")
     else()
         message(WARNING "obs-smartcam: libturbojpeg.a not found; falling back to dynamic libturbojpeg")
     endif()
@@ -86,15 +89,22 @@ set(NCNN_PYTHON OFF CACHE BOOL "" FORCE)
 set(NCNN_DISABLE_RTTI OFF CACHE BOOL "" FORCE)
 set(ENABLE_RTTI ON CACHE BOOL "" FORCE)
 set(NCNN_DISABLE_EXCEPTION OFF CACHE BOOL "" FORCE)
+set(NCNN_INSTALL_SDK OFF CACHE BOOL "" FORCE)
+set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn/CMakeLists.txt")
     add_subdirectory(third_party/ncnn EXCLUDE_FROM_ALL)
 else()
     include(FetchContent)
+    set(_ncnn_fetch_args)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+        list(APPEND _ncnn_fetch_args EXCLUDE_FROM_ALL)
+    endif()
     FetchContent_Declare(
         ncnn
         URL https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip
         URL_HASH SHA256=699d9acc67489eee0993a551ca1ebc247bbf0f4e33babe1dec810e6a9a52b988
+        ${_ncnn_fetch_args}
     )
     FetchContent_MakeAvailable(ncnn)
 endif()
@@ -135,6 +145,7 @@ add_library(obs_smartcam_core STATIC
     src/features/emotion_trigger.cpp
     src/features/gesture_reactions.cpp
     src/server/http_protocol.cpp
+    src/server/mjpeg_channel.cpp
     src/server/obs_server.cpp
     src/server/socket_io.cpp
     src/server/sse_channel.cpp

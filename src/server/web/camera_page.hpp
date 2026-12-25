@@ -212,11 +212,9 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   }
 
   function baseRadiusFor(s) {
-    if (blobRadiusParam !== null && blobRadiusParam !== "") {
-      return clamp(parseNum(blobRadiusParam, 0.42), 0.20, 0.49);
-    }
-    if (s === "fluid") return borderEnabledFor(s) ? 0.42 : 0.45;
-    return 0.36; // leaves breathing room for rising flame tongues & fireball comet tails
+    // Non-fluid shapes leave breathing room for rising flame tongues & fireball comet tails
+    const defaultRadius = s === "fluid" ? (borderEnabledFor(s) ? 0.42 : 0.45) : 0.36;
+    return clamp(parseNum(blobRadiusParam, defaultRadius), 0.20, 0.49);
   }
 
   const stage = document.getElementById("stage");

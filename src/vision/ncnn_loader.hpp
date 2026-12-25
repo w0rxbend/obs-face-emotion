@@ -4,9 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "datareader.h"
@@ -20,12 +22,12 @@
 namespace ofe {
 
 constexpr size_t kMaxNcnnParamMemBytes = 4 * 1024 * 1024; // 4 MiB safety ceiling for in-memory .param text
+constexpr int kVulkanWarmupPasses = 3;
 
 struct NcnnBackendConfig {
     bool use_vulkan = false;
     int gpu_index = -1;
     int cpu_threads = 1;
-    std::string gpu_name;
 };
 
 inline int clamp_ncnn_threads(int cpu_threads) {
@@ -57,10 +59,6 @@ inline NcnnBackendConfig resolve_ncnn_backend(bool request_vulkan, int cpu_threa
                 ncnn::get_gpu_info(gpu_idx).type() != 3) {
                 cfg.use_vulkan = true;
                 cfg.gpu_index = gpu_idx;
-                const char* dev_name = ncnn::get_gpu_info(gpu_idx).device_name();
-                if (dev_name && dev_name[0] != '\0') {
-                    cfg.gpu_name = dev_name;
-                }
             }
         }
     }
@@ -275,26 +273,50 @@ struct NcnnNetLoadConfig {
     int cpu_threads = 1;
 };
 
-// Load a single ncnn::Net with resolved backend, run inference/Vulkan warmup probes,
-// and fall back once to CPU if Vulkan loading or probing fails.
-template <typename LoadNetFn, typename ProbeFn>
-inline bool load_ncnn_net_with_probe(ncnn::Net& net,
+// Load one or more ncnn::Nets with resolved backend, enforce `use_vulkan_compute` parity
+// across all nets, run inference/Vulkan warmup probes, and fall back once to CPU on failure.
+template <typename LoadNetsFn, typename ProbeFn>
+inline bool load_ncnn_net_with_probe(std::initializer_list<ncnn::Net*> nets,
                                      const NcnnNetLoadConfig& load_cfg,
-                                     LoadNetFn&& load_net,
+                                     LoadNetsFn&& load_nets,
                                      ProbeFn&& probe,
                                      std::string& err) {
-    constexpr int kVulkanWarmupPasses = 3;
     const char* label = load_cfg.component_label ? load_cfg.component_label : "ncnn model";
     const std::string suffix =
         load_cfg.model_name.empty() ? std::string() : (" for " + std::string(load_cfg.model_name));
+    if (nets.size() == 0) {
+        err = std::string(label) + " received no ncnn nets" + suffix;
+        return false;
+    }
+    for (ncnn::Net* net : nets) {
+        if (!net) {
+            err = std::string(label) + " received null ncnn net" + suffix;
+            return false;
+        }
+    }
+    auto clear_all = [&]() {
+        for (ncnn::Net* net : nets) {
+            net->clear();
+        }
+    };
     return load_ncnn_with_fallback(
         load_cfg.use_vulkan, load_cfg.cpu_threads,
         [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-            apply_ncnn_options(net, cfg);
-            if (!load_net(attempt_err)) {
+            for (ncnn::Net* net : nets) {
+                apply_ncnn_options(*net, cfg);
+            }
+            if (!load_nets(attempt_err)) {
                 return false;
             }
-            const int probe_passes = net.opt.use_vulkan_compute ? kVulkanWarmupPasses : 1;
+            const bool expected_vk = (*nets.begin())->opt.use_vulkan_compute;
+            for (ncnn::Net* net : nets) {
+                if (net->opt.use_vulkan_compute != expected_vk) {
+                    attempt_err = std::string(label) +
+                                  " Vulkan backend mismatch across nets" + suffix;
+                    return false;
+                }
+            }
+            const int probe_passes = expected_vk ? kVulkanWarmupPasses : 1;
             for (int pass = 0; pass < probe_passes; ++pass) {
                 if (!probe()) {
                     attempt_err = std::string(label) +
@@ -306,7 +328,21 @@ inline bool load_ncnn_net_with_probe(ncnn::Net& net,
             }
             return true;
         },
-        [&]() { net.clear(); },
+        clear_all,
+        err);
+}
+
+// Single-net convenience overload delegating to the multi-net loader.
+template <typename LoadNetFn, typename ProbeFn>
+inline bool load_ncnn_net_with_probe(ncnn::Net& net,
+                                     const NcnnNetLoadConfig& load_cfg,
+                                     LoadNetFn&& load_net,
+                                     ProbeFn&& probe,
+                                     std::string& err) {
+    return load_ncnn_net_with_probe(
+        {&net}, load_cfg,
+        std::forward<LoadNetFn>(load_net),
+        std::forward<ProbeFn>(probe),
         err);
 }
 
@@ -377,9 +413,26 @@ inline bool extract_ncnn_outputs(const ncnn::Net& net,
         opt_dl.staging_vkallocator = allocs.staging;
         opt_dl.use_packing_layout = false;
 
-        std::vector<ncnn::VkMat> gpu_outs(count);
-        std::vector<bool> extract_ok(count, false);
-        std::vector<bool> downloaded_from_gpu(count, false);
+        constexpr size_t kInlineSlots = 16;
+        ncnn::VkMat gpu_outs_inline[kInlineSlots];
+        uint8_t extract_ok_inline[kInlineSlots] = {};
+        uint8_t downloaded_inline[kInlineSlots] = {};
+
+        std::vector<ncnn::VkMat> gpu_outs_heap;
+        std::vector<uint8_t> extract_ok_heap;
+        std::vector<uint8_t> downloaded_heap;
+
+        ncnn::VkMat* gpu_outs = gpu_outs_inline;
+        uint8_t* extract_ok = extract_ok_inline;
+        uint8_t* downloaded_from_gpu = downloaded_inline;
+        if (count > kInlineSlots) {
+            gpu_outs_heap.resize(count);
+            extract_ok_heap.assign(count, 0);
+            downloaded_heap.assign(count, 0);
+            gpu_outs = gpu_outs_heap.data();
+            extract_ok = extract_ok_heap.data();
+            downloaded_from_gpu = downloaded_heap.data();
+        }
         bool has_gpu_download = false;
 
         for (size_t i = 0; i < count; ++i) {
@@ -392,10 +445,10 @@ inline bool extract_ncnn_outputs(const ncnn::Net& net,
                 if (slots[i].required) return false;
                 continue;
             }
-            extract_ok[i] = true;
+            extract_ok[i] = 1;
             if (!gpu_outs[i].empty()) {
                 cmd.record_download(gpu_outs[i], *slots[i].dst, opt_dl);
-                downloaded_from_gpu[i] = true;
+                downloaded_from_gpu[i] = 1;
                 has_gpu_download = true;
             }
         }
@@ -418,6 +471,9 @@ inline bool extract_ncnn_outputs(const ncnn::Net& net,
                 ncnn::convert_packing(*slots[i].dst, unpacked, 1, opt_dl);
                 *slots[i].dst = unpacked;
             }
+            if (slots[i].required && slots[i].dst->empty()) {
+                return false;
+            }
         }
         return true;
     }
@@ -432,7 +488,8 @@ inline bool extract_ncnn_outputs(const ncnn::Net& net,
             if (slots[i].required) return false;
             continue;
         }
-        if (ex.extract(slots[i].name, *slots[i].dst) != 0 && slots[i].required) {
+        if ((ex.extract(slots[i].name, *slots[i].dst) != 0 || slots[i].dst->empty()) &&
+            slots[i].required) {
             return false;
         }
     }
@@ -481,6 +538,9 @@ inline ncnn::Mat ncnn_from_pixels_roi_resize_c3(const uint8_t* rgb,
 
     const int pad_w = std::max(roiw, 2);
     const int pad_h = std::max(roih, 2);
+    if (!is_valid_rgb24_dims(pad_w, pad_h)) {
+        return {};
+    }
     std::vector<uint8_t> padded(static_cast<size_t>(pad_w) * static_cast<size_t>(pad_h) * 3);
     for (int y = 0; y < pad_h; ++y) {
         const int sy = roiy + std::min(y, roih - 1);

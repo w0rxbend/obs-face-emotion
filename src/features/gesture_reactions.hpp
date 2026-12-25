@@ -2,6 +2,7 @@
 
 #include "vision/hand_detector.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -84,10 +85,18 @@ public:
     // Manually trigger a reaction (e.g. via POST /api/reactions/trigger).
     ReactionState trigger_manual(ReactionKind kind, int64_t now_ms);
 
+    // Expire an active reaction once now_ms reaches active_until_ms_ without running inference.
+    // Returns true only on an active true -> false transition.
+    bool expire_active(int64_t now_ms);
+
     const ReactionState& state() const { return state_; }
     const ReactionConfig& config() const { return cfg_; }
 
 private:
+    std::array<HandPose, 2> update_live_hand_feedback(
+        const std::vector<HandLandmarks>& hands, int frame_w, int frame_h, int64_t now_ms);
+    void handle_no_candidate(int64_t now_ms);
+    void fire_pending_reaction(int64_t now_ms);
     ReactionConfig cfg_;
     ReactionState state_{};
 

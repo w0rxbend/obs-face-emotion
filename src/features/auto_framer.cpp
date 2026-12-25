@@ -66,10 +66,10 @@ void populate_face_boxes(const std::vector<FaceBox>& faces, int tracked_idx,
     const float face_cx = 0.5f * f.x1 + 0.5f * f.x2;
     const float face_cy = 0.5f * f.y1 + 0.5f * f.y2;
     state.face.valid = true;
-    state.face.x = sanitize_finite(face_cx / sw);
-    state.face.y = sanitize_finite(face_cy / sh);
-    state.face.w = sanitize_finite((f.x2 - f.x1) / sw);
-    state.face.h = sanitize_finite((f.y2 - f.y1) / sh);
+    state.face.x = clamp_finite(face_cx / sw, 0.0f, 1.0f, 0.5f);
+    state.face.y = clamp_finite(face_cy / sh, 0.0f, 1.0f, 0.5f);
+    state.face.w = clamp_finite((f.x2 - f.x1) / sw, 0.0f, 1.0f, 0.0f);
+    state.face.h = clamp_finite((f.y2 - f.y1) / sh, 0.0f, 1.0f, 0.0f);
 
     state.face_rel.valid = true;
     state.face_rel.x = clamp_finite((face_cx - crop_px.x) / std::max(1.0f, crop_px.w), 0.0f, 1.0f, 0.5f);
@@ -434,12 +434,12 @@ AutoFramer::FramingTarget AutoFramer::compute_face_target(const std::vector<Face
         }
     } else if (initialized_) {
         if (backwards_ts) {
-            target.holding = !force_recenter_ && has_last_face_ && !face_lost_expired_ &&
+            target.holding = has_last_face_ && !face_lost_expired_ &&
                              saturating_sub_i64(last_ms_, last_face_ms_) <= cfg_.lost_hold_ms;
             target.cx = cur_cx_;
             target.cy = cur_cy_;
             target.h = cur_h_;
-        } else if (!force_recenter_ && has_last_face_ &&
+        } else if (has_last_face_ &&
                    saturating_sub_i64(now_ms, last_face_ms_) <= cfg_.lost_hold_ms) {
             target.holding = true;
             target.cx = cur_cx_;

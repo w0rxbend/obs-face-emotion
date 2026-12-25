@@ -506,6 +506,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         delay: rand(0, 1.0),
         segLen,
         pts,
+        prevDt: 0,
         ribbonInit: false
       });
     }
@@ -552,15 +553,18 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
               pts[k].px = pts[k].x;
               pts[k].py = pts[k].y;
             }
+            b.prevDt = dt;
             b.ribbonInit = true;
           } else if (dt > 0) {
             pts[0].x = knotX;
             pts[0].y = knotY;
+            const velScale = Math.pow(0.91, dt * 60) * (b.prevDt > 0 ? Math.min(2.5, dt / b.prevDt) : 1.0);
+            b.prevDt = dt;
             const dt2 = dt * dt;
             for (let k = 1; k < pts.length; k++) {
               const p = pts[k];
-              const vx = (p.x - p.px) * 0.91;
-              const vy = (p.y - p.py) * 0.91;
+              const vx = (p.x - p.px) * velScale;
+              const vy = (p.y - p.py) * velScale;
               p.px = p.x;
               p.py = p.y;
               const wind = Math.sin(t * 4.4 + b.phase + k * 0.65) * 420 * b.depth;
@@ -2094,8 +2098,8 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
       }
     }
     if (st.enabled === false) return;
-    const rawTid = Number(st.trigger_id);
-    const tid = Number.isFinite(rawTid) ? rawTid : 0;
+    if (typeof st.trigger_id !== "number" || !Number.isFinite(st.trigger_id)) return;
+    const tid = st.trigger_id;
     if (lastTriggerId === -1 || tid < lastTriggerId) {
       lastTriggerId = tid;
       if (st.active && st.reaction && st.reaction !== "none") {

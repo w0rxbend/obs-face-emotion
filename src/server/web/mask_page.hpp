@@ -114,6 +114,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
 
   if (preview) document.body.classList.add("preview");
   const hud = document.getElementById("hud");
+  let lastHudText = "";
   if (debug) hud.classList.add("show");
 
   const PALETTES = {
@@ -281,7 +282,8 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       phys.ptrLastY = ny;
       phys.ptrLastTs = now;
     });
-    document.addEventListener("pointerleave", clearPointer);
+    document.documentElement.addEventListener("pointerleave", clearPointer);
+    document.addEventListener("mouseleave", clearPointer);
     window.addEventListener("blur", clearPointer);
   }
 
@@ -878,10 +880,14 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     }
 
     if (debug) {
-      hud.textContent =
+      const hudText =
         `MASK: style=${style} | mode=${mode} | palette=${paletteKey}\n` +
         `motion: vx=${phys.vx.toFixed(2)} vy=${phys.vy.toFixed(2)} energy=${phys.energy.toFixed(2)} surge=${phys.surge.toFixed(2)}\n` +
         `keys: 1 fluid · 2 flame · 3 fireball · v mode · p palette · m mirror`;
+      if (hudText !== lastHudText) {
+        lastHudText = hudText;
+        hud.textContent = hudText;
+      }
     }
 
     if (!document.hidden && !destroyed) {

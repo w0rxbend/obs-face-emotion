@@ -946,6 +946,201 @@ int main() {
         }
     }
 
+    // 17. B2 calibrator float32 overflow clamping, NaN-fallback/VA sanitization, tie-breaking,
+    //     0.01f release_thres floor, and cross-emotion hysteresis isolation
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // (a) +/-3e38f float32 overflow clamping to FLT_MAX / lowest() in NeutralCalibrator::apply()
+        {
+            NeutralCalibrator ov_cal(200, 2.5f);
+            ov_cal.start(1000);
+            EmotionPrediction base_ov{};
+            base_ov.logits.fill(0.0f);
+            base_ov.logits[0] = -3.0e38f;
+            base_ov.logits[1] = +3.0e38f;
+            for (int k = 0; k < 4; ++k) {
+                CHECK(!ov_cal.feed_sample(base_ov, 1000 + k * 40));
+            }
+            CHECK(ov_cal.feed_sample(base_ov, 1250));
+            CHECK(ov_cal.is_calibrated());
+
+            EmotionPrediction extreme_pred{};
+            extreme_pred.logits.fill(0.0f);
+            extreme_pred.logits[0] = +3.0e38f; // +3e38 - (-3e38) = +6e38 -> FLT_MAX
+            extreme_pred.logits[1] = -3.0e38f; // -3e38 - (+3e38) = -6e38 -> lowest()
+            const auto ov_out = ov_cal.apply(extreme_pred);
+            CHECK(ov_out.logits[0] == std::numeric_limits<float>::max());
+            CHECK(ov_out.logits[1] == std::numeric_limits<float>::lowest());
+            float psum = 0.0f;
+            for (int i = 0; i < kNumEmotions; ++i) {
+                CHECK(std::isfinite(ov_out.logits[i]));
+                CHECK(std::isfinite(ov_out.probs[i]) && ov_out.probs[i] >= 0.0f);
+                psum += ov_out.probs[i];
+            }
+            CHECK(std::abs(psum - 1.0f) < 1e-4f);
+            CHECK(ov_out.top_index == 0);
+            CHECK(std::abs(ov_out.probs[0] - 1.0f) < 1e-5f);
+        }
+
+        // (b) NaN-fallback top_index/probs/VA sanitization and normal calibrated-path VA sanitization
+        {
+            NeutralCalibrator va_cal(200, 2.5f);
+            va_cal.start(1000);
+            EmotionPrediction zero_p{};
+            for (int k = 0; k < 4; ++k) {
+                CHECK(!va_cal.feed_sample(zero_p, 1000 + k * 40));
+            }
+            CHECK(va_cal.feed_sample(zero_p, 1250));
+
+            // Mixed NaN/Inf/negative/>1 probs with stale out-of-range top_index -> argmax of sanitized probs
+            EmotionPrediction fb_mixed{};
+            fb_mixed.logits = {kNaN, 1.0f, kInf, -kInf, 0.0f, 0.0f, 0.0f, 0.0f};
+            fb_mixed.probs = {kNaN, 0.10f, -0.50f, 1.50f, 0.70f, 0.20f, kInf, 0.0f};
+            fb_mixed.top_index = 99;
+            fb_mixed.top_confidence = kNaN;
+            fb_mixed.has_va = true;
+            fb_mixed.valence = kNaN;
+            fb_mixed.arousal = -kInf;
+            const auto safe_mixed = va_cal.apply(fb_mixed);
+            CHECK(safe_mixed.probs[0] == 0.0f && safe_mixed.probs[2] == 0.0f &&
+                  safe_mixed.probs[3] == 1.0f && safe_mixed.probs[6] == 0.0f);
+            CHECK(safe_mixed.top_index == 3);
+            CHECK(safe_mixed.top_confidence == 1.0f);
+            CHECK(safe_mixed.valence == 0.0f && safe_mixed.arousal == 0.0f);
+            for (int i = 0; i < kNumEmotions; ++i) {
+                CHECK(std::isfinite(safe_mixed.logits[i]));
+                CHECK(std::isfinite(safe_mixed.probs[i]));
+            }
+
+            // All probs sanitize to 0.0f -> defaults top_index to 5 (Neutral) and top_confidence to 0.0f
+            EmotionPrediction fb_zero{};
+            fb_zero.logits[2] = kInf;
+            fb_zero.probs = {kNaN, -1.0f, 0.0f, kInf, -kInf, 0.0f, -0.1f, 0.0f};
+            fb_zero.top_index = 0;
+            fb_zero.top_confidence = 0.95f;
+            const auto safe_zero = va_cal.apply(fb_zero);
+            CHECK(safe_zero.top_index == 5);
+            CHECK(safe_zero.top_confidence == 0.0f);
+
+            // Tied sanitized probs on NaN fallback -> lowest index wins
+            EmotionPrediction fb_tie{};
+            fb_tie.logits[0] = kNaN;
+            fb_tie.probs = {0.0f, 0.55f, 0.0f, 0.55f, 0.55f, 0.0f, 0.0f, 0.0f};
+            fb_tie.top_index = 4;
+            fb_tie.top_confidence = 0.1f;
+            const auto safe_tie = va_cal.apply(fb_tie);
+            CHECK(safe_tie.top_index == 1);
+            CHECK(std::abs(safe_tie.top_confidence - 0.55f) < 1e-6f);
+
+            // Normal calibrated path sanitizes non-finite valence/arousal (and -0.0f -> +0.0f)
+            EmotionPrediction cal_va_bad{};
+            cal_va_bad.logits.fill(0.0f);
+            cal_va_bad.has_va = true;
+            cal_va_bad.valence = kNaN;
+            cal_va_bad.arousal = kInf;
+            const auto out_va_bad = va_cal.apply(cal_va_bad);
+            CHECK(out_va_bad.valence == 0.0f && !std::signbit(out_va_bad.valence));
+            CHECK(out_va_bad.arousal == 0.0f && !std::signbit(out_va_bad.arousal));
+
+            EmotionPrediction cal_va_neg0{};
+            cal_va_neg0.logits.fill(0.0f);
+            cal_va_neg0.has_va = true;
+            cal_va_neg0.valence = -kInf;
+            cal_va_neg0.arousal = -0.0f;
+            const auto out_va_neg0 = va_cal.apply(cal_va_neg0);
+            CHECK(out_va_neg0.valence == 0.0f && !std::signbit(out_va_neg0.valence));
+            CHECK(out_va_neg0.arousal == 0.0f && !std::signbit(out_va_neg0.arousal));
+
+            EmotionPrediction cal_va_good{};
+            cal_va_good.logits.fill(0.0f);
+            cal_va_good.has_va = true;
+            cal_va_good.valence = 0.62f;
+            cal_va_good.arousal = -0.35f;
+            const auto out_va_good = va_cal.apply(cal_va_good);
+            CHECK(std::abs(out_va_good.valence - 0.62f) < 1e-6f);
+            CHECK(std::abs(out_va_good.arousal - (-0.35f)) < 1e-6f);
+        }
+
+        // (c) Equal-prob tie-breaking (lowest enabled index wins)
+        {
+            TriggerConfig tie_cfg;
+            tie_cfg.threshold = 0.70f;
+            tie_cfg.hysteresis = 0.0f;
+            tie_cfg.smooth_alpha = 0.0f;
+            tie_cfg.hold_ms = 0;
+            EmotionTrigger tie_trig(tie_cfg);
+
+            EmotionPrediction tie_0_4{};
+            tie_0_4.probs[0] = 0.80f; // Anger
+            tie_0_4.probs[4] = 0.80f; // Happiness
+            const auto st_04 = tie_trig.update(tie_0_4, box, 1000);
+            CHECK(st_04.visible && st_04.emotion_index == 0 && st_04.emotion == "Anger");
+
+            EmotionPrediction tie_4_7{};
+            tie_4_7.probs[4] = 0.80f; // Happiness
+            tie_4_7.probs[7] = 0.80f; // Surprise
+            const auto st_47 = tie_trig.update(tie_4_7, box, 1050);
+            CHECK(st_47.visible && st_47.emotion_index == 4 && st_47.emotion == "Happiness");
+
+            // NeutralCalibrator normal path equal-logit tie-breaking (neutral_bias = 0 -> index 0 wins)
+            NeutralCalibrator tie_cal(200, 0.0f);
+            tie_cal.start(1000);
+            EmotionPrediction uniform{};
+            for (int k = 0; k < 4; ++k) {
+                CHECK(!tie_cal.feed_sample(uniform, 1000 + k * 40));
+            }
+            CHECK(tie_cal.feed_sample(uniform, 1250));
+            const auto tie_cal_out = tie_cal.apply(uniform);
+            CHECK(tie_cal_out.top_index == 0);
+        }
+
+        // (d) 0.01f release_thres floor (threshold=0.01, hysteresis=0.009 -> raw diff 0.001 floored to 0.01)
+        {
+            TriggerConfig floor_cfg;
+            floor_cfg.threshold = 0.01f;
+            floor_cfg.hysteresis = 0.009f; // <= threshold * 0.9; threshold - hysteresis = 0.001 < 0.01 floor
+            floor_cfg.smooth_alpha = 0.0f;
+            floor_cfg.hold_ms = 0;
+            EmotionTrigger floor_trig(floor_cfg);
+
+            EmotionPrediction p_trig{};
+            p_trig.probs[4] = 0.02f;
+            CHECK(floor_trig.update(p_trig, box, 1000).visible);
+
+            EmotionPrediction p_at_floor{};
+            p_at_floor.probs[4] = 0.01f;
+            CHECK(floor_trig.update(p_at_floor, box, 1033).visible);
+
+            EmotionPrediction p_below_floor{};
+            p_below_floor.probs[4] = 0.005f; // > 0.001 raw diff, but < 0.01f floor -> must release!
+            CHECK(!floor_trig.update(p_below_floor, box, 1066).visible);
+        }
+
+        // (e) Cross-emotion hysteresis isolation: another emotion above release_thres (below threshold)
+        //     must NOT keep the currently active emotion visible
+        {
+            TriggerConfig iso_cfg;
+            iso_cfg.threshold = 0.70f;
+            iso_cfg.hysteresis = 0.10f; // release_thres = 0.60
+            iso_cfg.smooth_alpha = 0.0f;
+            iso_cfg.hold_ms = 0;
+            EmotionTrigger iso_trig(iso_cfg);
+
+            auto st_h = iso_trig.update(happy, box, 1000);
+            CHECK(st_h.visible && st_h.emotion_index == 4 && st_h.emotion == "Happiness");
+
+            EmotionPrediction cross{};
+            cross.probs[4] = 0.10f; // active emotion (Happiness) dropped far below 0.60
+            cross.probs[7] = 0.65f; // different emotion (Surprise) is in [0.60, 0.70)
+            auto st_cross = iso_trig.update(cross, box, 1033);
+            CHECK(!st_cross.visible);
+            CHECK(st_cross.emotion_index == 7 && st_cross.emotion == "Surprise");
+            CHECK(std::abs(st_cross.confidence - 0.65f) < 1e-5f);
+        }
+    }
+
     std::cout << "All trigger & calibration tests passed!\n";
     return 0;
 }

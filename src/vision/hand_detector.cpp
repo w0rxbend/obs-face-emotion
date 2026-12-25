@@ -517,48 +517,6 @@ struct HandDetector::Impl {
     ncnn::Net palm_net;
     ncnn::Net hand_net;
     std::vector<Anchor> anchors;
-
-    struct BackendParams {
-        bool use_vulkan = false;
-        int cpu_threads = 1;
-    };
-
-    template <typename LoadNetsFn, typename ProbeFn>
-    bool load_with_backend(const BackendParams& params,
-                           LoadNetsFn&& load_nets,
-                           ProbeFn&& probe,
-                           std::string& err) {
-        auto clear_all = [&]() {
-            palm_net.clear();
-            hand_net.clear();
-        };
-        return load_ncnn_with_fallback(
-            params.use_vulkan, params.cpu_threads,
-            [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-                apply_ncnn_options(palm_net, cfg);
-                apply_ncnn_options(hand_net, cfg);
-                if (!load_nets(attempt_err)) {
-                    return false;
-                }
-                if (cfg.use_vulkan &&
-                    palm_net.opt.use_vulkan_compute != hand_net.opt.use_vulkan_compute) {
-                    attempt_err = "Hand detector Vulkan backend mismatch between palm and landmark nets";
-                    return false;
-                }
-                const int probe_passes =
-                    (palm_net.opt.use_vulkan_compute || hand_net.opt.use_vulkan_compute) ? 2 : 1;
-                for (int pass = 0; pass < probe_passes; ++pass) {
-                    if (!probe()) {
-                        attempt_err = (pass == 0 ? "Hand detector inference probe failed"
-                                                 : "Hand detector Vulkan warmup probe failed");
-                        return false;
-                    }
-                }
-                return true;
-            },
-            clear_all,
-            err);
-    }
 };
 
 HandDetector::HandDetector() : impl_(std::make_unique<Impl>()) {
@@ -612,8 +570,9 @@ bool HandDetector::load(const std::string& palm_param, const std::string& palm_b
     loaded_ = false;
     backend_label_.clear();
 
-    const bool ok = impl_->load_with_backend(
-        {use_vulkan, cpu_threads},
+    const bool ok = load_ncnn_net_with_probe(
+        {&impl_->palm_net, &impl_->hand_net},
+        {"Hand detector", {}, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             if (!load_ncnn_net_files(impl_->palm_net, palm_param, palm_bin, "palm", attempt_err)) {
                 return false;
@@ -645,8 +604,9 @@ bool HandDetector::load_from_memory(const EmbeddedModelData& palm_model,
         return false;
     }
 
-    const bool ok = impl_->load_with_backend(
-        {use_vulkan, cpu_threads},
+    const bool ok = load_ncnn_net_with_probe(
+        {&impl_->palm_net, &impl_->hand_net},
+        {"Hand detector", {}, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             if (!load_ncnn_net_memory(impl_->palm_net,
                                       reinterpret_cast<const char*>(palm_model.param_data), palm_model.param_size,

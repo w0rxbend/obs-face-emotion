@@ -305,6 +305,28 @@ int main() {
 
             const FrameRGB pat_before = pat_out;
 
+            // Extraneous bytes before a header marker (e.g. DQT 0xFF 0xDB) must fail fast at
+            // header stage without allocating/decoding or mutating `out`.
+            {
+                size_t dqt_pos = 0;
+                for (size_t i = 2; i + 1 < sos_pos; ++i) {
+                    if (pat_jpg[i] == 0xFF && pat_jpg[i + 1] == 0xDB) {
+                        dqt_pos = i;
+                        break;
+                    }
+                }
+                CHECK(dqt_pos >= 2);
+                std::vector<uint8_t> bad_hdr = pat_jpg;
+                const uint8_t junk_hdr[] = {0x11, 0x22, 0x33, 0x44};
+                bad_hdr.insert(bad_hdr.begin() + static_cast<std::ptrdiff_t>(dqt_pos),
+                               std::begin(junk_hdr), std::end(junk_hdr));
+                err.clear();
+                CHECK(!decode_mjpeg_frame(nullptr, bad_hdr.data(), bad_hdr.size(), 64, 64, pat_out, err));
+                CHECK(err.find("JPEG header error:") != std::string::npos);
+                CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+                CHECK(pat_out.data == pat_before.data);
+            }
+
             // Corrupt Huffman codeword (24+ consecutive 1-bits via stuffed 0xFF 0x00) triggers
             // TJERR_WARNING ("Corrupt JPEG data: bad Huffman code") which must fail closed.
             std::vector<uint8_t> bad_huff = pat_jpg;

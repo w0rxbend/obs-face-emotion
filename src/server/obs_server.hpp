@@ -4,16 +4,15 @@
 #include "features/emotion_trigger.hpp"
 #include "features/gesture_reactions.hpp"
 #include "server/http_protocol.hpp"
+#include "server/mjpeg_channel.hpp"
 #include "server/sse_channel.hpp"
 #include "server/svg_file_writer.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -63,18 +62,11 @@ public:
     bool take_framing_reset_request();
     ReactionKind take_manual_reaction_request();
 
-    int video_client_count() const { return active_mjpeg_clients_.load(); }
+    int video_client_count() const { return mjpeg_.client_count(); }
     size_t sse_client_count() const;
     std::string base_url() const;
 
 private:
-    struct MjpegClient {
-        int fd = -1;
-        std::string origin;
-        std::atomic<bool> done{false};
-        std::thread worker;
-    };
-
     enum class HttpReadStatus {
         Ok,
         ClosedOrTimeout,
@@ -96,6 +88,7 @@ private:
         HostHeader host{};
         OriginHeader origin{};
         std::string_view sec_fetch_site{};
+        std::string_view cors_origin{};
         bool is_get = false;
         bool is_head = false;
         bool is_post = false;
@@ -125,8 +118,6 @@ private:
     RouteOutcome handle_api_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_sse_route(int fd, const HttpRequestContext& req, SseChannel& channel);
     RouteOutcome handle_emoji_route(int fd, const HttpRequestContext& req) const;
-    void mjpeg_client_loop(MjpegClient* client);
-    void reap_finished_mjpeg_clients();
     std::string status_json() const;
 
     ServerConfig cfg_{};
@@ -139,8 +130,6 @@ private:
     std::atomic<bool> calibrate_reset_req_{false};
     std::atomic<bool> framing_reset_req_{false};
     std::atomic<int> manual_reaction_req_{0};
-    std::atomic<int> active_mjpeg_clients_{0};
-    std::atomic<int> pending_snapshots_{0};
     std::thread accept_thread_;
 
     // Bounded worker pool for short HTTP requests (prevents accept_loop HOL blocking)
@@ -150,18 +139,11 @@ private:
     bool http_stopping_ = false;
     std::vector<std::thread> http_workers_;
 
-    // Independent SSE channels
+    // Independent SSE & MJPEG channels
     SseChannel emotion_sse_;
     SseChannel framing_sse_;
     SseChannel reaction_sse_;
-
-    // Independent MJPEG video broadcaster
-    std::mutex video_mu_;
-    std::condition_variable video_cv_;
-    std::shared_ptr<const std::vector<uint8_t>> latest_jpeg_;
-    std::chrono::steady_clock::time_point latest_jpeg_at_{};
-    uint64_t jpeg_seq_ = 0;
-    std::vector<std::unique_ptr<MjpegClient>> mjpeg_clients_;
+    MjpegChannel mjpeg_;
 };
 
 } // namespace ofe

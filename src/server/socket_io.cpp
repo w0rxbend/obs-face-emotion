@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <limits>
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -16,9 +17,12 @@ bool wait_for_writable_until(int fd, const SendContext& ctx) {
     if (now >= ctx.deadline) {
         return false;
     }
+    using MsRep = std::chrono::milliseconds::rep;
+    const MsRep raw_rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now).count();
     const int rem_ms = static_cast<int>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now).count());
-    const int wait_ms = (ctx.wake_fd >= 0) ? std::max(1, rem_ms) : std::min(std::max(1, rem_ms), 100);
+        std::clamp<MsRep>(raw_rem_ms, 1, static_cast<MsRep>(std::numeric_limits<int>::max())));
+    const int wait_ms = (ctx.wake_fd >= 0) ? rem_ms : std::min(rem_ms, 100);
 
     pollfd pfds[2]{};
     pfds[0].fd = fd;
@@ -37,7 +41,7 @@ bool wait_for_writable_until(int fd, const SendContext& ctx) {
     if (pr == 0) {
         return true;
     }
-    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+    if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
         return false;
     }
     if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -49,6 +53,9 @@ bool wait_for_writable_until(int fd, const SendContext& ctx) {
 } // namespace
 
 bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx) {
+    if (fd < 0 || (iov_count > 0 && iov == nullptr)) {
+        return false;
+    }
     size_t idx = 0;
     while (idx < iov_count && iov[idx].iov_len == 0) {
         ++idx;
@@ -95,6 +102,7 @@ bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext&
 }
 
 bool send_all_until(int fd, std::string_view payload, const SendContext& ctx) {
+    if (fd < 0) return false;
     if (payload.empty()) return true;
     iovec iov{const_cast<char*>(payload.data()), payload.size()};
     return send_iov_all_until(fd, &iov, 1, ctx);
@@ -131,6 +139,7 @@ void graceful_close_http_socket(int fd, const std::atomic<bool>& running) {
 }
 
 bool peer_disconnected(int fd) {
+    if (fd < 0) return true;
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN | POLLHUP | POLLERR

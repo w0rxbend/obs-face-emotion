@@ -429,10 +429,11 @@ code, pre {
 }
 
 #vfx-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
-  position: relative;
   z-index: 2;
 }
 
@@ -743,6 +744,11 @@ code, pre {
   border-color: rgba(56, 189, 248, 0.42);
 }
 
+.chip-toggle:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .emotion-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -944,6 +950,9 @@ code, pre {
   border-radius: var(--radius-lg);
   background: var(--bg-card);
   border: 1px solid var(--border);
+}
+
+.arch-svg-wrap {
   overflow-x: auto;
 }
 

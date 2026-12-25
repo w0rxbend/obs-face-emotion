@@ -313,14 +313,13 @@ ReactionTrigger::ReactionTrigger(const ReactionConfig& cfg) : cfg_(cfg) {
     cfg_.release_ms = std::clamp<int64_t>(cfg_.release_ms, 100, 3000);
 }
 
-ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
-                                      int frame_w, int frame_h, int64_t now_ms) {
+std::array<HandPose, 2> ReactionTrigger::update_live_hand_feedback(
+    const std::vector<HandLandmarks>& hands, int frame_w, int frame_h, int64_t now_ms) {
     state_.enabled = true;
     state_.hands_detected = static_cast<int>(hands.size());
     state_.hand_poses.clear();
     state_.hand_poses.reserve(hands.size());
     std::array<HandPose, 2> first_poses{};
-    const size_t top_n = std::min<size_t>(hands.size(), first_poses.size());
     for (size_t i = 0; i < hands.size(); ++i) {
         const HandPose pose = classify_hand_pose(hands[i]);
         if (i < first_poses.size()) {
@@ -332,7 +331,8 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
     ++state_.seq;
 
     if (!hands.empty() && frame_w > 0 && frame_h > 0) {
-        float ax = 0.0f, ay = 0.0f;
+        float ax = 0.0f;
+        float ay = 0.0f;
         int valid_anchors = 0;
         for (const auto& h : hands) {
             if (std::isfinite(h.cx) && std::isfinite(h.cy)) {
@@ -348,6 +348,71 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
                 (ay / static_cast<float>(valid_anchors)) / static_cast<float>(frame_h), 0.05f, 0.95f, 0.5f);
         }
     }
+    return first_poses;
+}
+
+void ReactionTrigger::handle_no_candidate(int64_t now_ms) {
+    if (wait_release_) {
+        if (!release_tracking_) {
+            release_start_ms_ = now_ms;
+            release_tracking_ = true;
+        } else if (saturating_sub_i64(now_ms, release_start_ms_) >= cfg_.release_ms) {
+            wait_release_ = false;
+            release_tracking_ = false;
+            pending_ = ReactionKind::None;
+            release_start_ms_ = 0;
+        }
+    } else if (pending_ != ReactionKind::None &&
+               saturating_sub_i64(now_ms, pending_last_seen_ms_) > cfg_.flicker_ms) {
+        pending_ = ReactionKind::None;
+    }
+    state_.candidate_id = reaction_id_str(pending_);
+    const bool in_cooldown = (state_.trigger_id > 0) && (now_ms < cooldown_until_ms_);
+    state_.hold_progress =
+        (pending_ != ReactionKind::None && !wait_release_ && !in_cooldown)
+            ? std::clamp(static_cast<float>(saturating_sub_i64(now_ms, pending_start_ms_)) /
+                             static_cast<float>(cfg_.hold_ms),
+                         0.0f, 1.0f)
+            : 0.0f;
+}
+
+void ReactionTrigger::fire_pending_reaction(int64_t now_ms) {
+    state_.active = true;
+    state_.reaction = pending_;
+    state_.reaction_id = reaction_id_str(pending_);
+    state_.label = reaction_label_str(pending_);
+    state_.emoji = reaction_emoji_str(pending_);
+    ++state_.trigger_id;
+    active_until_ms_ = saturating_add_i64(now_ms, cfg_.duration_ms);
+    cooldown_until_ms_ = saturating_add_i64(now_ms, cfg_.cooldown_ms);
+    wait_release_ = true;
+    release_tracking_ = false;
+    release_start_ms_ = 0;
+    pending_ = ReactionKind::None;
+    state_.hold_progress = 1.0f;
+}
+
+bool ReactionTrigger::expire_active(int64_t now_ms) {
+    if (!state_.active) {
+        return false;
+    }
+    if (has_last_ms_ && now_ms < last_ms_) {
+        return false;
+    }
+    if (now_ms < active_until_ms_) {
+        return false;
+    }
+    has_last_ms_ = true;
+    last_ms_ = now_ms;
+    state_.active = false;
+    state_.timestamp_ms = now_ms;
+    ++state_.seq;
+    return true;
+}
+
+ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
+                                      int frame_w, int frame_h, int64_t now_ms) {
+    const std::array<HandPose, 2> first_poses = update_live_hand_feedback(hands, frame_w, frame_h, now_ms);
 
     if (has_last_ms_ && now_ms < last_ms_) {
         // Out-of-order / backwards timestamp: never rewind pending_last_seen_ms_
@@ -361,31 +426,11 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
         state_.active = false;
     }
 
+    const size_t top_n = std::min<size_t>(hands.size(), first_poses.size());
     const ReactionKind cand =
         detect_reaction_candidate_from_poses(hands, std::span<const HandPose>(first_poses.data(), top_n));
     if (cand == ReactionKind::None) {
-        if (wait_release_) {
-            if (!release_tracking_) {
-                release_start_ms_ = now_ms;
-                release_tracking_ = true;
-            } else if (saturating_sub_i64(now_ms, release_start_ms_) >= cfg_.release_ms) {
-                wait_release_ = false;
-                release_tracking_ = false;
-                pending_ = ReactionKind::None;
-                release_start_ms_ = 0;
-            }
-        } else if (pending_ != ReactionKind::None &&
-                   saturating_sub_i64(now_ms, pending_last_seen_ms_) > cfg_.flicker_ms) {
-            pending_ = ReactionKind::None;
-        }
-        state_.candidate_id = reaction_id_str(pending_);
-        const bool in_cooldown = (state_.trigger_id > 0) && (now_ms < cooldown_until_ms_);
-        state_.hold_progress =
-            (pending_ != ReactionKind::None && !wait_release_ && !in_cooldown)
-                ? std::clamp(static_cast<float>(saturating_sub_i64(now_ms, pending_start_ms_)) /
-                                 static_cast<float>(cfg_.hold_ms),
-                             0.0f, 1.0f)
-                : 0.0f;
+        handle_no_candidate(now_ms);
         return state_;
     }
 
@@ -429,19 +474,7 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
     state_.hold_progress = std::clamp(static_cast<float>(held) / static_cast<float>(cfg_.hold_ms), 0.0f, 1.0f);
 
     if (confirmed_this_frame && held >= cfg_.hold_ms) {
-        state_.active = true;
-        state_.reaction = pending_;
-        state_.reaction_id = reaction_id_str(pending_);
-        state_.label = reaction_label_str(pending_);
-        state_.emoji = reaction_emoji_str(pending_);
-        ++state_.trigger_id;
-        active_until_ms_ = saturating_add_i64(now_ms, cfg_.duration_ms);
-        cooldown_until_ms_ = saturating_add_i64(now_ms, cfg_.cooldown_ms);
-        wait_release_ = true;
-        release_tracking_ = false;
-        release_start_ms_ = 0;
-        pending_ = ReactionKind::None;
-        state_.hold_progress = 1.0f;
+        fire_pending_reaction(now_ms);
     }
 
     return state_;

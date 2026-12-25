@@ -15,6 +15,9 @@ public:
     JpegEncoder(const JpegEncoder&) = delete;
     JpegEncoder& operator=(const JpegEncoder&) = delete;
 
+    // Release internal TurboJPEG compressor and output buffer.
+    void reset();
+
     // Encode an RGB24 frame into a JPEG byte vector. Reuses internal TurboJPEG compressor & buffer.
     bool encode_rgb(const uint8_t* rgb, int width, int height, int quality,
                     std::vector<uint8_t>& out, std::string& err);
