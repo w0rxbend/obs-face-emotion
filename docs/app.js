@@ -163,14 +163,14 @@
   const vfxEngine = vfxCanvas && window.createSmartcamVfx ? window.createSmartcamVfx(vfxCanvas) : null;
 
   const REACTION_META = {
-    hearts: "Two-Hand Heart (🫶) · 3-layer parallax 3D hearts & sparkles",
-    balloons: "1× Peace Sign (✌️) · 3D shaded balloons & Verlet physics ribbons",
-    confetti: "2× Peace Signs (✌️✌️) · Dual corner cannons & metallic foil",
-    fireworks: "2× Thumbs Up (👍👍) · Chrysanthemum & golden willow bursts",
-    rain: "2× Thumbs Down (👎👎) · Volumetric storm clouds & branching bolts",
-    lasers: "2× Rock-On (🤘🤘) · 4-rig volumetric concert laser beams",
-    thumbs_up: "1× Thumbs Up (👍) · Apple frosted glass 3D vector bubble",
-    thumbs_down: "1× Thumbs Down (👎) · Frosted crimson 3D vector bubble"
+    hearts: "Two-Hand Heart (🫶) · Folded two-tone hearts",
+    balloons: "1× Peace Sign (✌️) · Two-tone balloons",
+    confetti: "2× Peace Signs (✌️✌️) · Paper, ribbons and stars",
+    fireworks: "2× Thumbs Up (👍👍) · Peonies, rings and golden willows",
+    rain: "2× Thumbs Down (👎👎) · Meteor shower",
+    lasers: "2× Rock-On (🤘🤘) · Notes, guitars, microphones and waves",
+    thumbs_up: "1× Thumbs Up (👍)",
+    thumbs_down: "1× Thumbs Down (👎)"
   };
 
   function fireReaction(kind) {
@@ -185,17 +185,17 @@
   });
 
   // ---------------------------------------------------------------------------
-  // 4. Custom 3D Animated SVG Emotion Gallery
+  // 4. Animated Emotion Gallery
   // ---------------------------------------------------------------------------
   const EMOTIONS = [
-    { name: "Happiness", aura: "radial-gradient(circle, #ffd854, #ff6b8b)", conf: "94%" },
-    { name: "Surprise", aura: "radial-gradient(circle, #ffc95c, #ff6b52)", conf: "91%" },
-    { name: "Anger", aura: "radial-gradient(circle, #ff7f32, #e62b24)", conf: "88%" },
-    { name: "Sadness", aura: "radial-gradient(circle, #6bcaff, #455d80)", conf: "89%" },
-    { name: "Fear", aura: "radial-gradient(circle, #6dc0fa, #432859)", conf: "86%" },
-    { name: "Disgust", aura: "radial-gradient(circle, #9be838, #0c783c)", conf: "84%" },
-    { name: "Contempt", aura: "radial-gradient(circle, #f6c344, #6f82a0)", conf: "82%" },
-    { name: "Neutral", aura: "radial-gradient(circle, #ffd45e, #ca760e)", conf: "96%" }
+    { name: "Happiness", aura: "radial-gradient(circle, #ffc31a, transparent 70%)", conf: "94%" },
+    { name: "Surprise", aura: "radial-gradient(circle, #f9d65c, transparent 70%)", conf: "91%" },
+    { name: "Anger", aura: "radial-gradient(circle, #f46d2f, transparent 70%)", conf: "88%" },
+    { name: "Sadness", aura: "radial-gradient(circle, #8accdc, transparent 70%)", conf: "89%" },
+    { name: "Fear", aura: "radial-gradient(circle, #efc9bf, transparent 70%)", conf: "86%" },
+    { name: "Disgust", aura: "radial-gradient(circle, #86b34c, transparent 70%)", conf: "84%" },
+    { name: "Contempt", aura: "radial-gradient(circle, #9696a0, transparent 70%)", conf: "82%" },
+    { name: "Neutral", aura: "radial-gradient(circle, #5590ad, transparent 70%)", conf: "96%" }
   ];
 
   const emotionHeroImg = document.getElementById("emotion-hero-img");
@@ -211,7 +211,7 @@
     const item = EMOTIONS.find((e) => e.name === name) || EMOTIONS[0];
     if (emotionHeroImg) {
       emotionHeroImg.src = `./assets/emojis/${item.name}.svg`;
-      emotionHeroImg.alt = `${item.name} custom animated 3D SVG emoji`;
+      emotionHeroImg.alt = `${item.name} emoji`;
       emotionHeroImg.classList.remove("pop");
       void emotionHeroImg.offsetWidth;
       emotionHeroImg.classList.add("pop");
@@ -1494,7 +1494,7 @@
     },
     "/emotion": {
       size: "1280 × 720 (tracked) or 400 × 400",
-      mode: "Animated 3D SVG SSE",
+      mode: "Animated Emotion SSE",
       tip: "Tip: Enable track=1 & framed=1 to float emojis right beside your face over /camera.",
       options: [
         { key: "track", label: "track=1 (follow face)", type: "bool", def: true },
@@ -1678,7 +1678,7 @@
   const CLI_PRESETS = {
     full: {
       cmd: "./obs-smartcam --device 0 --quiet",
-      note: "Runs all modules simultaneously: gimbal auto-framing (/camera), 8 Apple gesture reactions (/reactions), animated 3D emotions (/emotion), and fluid mask (/mask)."
+      note: "Runs all modules simultaneously: gimbal auto-framing (/camera), 8 gesture reactions (/reactions), emotions (/emotion), and fluid mask (/mask)."
     },
     camera: {
       cmd: "./obs-smartcam --device 0 --no-emotion --no-reactions",
@@ -1686,7 +1686,7 @@
     },
     reactions: {
       cmd: "./obs-smartcam --device 0 --no-emotion",
-      note: "Gimbal auto-framing plus Apple-style hand gesture reactions without emotion recognition."
+      note: "Gimbal auto-framing plus hand gesture reactions without emotion recognition."
     },
     square: {
       cmd: "./obs-smartcam --device 0 --frame-aspect 1:1 --frame-size 720x720",

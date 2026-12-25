@@ -1,6 +1,7 @@
 #pragma once
 
 #include "features/auto_framer.hpp"
+#include "features/background.hpp"
 #include "features/emotion_trigger.hpp"
 #include "features/gesture_reactions.hpp"
 #include "features/vision_types.hpp"
@@ -59,6 +60,8 @@ struct AppConfig {
     int jpeg_quality = 85;
     bool enhance = false;    // capture at 1080p, output at most 720 lines, sharpened
     float sharpness = 0.5f;  // 0..1, used with enhance
+    bool remove_background = false;
+    BackgroundStyle background{}; // shown instead, used with remove_background
 
     // Hand gesture reactions module
     ReactionConfig reactions{};

@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>obs-smartcam — Headless Linux AI Webcam Studio for OBS</title>
-  <meta name="description" content="Open your Linux V4L2 webcam once, run local Vulkan GPU AI inference, and serve gimbal auto-framing, Apple-style 60 FPS hand gesture reactions, custom 3D SVG emotions, and fluid masks directly into OBS Studio." />
+  <meta name="description" content="Open your Linux V4L2 webcam once, run local Vulkan GPU AI inference, and serve gimbal auto-framing, animated hand gesture reactions and emotions, and fluid masks directly into OBS Studio." />
   <meta property="og:title" content="obs-smartcam — Headless Linux AI Webcam Studio for OBS" />
-  <meta property="og:description" content="Gimbal-smooth auto-framing, 8 Apple-style hand gesture reactions, custom animated 3D SVG emotions, and fluid masks in one portable C++20 binary." />
+  <meta property="og:description" content="Gimbal-smooth auto-framing, 8 animated hand gesture reactions, animated emotion faces, and fluid masks in one portable C++20 binary." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://worxbend.github.io/obs-smartcam/" />
   <link rel="icon" type="image/svg+xml" href="./assets/emojis/Happiness.svg" />
@@ -57,7 +57,7 @@
         </h1>
 
         <p class="hero-sub">
-          Open your V4L2 camera <strong>once</strong>. Stream gimbal-smooth face auto-framing, Apple-style 60 FPS hand gesture reactions, animated 3D SVG emotions, and fluid masks as independent OBS Browser Sources — zero plugins, zero Python, zero cloud.
+          Open your V4L2 camera <strong>once</strong>. Stream gimbal-smooth face auto-framing, flat animated gesture reactions and emotions, and fluid masks as independent OBS Browser Sources — zero plugins, zero Python, zero cloud.
         </p>
 
         <div class="hero-actions">
@@ -97,7 +97,7 @@
                 ✨ Gesture Reactions VFX
               </button>
               <button type="button" id="tab-emotions" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-emotions" tabindex="-1" data-tab="emotions">
-                🎭 3D Animated Emojis
+                😄 Animated Emojis
               </button>
               <button type="button" id="tab-gimbal" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-gimbal" tabindex="-1" data-tab="gimbal">
                 🎯 Gimbal Auto-Framing
@@ -114,10 +114,10 @@
             <div class="vfx-stage-wrap">
               <div class="stage-overlay-label">
                 <span class="stage-live-dot"></span>
-                <span id="vfx-status" aria-live="polite">/reactions · 60 FPS Transparent OBS Canvas</span>
+                <span id="vfx-status" aria-live="polite">/reactions · Transparent OBS Canvas</span>
               </div>
               <div id="vfx-prompt" class="stage-prompt">
-                <div class="stage-prompt-title">Click any Apple-style hand gesture below</div>
+                <div class="stage-prompt-title">Click any hand gesture below</div>
                 <div class="stage-prompt-sub">Triggers the real multi-layer Canvas particle &amp; vector VFX engine</div>
               </div>
               <canvas id="vfx-canvas" role="img" aria-label="Interactive hand gesture reactions 60 FPS VFX preview canvas"></canvas>
@@ -141,12 +141,12 @@
                 <span class="vfx-meta"><span class="vfx-name">Fireworks</span><span class="vfx-gesture">2× Thumbs Up</span></span>
               </button>
               <button type="button" class="vfx-btn" data-vfx="rain">
-                <span class="vfx-icon">⛈️</span>
-                <span class="vfx-meta"><span class="vfx-name">Storm Rain</span><span class="vfx-gesture">2× Thumbs Down</span></span>
+                <span class="vfx-icon">🌠</span>
+                <span class="vfx-meta"><span class="vfx-name">Meteor Shower</span><span class="vfx-gesture">2× Thumbs Down</span></span>
               </button>
               <button type="button" class="vfx-btn" data-vfx="lasers">
                 <span class="vfx-icon">🤘</span>
-                <span class="vfx-meta"><span class="vfx-name">Concert Lasers</span><span class="vfx-gesture">2× Rock-On</span></span>
+                <span class="vfx-meta"><span class="vfx-name">Music</span><span class="vfx-gesture">2× Rock-On</span></span>
               </button>
               <button type="button" class="vfx-btn" data-vfx="thumbs_up">
                 <span class="vfx-icon">👍</span>
@@ -159,12 +159,12 @@
             </div>
           </div>
 
-          <!-- Tab 2: Custom 3D Animated SVG Emotions -->
+          <!-- Tab 2: Animated Emotions -->
           <div id="panel-emotions" class="tab-panel" role="tabpanel" aria-labelledby="tab-emotions" tabindex="0" hidden>
             <div class="emotion-playground">
               <div class="emotion-stage">
                 <div id="emotion-aura" class="emotion-aura"></div>
-                <img id="emotion-hero-img" class="emotion-hero-img" src="./assets/emojis/Happiness.svg" alt="Happiness custom animated 3D SVG emoji" />
+                <img id="emotion-hero-img" class="emotion-hero-img" src="./assets/emojis/Happiness.svg" alt="Happiness emoji" />
                 <div id="emotion-pill" class="emotion-pill">
                   <span id="emotion-name">Happiness</span>
                   <span id="emotion-conf" class="conf">94%</span>
@@ -346,9 +346,9 @@
               <div class="feature-icon">🙌</div>
               <span class="route-badge">/reactions</span>
             </div>
-            <h3>Apple-Style Hand Gesture Reactions</h3>
+            <h3>Hand Gesture Reactions</h3>
             <p>
-              <strong>MediaPipe BlazePalm + 21-point 3D hand landmarks</strong> detect up to 2 hands with 1-hand→2-hand promotion, flicker tolerance, hold timer, and release debounce — firing 8 cinema-HQ 60 FPS HTML5 Canvas VFX.
+              <strong>MediaPipe BlazePalm + 21-point 3D hand landmarks</strong> detect up to 2 hands with 1-hand→2-hand promotion, flicker tolerance, hold timer, and release debounce — firing 8 flat animated effects.
             </p>
             <div class="feature-tags">
               <span class="tag">--no-reactions</span>
@@ -362,9 +362,9 @@
               <div class="feature-icon">✨</div>
               <span class="route-badge">/emotion · /</span>
             </div>
-            <h3>Animated 3D SVG Emotions</h3>
+            <h3>Animated Emotions</h3>
             <p>
-              <strong>EmotiEffLib</strong> 8-class expression recognition with optional resting-face neutral calibration, hysteresis + hold smoothing, face-tracked positioning, and glossy GPU-animated vector SVGs with ambient halos.
+              <strong>EmotiEffLib</strong> 8-class expression recognition with optional resting-face neutral calibration, hysteresis + hold smoothing, face-tracked positioning, and flat faces that blink, look around and change expression at random.
             </p>
             <div class="feature-tags">
               <span class="tag">--no-emotion</span>
@@ -475,7 +475,7 @@
             <rect x="468" y="206" width="188" height="80" rx="14" fill="url(#arch-rose)" stroke="#fb7185" stroke-opacity="0.5"/>
             <text x="562" y="236" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700">ReactionTrigger</text>
             <text x="562" y="254" text-anchor="middle" fill="#cbd5e1" font-size="11">Hold · Promote · Cooldown</text>
-            <text x="562" y="272" text-anchor="middle" fill="#fb7185" font-size="10" font-family="monospace">8 Apple Gestures</text>
+            <text x="562" y="272" text-anchor="middle" fill="#fb7185" font-size="10" font-family="monospace">8 Gestures</text>
 
             <!-- Stage 4: Local HTTP/SSE Server -->
             <rect x="716" y="102" width="122" height="104" rx="14" fill="url(#arch-emerald)" stroke="#4ade80" stroke-opacity="0.5"/>
@@ -547,7 +547,7 @@
               </button>
               <button type="button" class="route-opt" aria-pressed="false" data-route="/emotion">
                 <code>/emotion</code>
-                <span>3D animated emoji</span>
+                <span>Animated emoji</span>
               </button>
               <button type="button" class="route-opt" aria-pressed="false" data-route="/mask">
                 <code>/mask</code>

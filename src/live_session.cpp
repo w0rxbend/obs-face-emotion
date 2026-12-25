@@ -899,8 +899,22 @@ int run_live_session(const ofe::AppConfig& cfg,
     }
 
     ofe::AsyncVideoWorker video_worker;
-    if (sharpener) {
-        video_worker.set_filter([&sharpener](const uint8_t* src, int w, int h, uint8_t* dst) {
+    ofe::BackgroundRemover* const remover = models.background_remover.get();
+    if (remover && !cfg.quiet) {
+        std::cout << "Background    : replaced, using " << remover->backend_label() << "\n";
+    }
+    if (remover || sharpener) {
+        // The background goes first, so that sharpening does not affect the mask or waste detail on it.
+        video_worker.set_filter([remover, &sharpener, cutout = std::vector<uint8_t>()](const uint8_t* src, int w, int h, uint8_t* dst) mutable {
+            if (!sharpener) {
+                remover->apply(src, w, h, dst);
+                return;
+            }
+            if (remover) {
+                cutout.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+                remover->apply(src, w, h, cutout.data());
+                src = cutout.data();
+            }
             sharpener->apply(src, w, h, dst);
         });
     }

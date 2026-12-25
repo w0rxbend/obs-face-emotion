@@ -1,7 +1,7 @@
 #include "server/obs_server.hpp"
 #include "server/socket_io.hpp"
 #include "server/web/camera_page.hpp"
-#include "server/web/emoji_svgs.hpp"
+#include "overlay/flat_face.hpp"
 #include "server/web/emotion_page.hpp"
 #include "server/web/all_page.hpp"
 #include "server/web/mask_page.hpp"
@@ -841,12 +841,22 @@ ObsServer::RouteOutcome ObsServer::handle_control_api_route(int fd, const HttpRe
 
 ObsServer::RouteOutcome ObsServer::handle_emoji_route(int fd, const HttpRequestContext& req) const {
     const std::string_view target = req.line.target;
-    if (target.rfind("/emoji/", 0) != 0 || target.size() <= 11 ||
-        target.substr(target.size() - 4) != ".svg") {
+    const bool is_art = target == "/emoji/art.json";
+    if (!is_art && (target.rfind("/emoji/", 0) != 0 || target.size() <= 11 ||
+                    target.substr(target.size() - 4) != ".svg")) {
         return RouteOutcome::NotMatched;
     }
     if (!req.is_get && !req.is_head) {
         send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head);
+        return RouteOutcome::Responded;
+    }
+    if (is_art) {
+        send_http_response(fd, {.status = "200 OK",
+                                .content_type = "application/json; charset=utf-8",
+                                .body = flat_art_json(),
+                                .origin = req.cors_origin,
+                                .extra_headers = {},
+                                .head_only = req.is_head});
         return RouteOutcome::Responded;
     }
     const std::string_view name = target.substr(7, target.size() - 11);

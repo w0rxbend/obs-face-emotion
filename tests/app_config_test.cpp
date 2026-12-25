@@ -157,6 +157,28 @@ int main() {
         AppConfig c_enh_off;
         CHECK(parse_args({}, c_enh_off, err));
         CHECK(!c_enh_off.enhance && c_enh_off.width == 1280 && c_enh_off.height == 720);
+        CHECK(!c_enh_off.remove_background);
+
+        // Background removal
+        AppConfig c_bg;
+        CHECK(parse_args({"--remove-background"}, c_bg, err));
+        CHECK(c_bg.remove_background && c_bg.background.kind == BackgroundKind::Color);
+        AppConfig c_bg_color;
+        CHECK(parse_args({"--background", "#1a2B3c"}, c_bg_color, err));
+        CHECK(c_bg_color.remove_background && c_bg_color.background.color == (std::array<uint8_t, 3>{0x1a, 0x2b, 0x3c}));
+        AppConfig c_bg_blur;
+        CHECK(parse_args({"--background", "blur"}, c_bg_blur, err) && c_bg_blur.background.kind == BackgroundKind::Blur);
+        AppConfig c_bg_image;
+        CHECK(parse_args({"--background", "room.jpg"}, c_bg_image, err));
+        CHECK(c_bg_image.background.kind == BackgroundKind::Image && c_bg_image.background.image_path == "room.jpg");
+        AppConfig c_bg_off;
+        CHECK(parse_args({"--background", "blur", "--no-remove-background"}, c_bg_off, err) && !c_bg_off.remove_background);
+        for (const char* bad : {"purple", "#12345", "#12345g", ""}) {
+            AppConfig c_bg_bad;
+            CHECK(!parse_args({"--background", bad}, c_bg_bad, err) && !err.empty());
+        }
+        AppConfig c_bg_no_video;
+        CHECK(!parse_args({"--remove-background", "--no-camera"}, c_bg_no_video, err));
     }
 
     // 3. All flag groups & short/long aliases

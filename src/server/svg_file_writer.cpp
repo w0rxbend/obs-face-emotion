@@ -1,6 +1,6 @@
 #include "server/svg_file_writer.hpp"
 #include "server/socket_io.hpp"
-#include "server/web/emoji_svgs.hpp"
+#include "overlay/flat_face.hpp"
 
 #include <cerrno>
 #include <chrono>

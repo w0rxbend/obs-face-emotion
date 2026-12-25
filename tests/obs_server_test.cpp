@@ -363,6 +363,10 @@ void test_http_framing_methods_security_and_snapshot() {
             CHECK(svg_resp.find("<svg") != std::string::npos);
         }
         CHECK(http_request(port, "GET", "/emoji/UnknownMood.svg").find("<svg") != std::string::npos);
+        const std::string art = http_request(port, "GET", "/emoji/art.json");
+        CHECK(art.find("200 OK") != std::string::npos);
+        CHECK(art.find("Content-Type: application/json") != std::string::npos);
+        CHECK(art.find("\"faces\":{\"Anger\":") != std::string::npos && art.find("\"outlines\":[[") != std::string::npos);
         CHECK(http_request(port, "GET", "/emoji/.svg").find("404 Not Found") != std::string::npos);
         CHECK(http_request(port, "GET", "/no-such-route").find("404 Not Found") != std::string::npos);
     }
@@ -1468,7 +1472,7 @@ void test_snapshot_concurrency_sse_delta_and_route_edge_cases() {
         const size_t trav_sep = trav.find("\r\n\r\n");
         CHECK(trav_sep != std::string::npos);
         CHECK(trav.substr(trav_sep + 4) ==
-              R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"></svg>)");
+              R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"></svg>)");
 
         const std::string hap_plain = http_request(port, "GET", "/emoji/Happiness.svg");
         const std::string hap_query = http_request(port, "GET", "/emoji/Happiness.svg?v=1");
@@ -1477,7 +1481,7 @@ void test_snapshot_concurrency_sse_delta_and_route_edge_cases() {
         CHECK(hap_query.find("200 OK") != std::string::npos);
         CHECK(p_sep != std::string::npos && q_sep != std::string::npos);
         CHECK(hap_query.substr(q_sep + 4) == hap_plain.substr(p_sep + 4));
-        CHECK(hap_query.find("hap-bg") != std::string::npos);
+        CHECK(hap_query.find("blink") != std::string::npos);
 
         CHECK(http_request(port, "POST", "/api/reactions/trigger")
                   .find("400 Bad Request") != std::string::npos);

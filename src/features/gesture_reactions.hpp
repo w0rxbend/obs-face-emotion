@@ -25,11 +25,11 @@ enum class ReactionKind {
     ThumbsUp,    // 1x thumbs up -> 👍 bubble
     ThumbsDown,  // 1x thumbs down -> 👎 bubble
     Fireworks,   // 2x thumbs up -> 🎆 fireworks
-    Rain,        // 2x thumbs down -> 🌧️ storm & rain
+    Rain,        // 2x thumbs down -> 🌠 meteor shower
     Balloons,    // 1x peace -> 🎈 rising balloons
     Confetti,    // 2x peace -> 🎉 confetti cannons
     Hearts,      // 2-hand heart -> ❤️ floating hearts
-    Lasers,      // 2x rock-on -> 🤘 neon laser show
+    Lasers,      // 2x rock-on -> 🎸 music icons
 };
 
 struct ReactionConfig {

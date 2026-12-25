@@ -5,7 +5,7 @@
 #include "server/sse_channel.hpp"
 #include "server/svg_file_writer.hpp"
 #include "server/web/camera_page.hpp"
-#include "server/web/emoji_svgs.hpp"
+#include "overlay/flat_face.hpp"
 #include "server/web/emotion_page.hpp"
 #include "server/web/mask_page.hpp"
 #include "server/web/reactions_page.hpp"
@@ -501,8 +501,6 @@ void test_embedded_web_overlay_and_svg_contracts() {
     CHECK(react_html.find("tid < lastTriggerId") != std::string_view::npos);
     CHECK(react_html.find("typeof st.trigger_id !== \"number\" || !Number.isFinite(st.trigger_id)") !=
           std::string_view::npos);
-    CHECK(react_html.find("b.prevDt") != std::string_view::npos);
-    CHECK(react_html.find("Math.pow(0.91, dt * 60)") != std::string_view::npos);
     CHECK(react_html.find("effects.length = 0;") != std::string_view::npos);
     CHECK(react_html.find("es !== src") != std::string_view::npos);
     CHECK(react_html.find("if (debugMode) {\n    const PREVIEW") != std::string_view::npos);
@@ -511,36 +509,12 @@ void test_embedded_web_overlay_and_svg_contracts() {
     CHECK(react_html.find("window.addEventListener(\"online\"") != std::string_view::npos);
     CHECK(react_html.find("} else {\n      retryDelayMs = 500;\n      resize();\n      connect();\n      startLoop();") !=
           std::string_view::npos);
-    CHECK(react_html.find("if (!Number.isFinite(dtFromStart) || dtFromStart < 0 || dtFromStart >= 0.34) return 0;") !=
-          std::string_view::npos);
-    CHECK(react_html.find("Math.pow(Math.max(0, 1 - (dtFromStart - 0.145) / 0.195), 2.2) * 0.96") !=
-          std::string_view::npos);
-    CHECK(react_html.find("if (Number.isFinite(fl) && fl > lightningGlow) lightningGlow = fl;") !=
-          std::string_view::npos);
-    {
-        const std::string_view fl_guard = "if (!Number.isFinite(fl) || fl <= 0.02) continue;";
-        const size_t first_fl = react_html.find(fl_guard);
-        CHECK(first_fl != std::string_view::npos);
-        CHECK(react_html.find(fl_guard, first_fl + fl_guard.size()) != std::string_view::npos);
-    }
-    CHECK(react_html.find("Math.max(0, r - ctx.lineWidth * 0.35)") != std::string_view::npos);
-    CHECK(react_html.find("if (r <= 0.5) return;") != std::string_view::npos);
     CHECK(react_html.find("function draw(now) {\n    rafId = null;") != std::string_view::npos);
-    CHECK(react_html.find("const prevAlpha = c.globalAlpha;") != std::string_view::npos);
-    CHECK(react_html.find("c.globalAlpha = prevAlpha;") != std::string_view::npos);
     CHECK(react_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string_view::npos);
     CHECK(react_html.find("window.addEventListener(\"pageshow\"") != std::string_view::npos);
     CHECK(react_html.find("beforeunload") == std::string_view::npos);
     CHECK(react_html.find("Number.isFinite(anchor.x) && Number.isFinite(anchor.y)") != std::string_view::npos);
-    CHECK(react_html.find("canvas.width = Math.max(1, Math.floor(W * DPR));") != std::string_view::npos);
-    CHECK(react_html.find("canvas.height = Math.max(1, Math.floor(H * DPR));") != std::string_view::npos);
     CHECK(react_html.find("retryDelayMs = 500;\n      resize();\n      connect();") != std::string_view::npos);
-    CHECK(react_html.find("{ nx: 0, ny: 0,") != std::string_view::npos);
-    CHECK(react_html.find("{ nx: 1, ny: 0.44,") != std::string_view::npos);
-    CHECK(react_html.find("b.ox = b.nx * W;") != std::string_view::npos);
-    CHECK(react_html.find("b.oy = b.ny * H;") != std::string_view::npos);
-    CHECK(react_html.find("em.nx === 0 ? 4 : em.nx * W - 4") != std::string_view::npos);
-    CHECK(react_html.find("em.ny === 0 ? 4 : em.ny * H") != std::string_view::npos);
 
     // Mask page embedded HTML contract (including R06-01/R06-02 regression)
     const std::string_view mask_html = kMaskPageHtml;
@@ -676,52 +650,30 @@ void test_embedded_web_overlay_and_svg_contracts() {
     const std::string_view emo_html = kEmotionPageHtml;
     CHECK(emo_html.find("OBS Face Emotion Overlay") != std::string_view::npos);
     CHECK(emo_html.find("/api/emotion/events") != std::string_view::npos);
-    CHECK(emo_html.find("new DOMParser()") != std::string_view::npos);
-    CHECK(emo_html.find("replaceChildren(document.importNode") != std::string_view::npos);
     CHECK(emo_html.find("innerHTML") == std::string_view::npos);
-    CHECK(emo_html.find("EMOTION_SET.has(name)") != std::string_view::npos);
-    CHECK(emo_html.find("SAFE_SVG_TAGS") != std::string_view::npos);
-    CHECK(emo_html.find("renderedEmotion") != std::string_view::npos);
-    CHECK(emo_html.find("animation-play-state: paused !important;") != std::string_view::npos);
-    CHECK(emo_html.find("animation: aura-switch-flare 340ms ease-out both;") != std::string_view::npos);
     CHECK(emo_html.find("es !== src") != std::string_view::npos);
     CHECK(emo_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string_view::npos);
-    CHECK(emo_html.find("SVG_RETRY_COOLDOWN_MS = 2000") != std::string_view::npos);
-    CHECK(emo_html.find("svgFailedUntil.clear()") != std::string_view::npos);
     CHECK(emo_html.find("emojiWrap.classList.add(\"unicode\")") != std::string_view::npos);
     CHECK(emo_html.find("emojiWrap.classList.remove(\"unicode\")") != std::string_view::npos);
-    CHECK(emo_html.find("if (!unicodeMode && !document.hidden)") != std::string_view::npos);
     CHECK(emo_html.find("cancelPositionRaf()") != std::string_view::npos);
     CHECK(emo_html.find("Number.isFinite(trackBox.x)") != std::string_view::npos);
     CHECK(emo_html.find("Number.isFinite(trackBox.h)") != std::string_view::npos);
     CHECK(emo_html.find("window.addEventListener(\"online\"") != std::string_view::npos);
     CHECK(emo_html.find("} else {\n      retryDelayMs = 500;\n      connect();") != std::string_view::npos);
-    CHECK(emo_html.find("@font-face\\b") != std::string_view::npos);
-    CHECK(emo_html.find("image-set\\s*\\(") != std::string_view::npos);
-    CHECK(emo_html.find("src\\s*\\(") != std::string_view::npos);
-    CHECK(emo_html.find("if (el.namespaceURI !== SVG_NS) return null;") != std::string_view::npos);
-    CHECK(emo_html.find("attrLocal.startsWith(\"on\")") != std::string_view::npos);
-    CHECK(emo_html.find("/\\/\\*/.test(clean)") != std::string_view::npos);
-    CHECK(emo_html.find("if (!isSafeCssValue(attrVal)) return null;") != std::string_view::npos);
     CHECK(emo_html.find("/[\\\\]|url\\s*\\(|image-set\\s*\\(/i.test(attrVal)") == std::string_view::npos);
     CHECK(emo_html.find("if (destroyed || document.hidden || !badge.classList.contains(\"visible\")) return;\n          positionRafId = requestAnimationFrame") !=
           std::string_view::npos);
     CHECK(emo_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string_view::npos);
     CHECK(emo_html.find("window.addEventListener(\"pageshow\"") != std::string_view::npos);
     CHECK(emo_html.find("beforeunload") == std::string_view::npos);
-    CHECK(emo_html.find("let pendingSvgEmotion = \"\";") != std::string_view::npos);
-    CHECK(emo_html.find("if (pendingSvgEmotion === emo) return;") != std::string_view::npos);
-    CHECK(emo_html.find("currentEmotion === emo && renderedEmotion !== emo && root") != std::string_view::npos);
     CHECK(emo_html.find("typeof st.emotion === \"string\" && st.emotion ? st.emotion : \"Neutral\"") !=
           std::string_view::npos);
-    CHECK(emo_html.find("EMOTION_SET.has(emo) ? UNICODE_EMOJI[emo] : \"\"") != std::string_view::npos);
-    CHECK(emo_html.find("typeof fallbackEmoji === \"string\" && fallbackEmoji") != std::string_view::npos);
     CHECK(emo_html.find("typeof st.valence === \"number\" && Number.isFinite(st.valence)") != std::string_view::npos);
     CHECK(emo_html.find("typeof st.arousal === \"number\" && Number.isFinite(st.arousal)") != std::string_view::npos);
 
     // Embedded SVG assets contract
     const std::string_view empty_svg = emotion_svg("");
-    CHECK(empty_svg == R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"></svg>)");
+    CHECK(empty_svg == R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"></svg>)");
     CHECK(emotion_svg("UnknownMood") == empty_svg);
     for (const char* emo_name : kEmotionNames) {
         const std::string_view svg = emotion_svg(emo_name);
@@ -730,7 +682,13 @@ void test_embedded_web_overlay_and_svg_contracts() {
         CHECK(svg.find("<script") == std::string_view::npos);
         CHECK(svg != empty_svg);
     }
-    CHECK(emotion_svg("Happiness").find("hap-bg") != std::string_view::npos);
+    CHECK(emotion_svg("Happiness") != emotion_svg("Anger"));
+
+    // Both pages load their art from the server and draw it on a canvas.
+    for (const std::string_view html : {react_html, emo_html}) {
+        CHECK(html.find("fetch(\"/emoji/art.json\"") != std::string_view::npos);
+        CHECK(html.find("innerHTML") == std::string_view::npos);
+    }
 }
 
 void test_svg_file_writer_and_path_validation() {

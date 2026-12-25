@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vision/background_remover.hpp"
 #include "vision/emotion.hpp"
 #include "vision/face_detector.hpp"
 #include "vision/hand_detector.hpp"
@@ -46,6 +47,7 @@ struct LoadedModels {
     std::unique_ptr<ofe::FaceDetector> detector;
     std::unique_ptr<ofe::EmotionClassifier> classifier;
     std::unique_ptr<ofe::HandDetector> hand_detector;
+    std::unique_ptr<ofe::BackgroundRemover> background_remover;
     bool reactions_active = false;
 };
 

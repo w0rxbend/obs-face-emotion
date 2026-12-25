@@ -1,9 +1,13 @@
 #include "overlay/overlay_renderer.hpp"
+#include "overlay/flat_face.hpp"
+#include "overlay/flat_reaction.hpp"
 #include "test_macros.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <set>
 #include <string>
 
 using namespace ofe;
@@ -36,16 +40,55 @@ void dump(const std::string& dir, const std::string& name, const std::vector<uin
     std::fclose(f);
 }
 
-void test_svg_clipping() {
-    const Sprite s = rasterize_svg(
-        "<svg viewBox=\"0 0 64 64\"><defs><clipPath id=\"c\"><rect x=\"0\" y=\"0\" width=\"32\" height=\"64\"/></clipPath></defs>"
-        "<g clip-path=\"url(#c)\"><rect x=\"0\" y=\"0\" width=\"64\" height=\"64\" fill=\"#ff0000\"/></g></svg>", 64);
-    CHECK(!s.empty());
-    const auto& px = s.levels.front().rgba;
-    CHECK(px[(32 * 64 + 10) * 4] == 255 && px[(32 * 64 + 10) * 4 + 3] == 255);
-    CHECK(px[(32 * 64 + 50) * 4 + 3] == 0);
-    CHECK(rasterize_svg("not svg", 64).empty());
-    CHECK(rasterize_svg("<svg viewBox=\"0 0 1 1\"", 64).empty());
+bool same(const ArtShapes& a, const ArtShapes& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const ArtShape& x, const ArtShape& y) {
+        return x.argb == y.argb && std::equal(x.points.begin(), x.points.end(), y.points.begin(), y.points.end(),
+                                              [](const ArtPoint& p, const ArtPoint& q) { return p.x == q.x && p.y == q.y; });
+    });
+}
+
+void test_fill() {
+    // Exact coverage: a square covering half of the left pixel and all of the next.
+    std::vector<uint8_t> rgb(4 * 2 * 3, 0);
+    const ArtShape square{0xffffffff, {{0.5, 0}, {2, 0}, {2, 1}, {0.5, 1}}};
+    fill_shapes(rgb.data(), 4, 2, {square}, 1.0, 0.0, 0.0);
+    CHECK(rgb[0] == 128 && rgb[3] == 255 && rgb[6] == 0 && rgb[12] == 0);
+    // Gradient from the top of the shape to its bottom.
+    std::vector<uint8_t> gradient(4 * 2 * 3, 0);
+    fill_shapes(gradient.data(), 4, 2, {{0xffff0000, {{0, 0}, {4, 0}, {4, 2}, {0, 2}}, 0xff0000ff}}, 1.0, 0.0, 0.0);
+    CHECK(gradient[0] == 191 && gradient[2] == 64 && gradient[12] == 64 && gradient[14] == 191);
+    // A fading group of overlapping parts looks like one piece.
+    std::vector<uint8_t> group(4 * 2 * 3, 0);
+    fill_shapes(group.data(), 4, 2,
+                {{0xffffffff, {{0, 0}, {3, 0}, {3, 2}, {0, 2}}, 0xffffffff, 1, 0.5}, {0xffffffff, {{1, 0}, {4, 0}, {4, 2}, {1, 2}}, 0xffffffff, 1, 0.5}},
+                1.0, 0.0, 0.0);
+    CHECK(std::all_of(group.begin(), group.end(), [](uint8_t v) { return v == 128; }));
+    // Mostly outside of the picture, in every direction.
+    std::vector<uint8_t> clipped(4 * 2 * 3, 0);
+    fill_shapes(clipped.data(), 4, 2, {{0xff0000ff, {{-900, -900}, {900, -900}, {900, 900}, {-900, 900}}}}, 1.0, 0.0, 0.0);
+    CHECK(clipped[0] == 0 && clipped[2] == 255 && clipped[23] == 255);
+}
+
+void test_faces() {
+    for (int e = 0; e < kNumEmotions; ++e) {
+        const std::string_view svg = emotion_svg(kEmotionNames[static_cast<size_t>(e)]);
+        CHECK(svg.find("class=\"blink\"") != std::string_view::npos);
+        std::set<size_t> part_counts;
+        for (int64_t t = 0; t < 60000; t += 50) {
+            const ArtShapes shapes = face_shapes(e, t, 10000);
+            CHECK(same(shapes, face_shapes(e, t, 10000))); // stateless: same time, same picture
+            CHECK(!same(shapes, face_shapes(e, t + 50, 10000)));
+            for (const ArtShape& s : shapes) {
+                for (const ArtPoint& p : s.points) {
+                    CHECK(p.x > -kFaceMargin && p.x < 100 + kFaceMargin && p.y > -kFaceMargin && p.y < 100 + kFaceMargin);
+                }
+            }
+            part_counts.insert(shapes.size());
+        }
+        CHECK(part_counts.size() > 2); // several expressions
+    }
+    (void)face_shapes(-1, -5, -5);
+    (void)face_shapes(99, INT64_MAX, 0);
 }
 
 void test_reactions(const std::string& dir) {
@@ -59,7 +102,7 @@ void test_reactions(const std::string& dir) {
         r.update({}, st, {}, now);
         CHECK(r.visible(now));
 
-        const int64_t dur = OverlayRenderer::reaction_duration_ms(kind);
+        const int64_t dur = reaction_duration_ms(kind);
         double total_ms = 0.0;
         int frames = 0;
         for (int64_t t = 0; t < dur; t += 200, ++frames) {
@@ -141,7 +184,8 @@ void test_any_frame_size() {
 
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : "";
-    test_svg_clipping();
+    test_fill();
+    test_faces();
     test_reactions(dir);
     test_emotion(dir);
     test_any_frame_size();

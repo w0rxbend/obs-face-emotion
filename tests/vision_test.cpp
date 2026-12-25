@@ -1,5 +1,8 @@
 #include "test_macros.hpp"
+#include "capture/v4l2_camera.hpp"
+#include "features/background.hpp"
 #include "features/sharpen.hpp"
+#include "vision/background_remover.hpp"
 #include "vision/frame_sharpener.hpp"
 #include "vision/emotion.hpp"
 #include "vision/face_detector.hpp"
@@ -56,6 +59,74 @@ bool is_valid_prediction(const ofe::EmotionPrediction& p) {
 
 int main() {
     using namespace ofe;
+
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr bool kAllowVulkan = false; // Avoid third-party Vulkan ICD dlopen leak noise under LSan
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    constexpr bool kAllowVulkan = false;
+#else
+    constexpr bool kAllowVulkan = true;
+#endif
+#else
+    constexpr bool kAllowVulkan = true;
+#endif
+
+    // Background painting: the person stays, the rest is replaced, and the edge in between is mixed
+    {
+        constexpr int kW = 64, kH = 32;
+        std::vector<uint8_t> src(kW * kH * 3, 200), dst(src.size(), 0);
+        PersonMask mask{4, 1, {255, 255, 0, 0}}; // person on the left
+        const auto px = [&](int x, int y) { return &dst[static_cast<size_t>(y * kW + x) * 3]; };
+        BackgroundStyle style;
+        style.color = {10, 20, 30};
+        BackgroundPainter color(style);
+        color.paint(src.data(), kW, kH, mask, dst.data());
+        CHECK(px(3, 9)[0] == 200 && px(60, 9)[0] == 10 && px(60, 9)[2] == 30);
+        CHECK(px(32, 9)[0] > 90 && px(32, 9)[0] < 120);
+        color.paint_empty(kW, kH, dst.data());
+        CHECK(px(3, 9)[1] == 20);
+        color.paint(src.data(), kW, kH, PersonMask{}, dst.data()); // no mask: nothing from the camera
+        CHECK(px(3, 9)[1] == 20);
+
+        // Blur must not smear the person into the background
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW / 2; ++x) std::fill_n(&src[static_cast<size_t>(y * kW + x) * 3], 3, uint8_t{0});
+        }
+        style.kind = BackgroundKind::Blur;
+        BackgroundPainter blur(style);
+        blur.paint(src.data(), kW, kH, mask, dst.data());
+        CHECK(px(3, 9)[0] == 0 && px(60, 9)[0] >= 195);
+
+        style.kind = BackgroundKind::Image;
+        BackgroundPainter image(style);
+        image.paint(src.data(), kW, kH, mask, dst.data()); // no image yet: plain color
+        CHECK(px(60, 9)[1] == 20);
+        image.set_image(std::vector<uint8_t>(5 * 90 * 3, 77), 5, 90);
+        image.paint(src.data(), kW, kH, mask, dst.data());
+        CHECK(px(60, 9)[1] == 77 && px(3, 9)[1] == 0);
+    }
+
+    // Background removal keeps the person of the test photo, and shows nothing of the room without a model
+    {
+        const std::filesystem::path dir(SMARTCAM_MODELS_DIR);
+        FrameRGB photo;
+        std::string err;
+        CHECK(load_jpeg_file((dir / "test.jpg").string(), photo, err));
+        const auto pw = static_cast<size_t>(photo.width);
+        std::vector<uint8_t> dst(photo.data.size(), 0);
+        BackgroundRemover remover{BackgroundStyle{}};
+        remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+        CHECK(dst[0] == 0 && dst[1] == 177 && dst[2] == 64);
+        CHECK(!remover.load_human_seg("missing.param", "missing.bin", false, 2, err) && !err.empty());
+        CHECK(remover.load_human_seg((dir / "pphumanseg.ncnn.param").string(), (dir / "pphumanseg.ncnn.bin").string(), kAllowVulkan, 2, err));
+        CHECK(!remover.load_rvm("missing.param", "missing.bin", false, 2, err));
+        for (int i = 0; i < 3; ++i) remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+        const size_t face = (static_cast<size_t>(200) * pw + 390) * 3, wall = (static_cast<size_t>(100) * pw + 60) * 3;
+        CHECK(std::equal(&dst[face], &dst[face] + 3, &photo.data[face]));
+        CHECK(dst[wall] == 0 && dst[wall + 1] == 177 && dst[wall + 2] == 64);
+        std::cout << "Background removal: " << remover.backend_label() << "\n";
+    }
 
     // 0. Sharpening: flat areas stay put, edges gain contrast, and GPU and CPU agree
     {
@@ -364,17 +435,6 @@ int main() {
 
     // 4. Real model exercises: truncated bin rejection, aligned in-memory load, thread clamping, out-of-bounds/inverted ROIs
     const std::filesystem::path models_dir = SMARTCAM_MODELS_DIR;
-#if defined(__SANITIZE_ADDRESS__)
-    constexpr bool kAllowVulkan = false; // Avoid third-party Vulkan ICD dlopen leak noise under LSan
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    constexpr bool kAllowVulkan = false;
-#else
-    constexpr bool kAllowVulkan = true;
-#endif
-#else
-    constexpr bool kAllowVulkan = true;
-#endif
 
     std::vector<uint8_t> rgb64(64 * 64 * 3, 120);
     std::string err;

@@ -3,7 +3,7 @@
 # obs-smartcam
 
 **Headless Linux AI Webcam Studio for OBS Studio**  
-*Gimbal-smooth auto-framing · Apple-style hand gesture reactions · Animated 3D SVG emotion overlays · Fluid masks*
+*Gimbal-smooth auto-framing · Flat animated gesture reactions and emotion emojis · Fluid masks*
 
 [![Live Site](https://img.shields.io/badge/site-Interactive%20Demo-0ea5e9?style=flat-square)](https://worxbend.github.io/obs-smartcam/)
 [![Release](https://img.shields.io/github/v/release/worxbend/obs-smartcam?style=flat-square&color=38bdf8)](https://github.com/worxbend/obs-smartcam/releases/latest)
@@ -26,9 +26,9 @@ On Linux, opening a V4L2 webcam from an AI tool normally locks OBS Studio out of
 | Module | OBS Route | What It Does | Optional Toggle |
 |---|---|---|---|
 | **Gimbal Auto-Framing** | `/camera`, `/video` | **SCRFD_10G_KPS** 5-point landmark face tracking + 1-Euro filter + 2nd-order critically-damped gimbal spring + async TurboJPEG MJPEG streaming. Zero mouth-movement zoom pump, circle/rounded/fluid shapes, mirror mode, debug minimap. | `--camera` / `--no-camera`<br>`--auto-frame` / `--no-auto-frame` |
-| **Apple-Style Gesture Reactions** | `/reactions` | **MediaPipe Hands** (BlazePalm + 21-point 3D landmarks for up to 2 hands) driving **8 cinema-HQ 60 FPS Canvas VFX** (hearts, balloons, confetti cannons, chrysanthemum/willow fireworks, storm rain + lightning, volumetric concert lasers, frosted glass thumbs bubbles). | `--reactions` / `--no-reactions` |
+| **Gesture Reactions** | `/reactions` | **MediaPipe Hands** (BlazePalm + 21-point 3D landmarks for up to 2 hands) driving **8 flat animated effects** (hearts, balloons, confetti, fireworks, meteor shower, music, thumbs up and down). | `--reactions` / `--no-reactions` |
 | **Virtual Camera** | V4L2 device | Sends the auto-framed video to a `v4l2loopback` device, so Zoom, Meet, Discord and OBS see it as a normal webcam. Best-effort: if the device is missing or busy, everything else keeps running and it reconnects by itself. | `--virtual-cam` / `--no-virtual-cam` (off by default) |
-| **Animated Emotion Overlays** | `/emotion` *(alias `/`)* | **EmotiEffLib** 8-class facial expression classifier with neutral baseline calibration, hysteresis + hold smoothing, and **custom glossy 3D animated vector SVGs** with ambient aura halos and glassmorphic label pills. | `--emotion` / `--no-emotion` |
+| **Animated Emotion Overlays** | `/emotion` *(alias `/`)* | **EmotiEffLib** 8-class facial expression classifier with neutral baseline calibration, hysteresis + hold smoothing, and **flat rounded-square faces** that blink, look around and morph between 40+ expressions at random. | `--emotion` / `--no-emotion` |
 | **Fluid, Flame & Fireball Masks** | `/mask`, `/camera` | Movement-reactive **Fluid Organic**, **Flame**, and **360° Comet Fireball** masks driven at 30 FPS by real-time face velocity + body motion — sloshing liquid ripples, wind-sheared flames, trailing meteor sparks, and 5 color palettes (`fire`, `blue`, `plasma`, `emerald`, `void`). | Always available |
 
 > Every module is independently toggleable — disabling `--no-emotion` or `--no-reactions` skips loading those neural networks completely.
@@ -37,7 +37,7 @@ On Linux, opening a V4L2 webcam from an AI tool normally locks OBS Studio out of
 
 ## ⚡ Quick Start: Run & Connect to OBS in 60 Seconds
 
-Every release is a **100% self-contained single Linux binary** (`amd64` & `arm64`) with **zero non-glibc shared libraries**, static **ncnn Vulkan + CPU**, static **libturbojpeg**, built-in pthread OpenMP, and **all 7 AI models embedded directly in demand-paged `.rodata`** (unselected models are never paged into RAM).
+Every release is a **100% self-contained single Linux binary** (`amd64` & `arm64`) with **zero non-glibc shared libraries**, static **ncnn Vulkan + CPU**, static **libturbojpeg**, built-in pthread OpenMP, and **all 8 AI models embedded directly in demand-paged `.rodata`** (unselected models are never paged into RAM).
 
 ### 1. Install
 
@@ -85,7 +85,7 @@ obs-smartcam --device 0 --quiet
 # Auto-framing camera ONLY (skip loading emotion & hand models)
 obs-smartcam --device 0 --no-emotion --no-reactions --frame-aspect 1:1
 
-# Auto-framing + Apple gesture reactions (no emotion model)
+# Auto-framing + gesture reactions (no emotion model)
 obs-smartcam --device 0 --no-emotion
 
 # Emotion overlay ONLY with resting-face calibration
@@ -126,7 +126,7 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 - On `/camera`: **`r`** recenter framing · **`m`** toggle mirror · **`s`** cycle shapes (`rect → circle → rounded → fluid → flame → fireball`) · **`p`** cycle color palette
 - On `/mask`: **`1`** fluid · **`2`** flame · **`3`** fireball · **`v`** cycle mode (`mask / ring / fire`) · **`p`** cycle palette · **`m`** toggle mirror *(move mouse in `?preview=1` or `?debug=1` to test movement reactivity)*
 - On `/reactions?debug=1`: **`1`–`8`** preview all 8 animations live
-- On `/emotion?debug=1`: **`1`–`8`** preview all 8 animated 3D SVGs · **`0`** hide · **`c`** calibrate resting neutral baseline
+- On `/emotion?debug=1`: **`1`–`8`** preview all 8 faces (each stays 5 s) · **`0`** hide · **`c`** calibrate resting neutral baseline
 
 > **Tip:** For raw MJPEG or single-frame capture, use `/video` or `/snapshot.jpg`. For file-based OBS Image Sources, pass `--out-svg /tmp/emotion.svg`. You can also build custom OBS URLs visually on the **[Interactive Microsite](https://worxbend.github.io/obs-smartcam/#obs-setup)**.
 
@@ -136,18 +136,18 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 
 ## 🙌 Hand Gesture Reactions
 
-Hold any gesture clearly in frame for **~0.75 s** (configurable via `--reaction-hold-ms`) to fire full-screen transparent 60 FPS animations — with automatic 1-hand→2-hand promotion, flicker tolerance, and 4 s cooldown + release debounce to prevent accidental triggers:
+Hold any gesture clearly in frame for **~0.75 s** (configurable via `--reaction-hold-ms`) to fire full-screen transparent animations — with automatic 1-hand→2-hand promotion, flicker tolerance, and 4 s cooldown + release debounce to prevent accidental triggers:
 
 | Gesture | Hands | Reaction | Animation Effect |
 |---|---|---|---|
-| 👍 **Thumbs Up** | 1 hand | `thumbs_up` | Apple-style frosted glass 3D bubble with shockwave ripple & vector thumb icon |
-| 👎 **Thumbs Down** | 1 hand | `thumbs_down` | Frosted crimson glass 3D bubble with shockwave ripple & vector thumb icon |
-| ✌️ **Peace / Victory** | 1 hand | `balloons` | Glossy 3D-shaded colorful balloons with Verlet physics-swaying ribbons |
-| ✌️✌️ **Double Peace** | 2 hands | `confetti` | Dual corner cannons + top burst of 3D-tumbling metallic foil & curly streamers |
-| 👍👍 **Double Thumbs Up** | 2 hands | `fireworks` | Rising rockets exploding into chrysanthemum & golden willow bursts + crackle stars |
-| 👎👎 **Double Thumbs Down** | 2 hands | `rain` | Volumetric rolling storm clouds, sheet lightning, 3-depth parallax rain & bolts |
-| 🫶 **Two-Hand Heart** | 2 hands | `hearts` | Multi-depth parallax glossy 3D hearts with specular highlights & glowing sparkles |
-| 🤘🤘 **Double Rock-On** | 2 hands | `lasers` | 4-rig sweeping volumetric concert laser beams, starburst flares & lit dust motes |
+| 👍 **Thumbs Up** | 1 hand | `thumbs_up` | Small flat thumbs-up emoji that pops in and nods |
+| 👎 **Thumbs Down** | 1 hand | `thumbs_down` | Small flat thumbs-down emoji that pops in and nods |
+| ✌️ **Peace / Victory** | 1 hand | `balloons` | Two-tone balloons rising at three depths |
+| ✌️✌️ **Double Peace** | 2 hands | `confetti` | Cannons from both corners: tumbling paper, curling ribbons and stars |
+| 👍👍 **Double Thumbs Up** | 2 hands | `fireworks` | Comets bursting into peonies, double rings and golden willows |
+| 👎👎 **Double Thumbs Down** | 2 hands | `rain` | Meteor shower across a starry sky |
+| 🫶 **Two-Hand Heart** | 2 hands | `hearts` | Folded two-tone hearts rising at three depths, with sparkles |
+| 🤘🤘 **Double Rock-On** | 2 hands | `lasers` | Small music notes, guitars, microphones and sound waves floating up the sides, leaving the middle clear |
 
 ---
 
@@ -168,7 +168,7 @@ flowchart LR
     REACT --> SRV
     SRV --> P1["/camera & /video\n(MJPEG + Framing SSE)"]
     SRV --> P2["/reactions\n(60 FPS Canvas VFX SSE)"]
-    SRV --> P3["/emotion & /\n(Animated 3D SVG SSE)"]
+    SRV --> P3["/emotion & /\n(Animated Emotion SSE)"]
     SRV --> P4["/mask\n(Fluid Mask)"]
 ```
 
@@ -194,7 +194,8 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `POST /api/reactions/trigger?name=<id>` | Manually trigger any reaction (`thumbs_up`, `thumbs_down`, `balloons`, `confetti`, `fireworks`, `rain`, `hearts`, `lasers`) |
 | `GET /api/emotion/state` & `GET /api/emotion/events` | Current emotion JSON snapshot / live SSE stream *(legacy aliases: `/api/state`, `/events`)* |
 | `POST /api/calibrate` & `POST /api/calibrate/reset` | Live neutral-face calibration (fixes high-mounted webcam resting-Anger bias) |
-| `GET /emoji/<Emotion>.svg` | Custom animated 3D vector SVG for any of the 8 emotions |
+| `GET /emoji/<Emotion>.svg` | Flat SVG face that blinks, for any of the 8 emotions |
+| `GET /emoji/art.json` | Outlines and expressions used by the overlay pages |
 
 ---
 
@@ -237,6 +238,8 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `--frame-aspect <w:h>` | `auto` | Target crop aspect ratio (`auto`, `16:9`, `4:3`, `1:1`, `9:16`, or float) |
 | `--enhance` / `--no-enhance` | off | Sharper picture: capture at 1080p so zooming in keeps real detail, output up to 720p, and sharpen on the Vulkan GPU (CPU if there is none). `--width`/`--height` and `--frame-size` override the sizes |
 | `--sharpness <0..1>` | `0.5` | Sharpening strength (implies `--enhance`) |
+| `--remove-background` | off | Show only you, on a green background, in the web feed and the virtual camera. In OBS, add a **Chroma Key** filter to make it transparent |
+| `--background <what>` | `green` | What to show behind you: `green`, `blur`, a color like `#1e1e2e`, or a JPEG file (implies `--remove-background`) |
 | `--frame-size <WxH>` | `auto` | Output stream resolution (e.g. `1280x720`, `720x720`) |
 | `--frame-fill <0.12..0.85>` | `0.34` | Desired face height fraction in framed output |
 | `--frame-headroom <0.18..0.65>` | `0.42` | Vertical face anchor from top of crop |
@@ -245,6 +248,16 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `--frame-deadzone <0..0.35>` | `0.045` | Soft anti-jitter deadzone radius |
 | `--frame-lost-ms <ms>` | `2000` | Hold last crop after face disappears before smoothly zooming out |
 | `--jpeg-quality <30..98>` | `85` | MJPEG stream compression quality |
+
+**Cleaner edges for `--remove-background`:** the built-in PP-HumanSeg model is fast but simple. For steadier edges and hair, install
+[Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) once; it is picked up automatically. It is a separate 7.5 MB
+download because it is licensed under GPL-3.0, unlike this project:
+
+```bash
+./scripts/fetch-rvm.sh   # into ~/.local/share/obs-smartcam/models
+```
+
+If background removal ever fails while running, only the new background is shown, never your room.
 
 ### Hand Gesture Reactions (`/reactions`)
 | Flag | Default | Description |
@@ -308,7 +321,7 @@ sudo udevadm control --reload && sudo udevadm trigger --name-match=v4l2loopback
 - Without that permission, `obs-smartcam` uses any free loopback device, which keeps its existing name.
 - Over SSH or in a service there is no desktop login to grant access to: run `sudo usermod -aG video "$USER"`, then log in again.
 - The camera it creates stays until you reboot or unload the module, so apps remember it. After a reboot, `obs-smartcam` creates it again.
-- Reactions and emotions in the virtual camera are drawn natively: the emoji artwork is the same as in the browser overlays, the effects are close but simpler. The web feed is unchanged. In OBS, use either the browser overlays or a virtual camera with these flags, or you will see both.
+- Reactions and emotions in the virtual camera are drawn natively, with the same art and animation as the browser overlays. The web feed is unchanged. In OBS, use either the browser overlays or a virtual camera with these flags, or you will see both.
 - If the device is missing, busy or fails mid-stream, `obs-smartcam` prints a warning, keeps running and retries every 1–10 seconds.
 
 ---
@@ -352,8 +365,8 @@ ctest --test-dir build --output-on-failure
 - **Face detection:** [InsightFace SCRFD](https://github.com/deepinsight/insightface/tree/master/detection/scrfd) (`scrfd_10g_kps`, `scrfd_2.5g_kps`) via [nihui/ncnn-android-scrfd](https://github.com/nihui/ncnn-android-scrfd), with [RetinaFace](https://github.com/biubug6/Pytorch_Retinaface) fallback
 - **Hand gesture tracking:** [MediaPipe Hands](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (`palm_full`, `hand_full`) via [FeiGeChuanShu/ncnn-Android-mediapipe_hand](https://github.com/FeiGeChuanShu/ncnn-Android-mediapipe_hand)
 - **Emotion recognition:** [EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib) (`enet_b0_8_best_vgaf`, `mbf_va_mtl`)
+- **Background removal:** [PP-HumanSeg](https://github.com/PaddlePaddle/PaddleSeg) and, optionally, [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting)
 - **Inference engine:** [Tencent/ncnn](https://github.com/Tencent/ncnn) (Vulkan GPU + x86 SIMD)
-- **SVG rasterizer:** [nanosvg](https://github.com/memononen/nanosvg) (zlib license)
-- **Graphics & VFX:** Custom inline animated 3D vector SVGs & 60 FPS HTML5 Canvas particle engine
+- **Graphics & VFX:** Original flat vector art, drawn on an HTML5 canvas in the browser and natively for the virtual camera
 
 The source code is released under the **[MIT License](LICENSE)**. The pretrained models have their own terms: the default SCRFD face models are for **non-commercial research only**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

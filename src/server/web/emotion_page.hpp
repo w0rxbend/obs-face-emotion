@@ -4,8 +4,8 @@
 
 namespace ofe {
 
-// Dedicated OBS Browser Source page for facial emotion emoji overlays (/emotion and /).
-// Runs independently from /camera and can be layered directly on top of /camera using ?track=1&framed=1.
+// Emotion overlay page (/emotion, /): animated flat faces drawn on a canvas.
+// The art comes from /emoji/art.json. Supports ?track=1&framed=1&mirror=1, ?label=1, ?style=unicode, ?debug=1.
 inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 <html lang="en">
 <head>
@@ -19,11 +19,9 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     height: 100%;
     overflow: hidden;
     background: transparent !important;
-    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
-    -webkit-font-smoothing: antialiased;
+    font-family: ui-rounded, "Nunito", "Segoe UI", system-ui, sans-serif;
     user-select: none;
   }
-
   #stage {
     position: relative;
     width: 100%;
@@ -33,25 +31,10 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     justify-content: center;
   }
 
-  /* Outer anchor: handles layout and smooth face-tracked positioning without conflicting with pop/idle transforms */
+  /* Outer anchor: layout and face tracking. The body inside it handles showing and hiding. */
   #badge {
-    --emo-c1: #cbd5e1;
-    --emo-c2: #94a3b8;
-    --emo-aura-core: rgba(203, 213, 225, 0.34);
-    --emo-aura-mid: rgba(148, 163, 184, 0.16);
-    --emo-aura-edge: rgba(100, 116, 139, 0.04);
-    --emo-aura-hi: rgba(241, 245, 249, 0.24);
-    --emo-glow: rgba(148, 163, 184, 0.28);
-    --emo-border: rgba(203, 213, 225, 0.32);
-    --emo-text-accent: #e2e8f0;
-    --emo-bar-1: #e2e8f0;
-    --emo-bar-2: #94a3b8;
-
+    --color: #ffc31a;
     position: relative;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
     will-change: left, top;
   }
   #badge.tracked {
@@ -64,370 +47,55 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     transition: left 125ms cubic-bezier(0.22, 1, 0.36, 1),
                 top 125ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-
-  /* Per-emotion color themes */
-  #badge.emo-Happiness {
-    --emo-c1: #ffd449;
-    --emo-c2: #f59e0b;
-    --emo-aura-core: rgba(255, 206, 68, 0.56);
-    --emo-aura-mid: rgba(245, 158, 11, 0.26);
-    --emo-aura-edge: rgba(251, 191, 36, 0.06);
-    --emo-aura-hi: rgba(254, 240, 138, 0.42);
-    --emo-glow: rgba(251, 191, 36, 0.38);
-    --emo-border: rgba(253, 224, 71, 0.50);
-    --emo-text-accent: #fef08a;
-    --emo-bar-1: #fde047;
-    --emo-bar-2: #f59e0b;
-  }
-  #badge.emo-Anger {
-    --emo-c1: #ff4d4f;
-    --emo-c2: #dc2626;
-    --emo-aura-core: rgba(239, 68, 68, 0.60);
-    --emo-aura-mid: rgba(220, 38, 38, 0.28);
-    --emo-aura-edge: rgba(234, 88, 12, 0.07);
-    --emo-aura-hi: rgba(251, 146, 60, 0.38);
-    --emo-glow: rgba(239, 68, 68, 0.42);
-    --emo-border: rgba(248, 113, 113, 0.54);
-    --emo-text-accent: #fecaca;
-    --emo-bar-1: #fb923c;
-    --emo-bar-2: #ef4444;
-  }
-  #badge.emo-Fear {
-    --emo-c1: #38bdf8;
-    --emo-c2: #06b6d4;
-    --emo-aura-core: rgba(56, 189, 248, 0.54);
-    --emo-aura-mid: rgba(6, 182, 212, 0.24);
-    --emo-aura-edge: rgba(37, 99, 235, 0.06);
-    --emo-aura-hi: rgba(125, 211, 252, 0.38);
-    --emo-glow: rgba(56, 189, 248, 0.36);
-    --emo-border: rgba(56, 189, 248, 0.48);
-    --emo-text-accent: #bae6fd;
-    --emo-bar-1: #22d3ee;
-    --emo-bar-2: #3b82f6;
-  }
-  #badge.emo-Disgust {
-    --emo-c1: #34d399;
-    --emo-c2: #65a30d;
-    --emo-aura-core: rgba(52, 211, 153, 0.52);
-    --emo-aura-mid: rgba(34, 197, 94, 0.24);
-    --emo-aura-edge: rgba(132, 204, 22, 0.06);
-    --emo-aura-hi: rgba(163, 230, 53, 0.34);
-    --emo-glow: rgba(52, 211, 153, 0.35);
-    --emo-border: rgba(74, 222, 128, 0.48);
-    --emo-text-accent: #bbf7d0;
-    --emo-bar-1: #a3e635;
-    --emo-bar-2: #10b981;
-  }
-  #badge.emo-Sadness {
-    --emo-c1: #60a5fa;
-    --emo-c2: #6366f1;
-    --emo-aura-core: rgba(96, 165, 250, 0.48);
-    --emo-aura-mid: rgba(59, 130, 246, 0.22);
-    --emo-aura-edge: rgba(99, 102, 241, 0.06);
-    --emo-aura-hi: rgba(147, 197, 253, 0.32);
-    --emo-glow: rgba(96, 165, 250, 0.34);
-    --emo-border: rgba(147, 197, 253, 0.44);
-    --emo-text-accent: #dbeafe;
-    --emo-bar-1: #93c5fd;
-    --emo-bar-2: #6366f1;
-  }
-  #badge.emo-Surprise {
-    --emo-c1: #f472b6;
-    --emo-c2: #facc15;
-    --emo-aura-core: rgba(244, 114, 182, 0.56);
-    --emo-aura-mid: rgba(232, 121, 249, 0.24);
-    --emo-aura-edge: rgba(250, 204, 21, 0.07);
-    --emo-aura-hi: rgba(250, 204, 21, 0.44);
-    --emo-glow: rgba(244, 114, 182, 0.38);
-    --emo-border: rgba(244, 114, 182, 0.52);
-    --emo-text-accent: #fbcfe8;
-    --emo-bar-1: #f472b6;
-    --emo-bar-2: #facc15;
-  }
-  #badge.emo-Contempt {
-    --emo-c1: #a78bfa;
-    --emo-c2: #fbbf24;
-    --emo-aura-core: rgba(167, 139, 250, 0.52);
-    --emo-aura-mid: rgba(139, 92, 246, 0.24);
-    --emo-aura-edge: rgba(251, 191, 36, 0.06);
-    --emo-aura-hi: rgba(251, 191, 36, 0.36);
-    --emo-glow: rgba(167, 139, 250, 0.36);
-    --emo-border: rgba(196, 181, 253, 0.48);
-    --emo-text-accent: #ede9fe;
-    --emo-bar-1: #a78bfa;
-    --emo-bar-2: #fbbf24;
-  }
-  #badge.emo-Neutral {
-    --emo-c1: #cbd5e1;
-    --emo-c2: #64748b;
-    --emo-aura-core: rgba(203, 213, 225, 0.36);
-    --emo-aura-mid: rgba(148, 163, 184, 0.17);
-    --emo-aura-edge: rgba(100, 116, 139, 0.04);
-    --emo-aura-hi: rgba(241, 245, 249, 0.26);
-    --emo-glow: rgba(148, 163, 184, 0.28);
-    --emo-border: rgba(203, 213, 225, 0.34);
-    --emo-text-accent: #e2e8f0;
-    --emo-bar-1: #cbd5e1;
-    --emo-bar-2: #94a3b8;
-  }
-
-  /* Entrance elastic spring pop-in & crisp fade/shrink exit */
   #badge-body {
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
     opacity: 0;
-    transform: translateY(24px) scale(0.38) rotate(-7deg);
-    transform-origin: center center;
-    transition: opacity 165ms cubic-bezier(0.4, 0, 1, 1),
-                transform 190ms cubic-bezier(0.4, 0, 0.85, 0.55);
-    will-change: transform, opacity;
+    transform: scale(0.6);
+    transition: opacity 160ms ease-in, transform 160ms ease-in;
   }
   #badge.visible #badge-body {
     opacity: 1;
-    transform: translateY(0) scale(1) rotate(0deg);
-    transition: opacity 210ms ease-out,
-                transform 470ms cubic-bezier(0.22, 1.38, 0.36, 1);
-  }
-
-  #emoji-stage {
-    position: relative;
-    width: min(64vmin, 256px);
-    height: min(64vmin, 256px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  #badge.tracked #emoji-stage {
-    width: clamp(88px, 14vw, 178px);
-    height: clamp(88px, 14vw, 178px);
-  }
-
-  /* Soft emotion-color-matched radial ambient halo behind the emoji */
-  #aura {
-    position: absolute;
-    inset: -38%;
-    border-radius: 50%;
-    pointer-events: none;
-    z-index: 0;
-    opacity: 0;
-    transform: scale(0.7);
-    transition: opacity 260ms ease-out, transform 420ms cubic-bezier(0.22, 1.25, 0.36, 1);
-    will-change: transform, opacity;
-  }
-  #badge.visible #aura {
-    opacity: 1;
     transform: scale(1);
-  }
-  #aura::before,
-  #aura::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    pointer-events: none;
-    will-change: transform, opacity;
-  }
-  #aura::before {
-    background: radial-gradient(
-      circle at 50% 50%,
-      var(--emo-aura-core) 0%,
-      var(--emo-aura-mid) 35%,
-      var(--emo-aura-edge) 55%,
-      rgba(0, 0, 0, 0) 71%
-    );
-  }
-  #aura::after {
-    inset: 14%;
-    background: radial-gradient(
-      circle at 44% 38%,
-      var(--emo-aura-hi) 0%,
-      rgba(0, 0, 0, 0) 64%
-    );
+    transition: opacity 120ms ease-out, transform 120ms ease-out;
   }
 
-  /* Ambient halo idle pulses (only active while visible) */
-  #badge.visible #aura::before {
-    animation: aura-breathe 3.2s ease-in-out infinite;
-  }
-  #badge.visible.emo-Anger #aura::before {
-    animation: aura-anger 1.05s ease-in-out infinite;
-  }
-  #badge.visible.emo-Surprise #aura::before {
-    animation: aura-surprise 1.7s ease-in-out infinite;
-  }
-  #badge.visible.emo-Fear #aura::before {
-    animation: aura-fear 1.3s ease-in-out infinite;
-  }
-  #badge.visible.emo-Happiness #aura::before {
-    animation: aura-warm 2.4s ease-in-out infinite;
-  }
-  #badge.visible.emo-Sadness #aura::before {
-    animation: aura-breathe 4.0s ease-in-out infinite;
-  }
-
-  /* Direct emotion-to-emotion switch pop-pulse layer */
-  #emoji-pulse {
-    position: relative;
-    z-index: 1;
-    width: 100%;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    will-change: transform;
-  }
-  #emoji-stage.switching #emoji-pulse {
-    animation: emo-switch-pop 340ms cubic-bezier(0.22, 1.36, 0.36, 1) both;
-  }
-  #emoji-stage.switching #aura::after {
-    animation: aura-switch-flare 340ms ease-out both;
-  }
-
-  /* Emoji visual container & per-emotion idle choreography */
   #emoji-wrap {
-    width: 100%;
-    height: 100%;
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
-    filter: drop-shadow(0 12px 22px rgba(0, 0, 0, 0.42))
-            drop-shadow(0 0 14px var(--emo-glow));
-    will-change: transform;
+    width: var(--face, 192px);
+    height: var(--face, 192px);
   }
-  #emoji-wrap svg {
+  #face {
+    display: block;
     width: 100%;
     height: 100%;
-    display: block;
-    overflow: visible;
   }
-  #badge:not(.visible) #emoji-wrap svg,
-  #badge:not(.visible) #emoji-wrap svg * {
-    animation-play-state: paused !important;
-  }
-  #emoji-wrap.unicode {
-    font-size: min(52vmin, 212px);
+  #glyph {
+    display: none;
+    font-size: calc(var(--face, 192px) * 0.8);
     line-height: 1;
     font-family: "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif;
   }
-  #badge.tracked #emoji-wrap.unicode {
-    font-size: clamp(70px, 11.5vw, 146px);
-  }
+  #emoji-wrap.unicode #face { display: none; }
+  #emoji-wrap.unicode #glyph { display: block; }
 
-  /* Per-emotion idle motion choreography (runs only while visible) */
-  #badge.visible.emo-Happiness #emoji-wrap {
-    animation: idle-happiness 2.1s ease-in-out infinite;
-  }
-  #badge.visible.emo-Anger #emoji-wrap {
-    animation: idle-anger 0.95s ease-in-out infinite;
-  }
-  #badge.visible.emo-Surprise #emoji-wrap {
-    animation: idle-surprise 1.75s cubic-bezier(0.34, 1.45, 0.64, 1) infinite;
-  }
-  #badge.visible.emo-Sadness #emoji-wrap {
-    animation: idle-sadness 3.4s ease-in-out infinite;
-  }
-  #badge.visible.emo-Fear #emoji-wrap {
-    animation: idle-fear 0.62s linear infinite;
-  }
-  #badge.visible.emo-Disgust #emoji-wrap {
-    animation: idle-disgust 2.4s ease-in-out infinite;
-  }
-  #badge.visible.emo-Contempt #emoji-wrap {
-    animation: idle-contempt 2.9s ease-in-out infinite;
-  }
-  #badge.visible.emo-Neutral #emoji-wrap {
-    animation: idle-neutral 3.8s ease-in-out infinite;
-  }
-
-  /* Modern glassmorphic label pill (?label=1) */
+  /* Label (?label=1) */
   #caption {
-    position: relative;
-    z-index: 2;
-    margin-top: 12px;
-    padding: 7px 16px 10px;
-    min-width: 132px;
-    border-radius: 999px;
-    background: linear-gradient(180deg, rgba(20, 24, 38, 0.72), rgba(10, 13, 22, 0.84));
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border: 1.5px solid var(--emo-border);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42),
-                0 0 20px var(--emo-glow),
-                inset 0 1px 0 rgba(255, 255, 255, 0.16);
-    color: #f8fafc;
     display: none;
-    overflow: hidden;
-    white-space: nowrap;
-    transition: border-color 260ms ease, box-shadow 260ms ease;
+    margin-top: -4px;
+    padding: 6px 16px;
+    border-radius: 999px;
+    background: var(--color);
+    color: #333;
+    font-size: 17px;
+    font-weight: 800;
+    white-space: pre;
   }
-  #caption.show {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-  }
-  #badge.tracked #caption {
-    margin-top: 8px;
-    padding: 5px 13px 8px;
-    min-width: 112px;
-  }
-  .caption-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    line-height: 1.1;
-  }
-  .caption-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--emo-c1);
-    box-shadow: 0 0 9px var(--emo-c1);
-    flex-shrink: 0;
-    transition: background-color 260ms ease, box-shadow 260ms ease;
-  }
-  #badge.tracked .caption-dot {
-    width: 7px;
-    height: 7px;
-  }
-  #caption-name {
-    font-size: 16px;
-    font-weight: 700;
-    letter-spacing: 0.025em;
-    color: #ffffff;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
-  }
-  #caption-pct {
-    font-size: 13px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: 0.02em;
-    color: var(--emo-text-accent);
-    opacity: 0.92;
-  }
-  #badge.tracked #caption-name { font-size: 14px; }
-  #badge.tracked #caption-pct { font-size: 12px; }
-
-  .caption-bar-track {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 3px;
-    background: rgba(255, 255, 255, 0.09);
-    overflow: hidden;
-  }
-  #caption-bar {
-    width: 100%;
-    height: 100%;
-    transform-origin: left center;
-    transform: scaleX(0);
-    background: linear-gradient(90deg, var(--emo-bar-1), var(--emo-bar-2));
-    box-shadow: 0 0 10px var(--emo-c1);
-    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: transform;
-  }
+  #caption.show { display: block; }
 
   #debug-bar {
     position: fixed;
@@ -435,124 +103,24 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     bottom: 12px;
     padding: 7px 12px;
     border-radius: 10px;
-    background: rgba(10, 13, 22, 0.78);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #bbf7d0;
+    background: rgba(30, 30, 34, 0.88);
+    color: #fff;
     font-size: 12.5px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     display: none;
     z-index: 20;
   }
   #debug-bar.show { display: block; }
-
-  /* Keyframes: switch pop-pulse */
-  @keyframes emo-switch-pop {
-    0%   { transform: scale(0.80) translateY(6px) rotate(-5deg); }
-    46%  { transform: scale(1.12) translateY(-4px) rotate(2.5deg); }
-    76%  { transform: scale(0.97) translateY(1px) rotate(-0.8deg); }
-    100% { transform: scale(1) translateY(0) rotate(0deg); }
-  }
-  @keyframes aura-switch-flare {
-    0%   { opacity: 0.35; transform: scale(0.82); }
-    45%  { opacity: 1;    transform: scale(1.22); }
-    100% { opacity: 0.72; transform: scale(1); }
-  }
-
-  /* Keyframes: ambient halo pulses */
-  @keyframes aura-breathe {
-    0%, 100% { transform: scale(0.95); opacity: 0.78; }
-    50%      { transform: scale(1.06); opacity: 0.96; }
-  }
-  @keyframes aura-warm {
-    0%, 100% { transform: scale(0.95); opacity: 0.84; }
-    50%      { transform: scale(1.09); opacity: 1; }
-  }
-  @keyframes aura-anger {
-    0%, 100% { transform: scale(0.93); opacity: 0.74; }
-    35%      { transform: scale(1.14); opacity: 1; }
-    60%      { transform: scale(1.02); opacity: 0.86; }
-  }
-  @keyframes aura-surprise {
-    0%, 100% { transform: scale(0.94); opacity: 0.80; }
-    40%      { transform: scale(1.13); opacity: 1; }
-  }
-  @keyframes aura-fear {
-    0%, 100% { transform: scale(0.96); opacity: 0.72; }
-    25%      { transform: scale(1.04); opacity: 0.92; }
-    50%      { transform: scale(0.93); opacity: 0.68; }
-    75%      { transform: scale(1.06); opacity: 0.95; }
-  }
-
-  /* Keyframes: distinct per-emotion idle motion */
-  @keyframes idle-happiness {
-    0%, 100% { transform: translateY(0) scale(1.02, 0.98) rotate(-2deg); }
-    25%      { transform: translateY(-7px) scale(0.99, 1.03) rotate(1.5deg); }
-    50%      { transform: translateY(0) scale(1.02, 0.98) rotate(2.2deg); }
-    75%      { transform: translateY(-6px) scale(0.99, 1.03) rotate(-1.5deg); }
-  }
-  @keyframes idle-anger {
-    0%, 100% { transform: translate(0, 0) scale(1) rotate(0deg); }
-    10%      { transform: translate(-2px, -1px) scale(1.04) rotate(-2deg); }
-    20%      { transform: translate(2.2px, 1px) scale(1.05) rotate(2deg); }
-    30%      { transform: translate(-1.8px, 0.5px) scale(1.045) rotate(-1.5deg); }
-    40%      { transform: translate(1.6px, -0.5px) scale(1.03) rotate(1.2deg); }
-    55%      { transform: translate(0, -1.5px) scale(1.035) rotate(0deg); }
-  }
-  @keyframes idle-surprise {
-    0%, 100% { transform: translateY(0) scale(1) rotate(0deg); }
-    28%      { transform: translateY(-8px) scale(1.055) rotate(2deg); }
-    55%      { transform: translateY(-3px) scale(1.015) rotate(-1.4deg); }
-    78%      { transform: translateY(-5px) scale(1.03) rotate(0.8deg); }
-  }
-  @keyframes idle-sadness {
-    0%, 100% { transform: translateY(0) scale(1) rotate(0deg); }
-    50%      { transform: translateY(5px) scale(0.972) rotate(-2.4deg); }
-  }
-  @keyframes idle-fear {
-    0%, 100% { transform: translate(0, 0) scale(0.985) rotate(0deg); }
-    20%      { transform: translate(-1.6px, 0.5px) scale(0.975) rotate(-0.9deg); }
-    40%      { transform: translate(1.6px, -0.5px) scale(0.99) rotate(0.9deg); }
-    60%      { transform: translate(-1.3px, -0.4px) scale(0.978) rotate(-0.7deg); }
-    80%      { transform: translate(1.3px, 0.4px) scale(0.988) rotate(0.7deg); }
-  }
-  @keyframes idle-disgust {
-    0%, 100% { transform: translateY(0) rotate(-2.4deg) skewX(0deg); }
-    33%      { transform: translateY(2.5px) rotate(2.2deg) skewX(-1.6deg); }
-    66%      { transform: translateY(-2px) rotate(-1.5deg) skewX(1.5deg); }
-  }
-  @keyframes idle-contempt {
-    0%, 100% { transform: translate(0, 0) rotate(-1.6deg); }
-    45%      { transform: translate(3px, -2px) rotate(3.2deg); }
-    75%      { transform: translate(1.5px, -1px) rotate(1.8deg); }
-  }
-  @keyframes idle-neutral {
-    0%, 100% { transform: translateY(0) scale(1); }
-    50%      { transform: translateY(-3.5px) scale(1.016); }
-  }
 </style>
 </head>
 <body>
 <div id="stage">
-  <div id="badge" class="emo-Neutral">
+  <div id="badge">
     <div id="badge-body">
-      <div id="emoji-stage">
-        <div id="aura" aria-hidden="true"></div>
-        <div id="emoji-pulse">
-          <div id="emoji-wrap"></div>
-        </div>
+      <div id="emoji-wrap">
+        <canvas id="face"></canvas>
+        <span id="glyph"></span>
       </div>
-      <div id="caption">
-        <div class="caption-row">
-          <span class="caption-dot" aria-hidden="true"></span>
-          <span id="caption-name">Neutral</span>
-          <span id="caption-pct">0%</span>
-        </div>
-        <div class="caption-bar-track" aria-hidden="true">
-          <div id="caption-bar"></div>
-        </div>
-      </div>
+      <div id="caption"></div>
     </div>
   </div>
 </div>
@@ -568,22 +136,31 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   const unicodeMode = params.get("style") === "unicode";
 
   const badge = document.getElementById("badge");
-  const emojiStage = document.getElementById("emoji-stage");
-  const emojiPulse = document.getElementById("emoji-pulse");
   const emojiWrap = document.getElementById("emoji-wrap");
+  const faceCanvas = document.getElementById("face");
+  const faceCtx = faceCanvas.getContext("2d");
+  const glyph = document.getElementById("glyph");
   const caption = document.getElementById("caption");
-  const captionName = document.getElementById("caption-name");
-  const captionPct = document.getElementById("caption-pct");
-  const captionBar = document.getElementById("caption-bar");
   const debugBar = document.getElementById("debug-bar");
 
   if (trackMode) badge.classList.add("tracked");
   if (showLabel) caption.classList.add("show");
-  if (unicodeMode) emojiWrap.classList.add("unicode");
+  emojiWrap.classList.add("unicode"); // until the art has loaded
   if (debugMode) {
     debugBar.classList.add("show");
     debugBar.textContent = "DEBUG: keys 1-8 preview, 0 hide, c calibrate | connecting...";
   }
+
+  // --face covers the face and the margin around it, where tears and steam go.
+  function resize() {
+    const target = trackMode
+      ? Math.min(330, Math.max(120, window.innerWidth * 0.2))
+      : Math.min(700, Math.min(window.innerWidth, window.innerHeight) * 0.85);
+    badge.style.setProperty("--face", `${Math.round(target)}px`);
+    faceCanvas.width = faceCanvas.height = Math.round(target * Math.min(2, window.devicePixelRatio || 1));
+  }
+  resize();
+  window.addEventListener("resize", resize);
 
   const EMOTIONS = [
     "Anger", "Contempt", "Disgust", "Fear",
@@ -601,20 +178,14 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     Surprise: "😲"
   };
 
-  const svgCache = new Map();
-  const svgInflight = new Map();
-  const svgFailedUntil = new Map();
-  const SVG_RETRY_COOLDOWN_MS = 2000;
   let currentEmotion = "";
-  let renderedEmotion = "";
-  let pendingSvgEmotion = "";
-  let currentEmotionClass = "emo-Neutral";
   let es = null;
   let connGen = 0;
   let retryTimer = null;
   let retryDelayMs = 500;
   let positionRafId = null;
   let destroyed = false;
+  let previewUntil = 0; // debug keys pause live updates for a while
 
   function cancelPositionRaf() {
     if (positionRafId !== null) {
@@ -623,161 +194,195 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     }
   }
 
-  emojiPulse.addEventListener("animationend", (ev) => {
-    if (ev.target === emojiPulse) {
-      emojiStage.classList.remove("switching");
-    }
-  });
+  // --- flat faces: keep faceShapes() in step with face_shapes() in src/overlay/flat_face.cpp ---
+  const MARGIN = 20;
+  const POSE_MS = 2600, MORPH_MS = 180, BLINK_SLOT_MS = 1900, BLINK_MS = 200, GLANCE_MS = 1300;
+  // Parts by position: 2-5 are the eyes (4 and 5 look around), 8-13 the mouth.
 
-  const svgParser = new DOMParser();
-  const SVG_NS = "http://www.w3.org/2000/svg";
-  const SAFE_SVG_TAGS = new Set([
-    "svg", "defs", "radialgradient", "lineargradient", "stop",
-    "clippath", "filter", "fedropshadow", "style",
-    "ellipse", "circle", "path", "rect", "line", "g"
-  ]);
-  const FORBIDDEN_SVG_ATTRS = new Set(["href", "xlink:href", "src"]);
-  const CSS_URL_RE = /url\s*\(\s*(['"]?)([^)'"]*)\1\s*\)/gi;
-
-  function isSafeCssValue(cssText) {
-    if (!cssText) return true;
-    const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
-    if (
-      /\/\*/.test(clean) ||
-      /\\/.test(clean) ||
-      /@import\b/i.test(clean) ||
-      /@font-face\b/i.test(clean) ||
-      /(?:^|[^a-z0-9_-])(?:-webkit-)?image-set\s*\(/i.test(clean) ||
-      /(?:^|[^a-z0-9_-])src\s*\(/i.test(clean)
-    ) {
-      return false;
-    }
-    CSS_URL_RE.lastIndex = 0;
-    let m;
-    while ((m = CSS_URL_RE.exec(clean)) !== null) {
-      if (!m[2].trim().startsWith("#")) return false;
-    }
-    if (/url\s*\(/i.test(clean.replace(CSS_URL_RE, ""))) return false;
-    return true;
+  // Same formula as art_noise() in src/overlay/flat_art.cpp.
+  function noise(slot, item, channel) {
+    let h = Math.imul(slot, 0x9E3779B1) ^ Math.imul(item + 1, 0x85EBCA77) ^ Math.imul(channel + 1, 0xC2B2AE3D);
+    h = Math.imul(h ^ (h >>> 15), 0x85EBCA6B);
+    h = Math.imul(h ^ (h >>> 13), 0xC2B2AE35);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
   }
 
-  function parseSafeSvg(txt) {
-    if (!txt || typeof txt !== "string") return null;
-    const doc = svgParser.parseFromString(txt.trim(), "image/svg+xml");
-    const root = doc && doc.documentElement;
-    if (!root || (root.localName || root.nodeName).toLowerCase() !== "svg" || root.querySelector("parsererror")) {
-      return null;
+  const pick = (u, count) => Math.floor(u * count);
+  const ease = (v) => {
+    const u = Math.min(1, Math.max(0, v));
+    return u * u * (3 - 2 * u);
+  };
+  const mix = (a, b, w) => a + (b - a) * w;
+  function mixColor(a, b, w) {
+    let out = 0;
+    for (const shift of [16, 8, 0]) out |= Math.floor(mix((a >> shift) & 255, (b >> shift) & 255, w) + 0.5) << shift;
+    return out;
+  }
+  const opaque = (rgb) => (0xff000000 | rgb) >>> 0;
+  function centerOf(o) {
+    let lx = 1e9, ly = 1e9, hx = -1e9, hy = -1e9;
+    for (let i = 0; i < o.length; i += 2) {
+      lx = Math.min(lx, o[i]);
+      hx = Math.max(hx, o[i]);
+      ly = Math.min(ly, o[i + 1]);
+      hy = Math.max(hy, o[i + 1]);
     }
-    const nodes = [root, ...root.querySelectorAll("*")];
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      if (el.namespaceURI !== SVG_NS) return null;
-      const tag = (el.localName || el.nodeName || "").toLowerCase();
-      if (!SAFE_SVG_TAGS.has(tag)) return null;
-      if (tag === "style" && !isSafeCssValue(el.textContent || "")) return null;
-      const attrs = el.attributes;
-      for (let j = 0; j < attrs.length; j++) {
-        const attrName = attrs[j].name.toLowerCase();
-        const attrLocal = (attrs[j].localName || attrName).toLowerCase();
-        if (
-          attrName.startsWith("on") ||
-          attrLocal.startsWith("on") ||
-          FORBIDDEN_SVG_ATTRS.has(attrName) ||
-          FORBIDDEN_SVG_ATTRS.has(attrLocal)
-        ) {
-          return null;
-        }
-        const attrVal = attrs[j].value || "";
-        if (!isSafeCssValue(attrVal)) return null;
+    return [(lx + hx) / 2, (ly + hy) / 2];
+  }
+
+  function faceShapes(outlines, face, t, sinceSwitch) {
+    const sec = t / 1000;
+    const slotOf = (period) => Math.floor(t / period);
+
+    // Which expression, and how far into it (w = 0..1).
+    let active = 0, w = 0;
+    const poseSlot = slotOf(POSE_MS);
+    if (noise(poseSlot, 0, 0) < 0.8) {
+      active = 1 + pick(noise(poseSlot, 1, 0), face.poses.length - 1);
+      const into = (t % POSE_MS) - pick(noise(poseSlot, 2, 0), 400);
+      const hold = 1200 + pick(noise(poseSlot, 3, 0), 900);
+      w = ease(into / MORPH_MS) * ease((hold - into) / MORPH_MS);
+      // A new face first shows its resting look.
+      if (sinceSwitch >= 0 && sinceSwitch < 1000) w *= ease((sinceSwitch - 700) / 300);
+    }
+    const a = face.poses[0], b = face.poses[active];
+    const eyes = mix(a.eyes, b.eyes, w);
+
+    let blink = 0;
+    const blinkSlot = slotOf(BLINK_SLOT_MS);
+    const blinkInto = (t % BLINK_SLOT_MS) - pick(noise(blinkSlot, 5, 0), BLINK_SLOT_MS - BLINK_MS);
+    if (noise(blinkSlot, 4, 0) < 0.75 && blinkInto >= 0 && blinkInto < BLINK_MS) {
+      blink = Math.sin((Math.PI * blinkInto) / BLINK_MS) * eyes;
+    }
+    const glanceSlot = slotOf(GLANCE_MS), g = ease((t % GLANCE_MS) / 150);
+    const target = (s, axis) => (noise(s, 6, 0) < 0.4 ? 0 : (noise(s, 7, axis) * 2 - 1) * face.glance);
+    const lookX = mix(target(glanceSlot - 1, 0), target(glanceSlot, 0), g) * eyes;
+    const lookY = mix(target(glanceSlot - 1, 1), target(glanceSlot, 1), g) * eyes * 0.5;
+    const talk = 1 + mix(a.talk, b.talk, w) * Math.sin(2 * Math.PI * 4 * sec);
+
+    // Whole-head motion.
+    const pop = sinceSwitch >= 0 && sinceSwitch < 900
+      ? 1 - 0.45 * Math.exp((-7 * sinceSwitch) / 1000) * Math.cos((14 * sinceSwitch) / 1000)
+      : 1;
+    const hop = Math.abs(Math.sin(Math.PI * 2.2 * sec));
+    const bounce = mix(a.bounce, b.bounce, w);
+    const breath = 0.012 * Math.sin(sec * 2.4) + 0.006 * bounce * (hop - 0.6);
+    const sx = pop * (1 - breath), sy = pop * (1 + breath);
+    const angle = ((mix(a.tilt, b.tilt, w) + 1.6 * Math.sin(sec * 1.3)) * Math.PI) / 180;
+    const ca = Math.cos(angle), sa = Math.sin(angle);
+    const ox = 50 + mix(a.shake, b.shake, w) * Math.sin(2 * Math.PI * 9 * sec);
+    const oy = 50 - bounce * hop;
+    const place = (points, px, py) => {
+      const x = (px - 50) * sx, y = (py - 50) * sy;
+      points.push(ox + x * ca - y * sa, oy + x * sa + y * ca);
+    };
+
+    const body = [];
+    for (let i = 0; i < outlines[0].length; i += 2) place(body, outlines[0][i] + 50, outlines[0][i + 1] + 50);
+    const out = [{ color: opaque(face.color), points: body }];
+
+    for (let s = 0; s < a.parts.length; s++) {
+      const pa = a.parts[s], pb = b.parts[s];
+      if ((!pa && !pb) || (!pa && w <= 0) || (!pb && w >= 1)) continue;
+      const qa = outlines[(pa || pb)[0]], qb = outlines[(pb || pa)[0]];
+      // A part that only one of the two has grows out of its own center.
+      const grow = !pa ? w : !pb ? 1 - w : 1;
+      const ma = centerOf(qa), mb = centerOf(qb);
+      const mx = mix(ma[0], mb[0], w), my = mix(ma[1], mb[1], w);
+      const eye = s >= 2 && s <= 5, pupil = s === 4 || s === 5, lips = s >= 8 && s <= 13;
+      const tall = grow * (eye ? 1 - 0.9 * blink : 1) * (lips ? talk : 1);
+      const points = [];
+      for (let i = 0; i < qa.length; i += 2) {
+        place(points,
+              mx + (mix(qa[i], qb[i], w) - mx) * grow + (pupil ? lookX : 0),
+              my + (mix(qa[i + 1], qb[i + 1], w) - my) * tall + (pupil ? lookY : 0));
       }
+      out.push({ color: opaque(mixColor((pa || pb)[1], (pb || pa)[1], w)), points });
     }
-    return root;
+
+    face.emitters.forEach(([sprite, rgb, ex, ey, dx, dy, period, phase, size, pose], i) => {
+      const gate = pose < 0 ? 1 : pose === active ? w : 0;
+      const shifted = t + phase, slot = Math.floor(shifted / period);
+      if (gate <= 0 || noise(slot, 20 + i, 0) < 0.2) return;
+      const u = (shifted % period) / period;
+      const k = ((gate * size) / 100) * Math.min(1, u * 5, (1 - u) * 4) * (0.75 + 0.5 * noise(slot, 20 + i, 1));
+      const x = ex + dx * u + (noise(slot, 20 + i, 2) - 0.5) * 6, y = ey + dy * u * (0.6 + 0.4 * u);
+      out.push({ color: opaque(rgb), points: outlines[sprite].map((v, n) => (n % 2 ? y : x) + v * k) });
+    });
+    return out;
+  }
+  // --- end flat faces ---
+
+  // A shape is { color: 0xAARRGGBB, points: [x, y, x, y, ...] }.
+  function fillShapes(c, shapes) {
+    for (const { color, points } of shapes) {
+      c.fillStyle = `rgba(${(color >>> 16) & 255},${(color >>> 8) & 255},${color & 255},${(color >>> 24) / 255})`;
+      c.beginPath();
+      c.moveTo(points[0], points[1]);
+      for (let i = 2; i < points.length; i += 2) c.lineTo(points[i], points[i + 1]);
+      c.fill();
+    }
   }
 
-  function ensureSvg(name) {
-    const safeName = EMOTION_SET.has(name) ? name : "Neutral";
-    if (svgCache.has(safeName)) return Promise.resolve(svgCache.get(safeName));
-    if (svgInflight.has(safeName)) return svgInflight.get(safeName);
-    const failedUntil = svgFailedUntil.get(safeName) || 0;
-    if (performance.now() < failedUntil) return Promise.resolve(null);
-    const req = fetch("/emoji/" + encodeURIComponent(safeName) + ".svg", { cache: "no-cache" })
-      .then((resp) => (resp.ok ? resp.text() : ""))
-      .then((txt) => {
-        const root = parseSafeSvg(txt);
-        if (root) {
-          svgFailedUntil.delete(safeName);
-          svgCache.set(safeName, root);
-        } else {
-          svgFailedUntil.set(safeName, performance.now() + SVG_RETRY_COOLDOWN_MS);
-        }
-        return root;
+  let art = null;
+  let artLoading = false;
+  let animId = null;
+  let switchedAt = 0;
+  const clockOffset = Math.floor(Math.random() * 1e9); // a different show on every load
+
+  function loadArt() {
+    if (unicodeMode || art || artLoading || destroyed) return;
+    artLoading = true;
+    fetch("/emoji/art.json", { cache: "no-cache" })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        if (!data || !data.faces || !data.outlines) return;
+        art = data;
+        emojiWrap.classList.remove("unicode");
+        showEmotion(currentEmotion);
       })
-      .catch(() => {
-        svgFailedUntil.set(safeName, performance.now() + SVG_RETRY_COOLDOWN_MS);
-        return null;
-      })
-      .finally(() => {
-        svgInflight.delete(safeName);
-      });
-    svgInflight.set(safeName, req);
-    return req;
+      .catch(() => {}) // tried again on the next connection
+      .finally(() => { artLoading = false; });
   }
 
-  if (!unicodeMode && !document.hidden) {
-    EMOTIONS.forEach((e) => { ensureSvg(e); });
+  function drawFace() {
+    const face = art && art.faces[EMOTION_SET.has(currentEmotion) ? currentEmotion : "Neutral"];
+    if (!face) return;
+    const now = Math.floor(performance.now());
+    const scale = faceCanvas.width / (100 + 2 * MARGIN);
+    faceCtx.setTransform(1, 0, 0, 1, 0, 0);
+    faceCtx.clearRect(0, 0, faceCanvas.width, faceCanvas.height);
+    faceCtx.setTransform(scale, 0, 0, scale, MARGIN * scale, MARGIN * scale);
+    fillShapes(faceCtx, faceShapes(art.outlines, face, now + clockOffset, now - switchedAt));
   }
 
-  function setEmotionClass(emo) {
-    const cls = EMOTION_SET.has(emo) ? ("emo-" + emo) : "emo-Neutral";
-    if (cls !== currentEmotionClass) {
-      badge.classList.remove(currentEmotionClass);
-      badge.classList.add(cls);
-      currentEmotionClass = cls;
-    }
+  function animate() {
+    animId = requestAnimationFrame(animate);
+    drawFace();
+  }
+  function startAnimation() {
+    if (animId === null && !unicodeMode) animId = requestAnimationFrame(animate);
+  }
+  function stopAnimation() {
+    if (animId !== null) cancelAnimationFrame(animId);
+    animId = null;
   }
 
-  function triggerSwitchPulse() {
-    emojiStage.classList.remove("switching");
-    void emojiStage.offsetWidth;
-    emojiStage.classList.add("switching");
+  function showEmotion(emo) {
+    glyph.textContent = (EMOTION_SET.has(emo) && UNICODE_EMOJI[emo]) || "😐";
+    if (!art) return;
+    const face = art.faces[EMOTION_SET.has(emo) ? emo : "Neutral"];
+    badge.style.setProperty("--color", `#${face.color.toString(16).padStart(6, "0")}`);
+    drawFace();
   }
 
-  function renderEmotionGraphic(emo, fallbackEmoji) {
-    const unicodeGlyph = EMOTION_SET.has(emo) ? UNICODE_EMOJI[emo] : "";
-    const safeFallback = typeof fallbackEmoji === "string" && fallbackEmoji ? fallbackEmoji : "";
-    const fallbackText = unicodeGlyph || safeFallback || "😐";
-    if (unicodeMode) {
-      pendingSvgEmotion = "";
-      emojiWrap.classList.add("unicode");
-      emojiWrap.textContent = fallbackText;
-      renderedEmotion = emo;
-      return;
-    }
-    const safeName = EMOTION_SET.has(emo) ? emo : "Neutral";
-    const cached = svgCache.get(safeName);
-    if (cached) {
-      pendingSvgEmotion = "";
-      emojiWrap.classList.remove("unicode");
-      emojiWrap.replaceChildren(document.importNode(cached, true));
-      renderedEmotion = emo;
-    } else {
-      if (!emojiWrap.classList.contains("unicode") || emojiWrap.textContent !== fallbackText) {
-        emojiWrap.classList.add("unicode");
-        emojiWrap.textContent = fallbackText;
-      }
-      renderedEmotion = "";
-      if (pendingSvgEmotion === emo) return;
-      pendingSvgEmotion = emo;
-      ensureSvg(safeName).then((root) => {
-        if (pendingSvgEmotion === emo) pendingSvgEmotion = "";
-        if (!destroyed && currentEmotion === emo && renderedEmotion !== emo && root) {
-          emojiWrap.classList.remove("unicode");
-          emojiWrap.replaceChildren(document.importNode(root, true));
-          renderedEmotion = emo;
-        }
-      });
-    }
+  function hideBadge() {
+    cancelPositionRaf();
+    badge.classList.remove("visible", "positioned");
+    stopAnimation();
   }
+
+  loadArt();
 
   function applyState(st) {
     if (!st || typeof st !== "object") return;
@@ -802,29 +407,21 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     }
 
     if (st.enabled === false || !st.visible) {
-      cancelPositionRaf();
-      badge.classList.remove("visible", "positioned");
-      emojiStage.classList.remove("switching");
+      hideBadge();
       return;
     }
 
     const wasVisible = badge.classList.contains("visible");
     const emo = typeof st.emotion === "string" && st.emotion ? st.emotion : "Neutral";
-    const changed = emo !== currentEmotion;
-
-    if (changed || renderedEmotion !== emo || (!unicodeMode && !emojiWrap.firstElementChild)) {
+    if (emo !== currentEmotion || !wasVisible) {
       currentEmotion = emo;
-      setEmotionClass(emo);
-      renderEmotionGraphic(emo, st.emoji);
-      if (wasVisible && changed) {
-        triggerSwitchPulse();
-      }
+      switchedAt = Math.floor(performance.now());
+      showEmotion(emo);
     }
+    startAnimation();
 
     if (showLabel) {
-      captionName.textContent = emo;
-      captionPct.textContent = `${pct}%`;
-      captionBar.style.transform = `scaleX(${rawConf.toFixed(3)})`;
+      caption.textContent = `${emo}  ${pct}%`;
     }
 
     const trackBox = (framedMode && st.framed_box && st.framed_box.valid)
@@ -883,30 +480,18 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     src.onopen = () => {
       if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       retryDelayMs = 500;
-      svgFailedUntil.clear();
-      if (!unicodeMode) {
-        EMOTIONS.forEach((e) => {
-          if (!svgCache.has(e)) ensureSvg(e);
-        });
-        if (currentEmotion && renderedEmotion !== currentEmotion) {
-          renderEmotionGraphic(
-            currentEmotion,
-            EMOTION_SET.has(currentEmotion) ? UNICODE_EMOJI[currentEmotion] : ""
-          );
-        }
-      }
+      loadArt();
     };
     src.onmessage = (ev) => {
       if (myGen !== connGen || destroyed || es !== src) return;
+      if (performance.now() < previewUntil) return;
       try { applyState(JSON.parse(ev.data)); } catch {}
     };
     src.onerror = () => {
       if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
       es = null;
-      cancelPositionRaf();
-      badge.classList.remove("visible", "positioned");
-      emojiStage.classList.remove("switching");
+      hideBadge();
       if (retryTimer !== null) {
         clearTimeout(retryTimer);
         retryTimer = null;
@@ -928,9 +513,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      cancelPositionRaf();
-      badge.classList.remove("visible", "positioned");
-      emojiStage.classList.remove("switching");
+      hideBadge();
       disconnect();
     } else {
       retryDelayMs = 500;
@@ -940,20 +523,12 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   window.addEventListener("pagehide", (ev) => {
     if (!ev || !ev.persisted) destroyed = true;
-    cancelPositionRaf();
-    badge.classList.remove("visible", "positioned");
-    emojiStage.classList.remove("switching");
+    hideBadge();
     disconnect();
   });
   window.addEventListener("pageshow", (ev) => {
     if (ev && ev.persisted && !destroyed && !document.hidden) {
       retryDelayMs = 500;
-      svgFailedUntil.clear();
-      if (!unicodeMode) {
-        EMOTIONS.forEach((e) => {
-          if (!svgCache.has(e)) ensureSvg(e);
-        });
-      }
       connect();
     }
   });
@@ -964,14 +539,15 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       if (e.key === "c" || e.key === "C") {
         fetch("/api/calibrate", { method: "POST" }).catch(() => {});
       } else if (e.key === "0") {
+        previewUntil = 0;
         applyState({ enabled: true, visible: false, emotion: currentEmotion, confidence: 0, seq: 0 });
       } else if (e.key >= "1" && e.key <= "8") {
         const emo = EMOTIONS[Number(e.key) - 1];
+        previewUntil = performance.now() + 5000;
         applyState({
           enabled: true,
           visible: true,
           emotion: emo,
-          emoji: UNICODE_EMOJI[emo],
           confidence: 0.95,
           has_va: false,
           box: { valid: true, x: 0.5, y: 0.5, w: 0.25, h: 0.35 },

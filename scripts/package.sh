@@ -276,8 +276,8 @@ echo "==> Hardening audit passed: NX GNU_STACK (RW), PIE, Full RELRO, no RPATH/R
 echo "==> Auditing version & embedded models metadata (${STAGED_BIN})"
 VER_OUT="$("${STAGED_BIN}" --version)"
 echo "${VER_OUT}"
-if [[ "${VER_OUT}" != "obs-smartcam ${VERSION} ("*"7 embedded models)" ]]; then
-    echo "ERROR: Expected 'obs-smartcam ${VERSION} (*7 embedded models)' in --version output, got: ${VER_OUT}" >&2
+if [[ "${VER_OUT}" != "obs-smartcam ${VERSION} ("*"8 embedded models)" ]]; then
+    echo "ERROR: Expected 'obs-smartcam ${VERSION} (*8 embedded models)' in --version output, got: ${VER_OUT}" >&2
     exit 1
 fi
 
@@ -296,9 +296,9 @@ chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/THIRD_PARTY_NOTICES.md"
 cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
 obs-smartcam v${VERSION} (Linux ${ARCH} self-contained single binary)
 ====================================================================
-This single executable embeds all 7 ncnn AI models directly in read-only memory
+This single executable embeds all 8 ncnn AI models directly in read-only memory
 (SCRFD_10G_KPS, SCRFD_2.5G_KPS, RetinaFace_mobile320, MediaPipe BlazePalm +
-21-pt Hand Landmarks, EmotiEffLib enet_b0_8_best_vgaf, and mbf_va_mtl) plus
+21-pt Hand Landmarks, EmotiEffLib enet_b0_8_best_vgaf, mbf_va_mtl, and PP-HumanSeg) plus
 static ncnn (Vulkan GPU + CPU fallback), static libturbojpeg, and built-in
 pthread OpenMP. Copy ./obs-smartcam anywhere (e.g. ~/.local/bin) and run.
 
@@ -371,7 +371,7 @@ Maintainer: worxbend <https://github.com/worxbend/obs-smartcam>
 Homepage: https://worxbend.github.io/obs-smartcam/
 Description: Headless Linux AI webcam studio for OBS Studio
  Single self-contained C++20 binary providing gimbal-smooth face auto-framing,
- Apple-style 60 FPS hand gesture reactions, animated 3D SVG emotion overlays,
+ animated hand gesture reactions and emotion overlays,
  and fluid organic masks over local OBS Browser Sources with Vulkan GPU and
  automatic CPU fallback.
 EOF

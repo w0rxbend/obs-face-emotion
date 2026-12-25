@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
@@ -21,6 +22,7 @@
 #include <poll.h>
 #include <string>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 
@@ -167,6 +169,56 @@ bool load_hand_models(const ofe::AppConfig& cfg, const ResolveModelsDir& resolve
     return true;
 }
 
+// Where scripts/fetch-rvm.sh puts the optional model.
+std::filesystem::path user_models_dir() {
+    namespace fs = std::filesystem;
+    const char* data = std::getenv("XDG_DATA_HOME");
+    if (data && data[0] == '/') return fs::path(data) / "obs-smartcam" / "models";
+    const char* home = std::getenv("HOME");
+    return home && home[0] == '/' ? fs::path(home) / ".local/share/obs-smartcam/models" : fs::path();
+}
+
+template <typename ResolveModelsDir>
+bool load_background_remover(const ofe::AppConfig& cfg, const ResolveModelsDir& resolve_models_dir,
+                             std::unique_ptr<ofe::BackgroundRemover>& out, std::string& err) {
+    namespace fs = std::filesystem;
+    auto remover = std::make_unique<ofe::BackgroundRemover>(cfg.background);
+    if (cfg.background.kind == ofe::BackgroundKind::Image) {
+        ofe::FrameRGB image;
+        if (!ofe::load_jpeg_file(cfg.background.image_path, image, err)) {
+            err = "--background: " + err;
+            return false;
+        }
+        remover->painter().set_image(std::move(image.data), image.width, image.height);
+    }
+
+    const auto files = [](const fs::path& dir, const char* name) {
+        return std::pair{(dir / (std::string(name) + ".ncnn.param")).string(), (dir / (std::string(name) + ".ncnn.bin")).string()};
+    };
+    const ofe::EmbeddedModelData* emb = cfg.models_dir.empty() ? ofe::find_embedded_model(ofe::kHumanSegModel) : nullptr;
+    if (emb) {
+        if (!remover->load_human_seg(*emb, cfg.use_vulkan, cfg.threads, err)) return false;
+    } else {
+        const auto [param, bin] = files(resolve_models_dir(), ofe::kHumanSegModel);
+        if (!remover->load_human_seg(param, bin, cfg.use_vulkan, cfg.threads, err)) return false;
+    }
+
+    bool found = false;
+    for (const fs::path& dir : {fs::path(cfg.models_dir), user_models_dir()}) {
+        if (dir.empty() || !ofe::model_pair_exists(dir, ofe::kRvmModel)) continue;
+        found = true;
+        const auto [param, bin] = files(dir, ofe::kRvmModel);
+        std::string rvm_err;
+        if (remover->load_rvm(param, bin, cfg.use_vulkan, cfg.threads, rvm_err)) break;
+        std::cerr << "Warning: " << rvm_err << "; using PP-HumanSeg\n";
+    }
+    if (!found) {
+        std::cout << "Tip: for cleaner edges in --remove-background, install Robust Video Matting (GPL-3.0) with scripts/fetch-rvm.sh\n";
+    }
+    out = std::move(remover);
+    return true;
+}
+
 bool load_models(const ofe::AppConfig& cfg, const char* argv0,
                  LoadedModels& models, std::string& err) {
     std::string cached_models_dir;
@@ -227,6 +279,17 @@ bool load_models(const ofe::AppConfig& cfg, const char* argv0,
     if (stop_requested()) {
         err = "Interrupted";
         return false;
+    }
+
+    if (cfg.remove_background && cfg.image_path.empty()) {
+        bool ok = false;
+        {
+            ScopedStopSignalMask sig_mask;
+            ok = load_background_remover(cfg, resolve_models_dir, models.background_remover, err);
+        }
+        if (!ok) {
+            return false;
+        }
     }
 
     if (!cfg.video_output_enabled() && !cfg.enable_emotion && !models.reactions_active) {

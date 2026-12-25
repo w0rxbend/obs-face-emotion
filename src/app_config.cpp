@@ -232,6 +232,7 @@ public:
         : argc_(argc), argv_(argv), err_(err) {}
 
     bool has_next() const { return index_ < argc_; }
+    std::string& error() { return err_; }
 
     bool next_flag(std::string& flag) {
         if (argv_[index_] == nullptr) {
@@ -339,6 +340,10 @@ bool parse_module_flag(const std::string& flag, AppConfig& cfg) {
         cfg.enhance = true;
     } else if (flag == "--no-enhance") {
         cfg.enhance = false;
+    } else if (flag == "--remove-background") {
+        cfg.remove_background = true;
+    } else if (flag == "--no-remove-background") {
+        cfg.remove_background = false;
     } else if (flag == "--auto-frame") {
         cfg.framing.enabled = true;
     } else if (flag == "--no-auto-frame") {
@@ -470,6 +475,14 @@ FlagParseStatus parse_framing_flag(const std::string& flag, CliArgCursor& cursor
         cfg.enhance = true;
         return from_parse_ok(cursor.parse_float(flag, cfg.sharpness));
     }
+    if (flag == "--background") {
+        std::string text;
+        if (!cursor.need_non_empty_val(flag, text) || !parse_background(text, cfg.background, cursor.error())) {
+            return FlagParseStatus::Error;
+        }
+        cfg.remove_background = true;
+        return FlagParseStatus::Matched;
+    }
     if (flag == "--jpeg-quality") {
         return from_parse_ok(cursor.parse_int(flag, cfg.jpeg_quality));
     }
@@ -539,7 +552,7 @@ void print_cli_help(const char* argv0) {
               << "Modules (all enabled by default and run simultaneously on one camera):\n"
               << "      --emotion / --no-emotion     Enable or disable emotion recognition & /emotion overlay\n"
               << "      --camera  / --no-camera      Enable or disable /camera & /video auto-framed camera stream\n"
-              << "      --reactions / --no-reactions Enable or disable Apple-style hand gesture /reactions overlay\n"
+              << "      --reactions / --no-reactions Enable or disable hand gesture /reactions overlay\n"
               << "      --auto-frame / --no-auto-frame\n"
               << "                                   Enable or disable dynamic face-tracking crop/zoom on /camera\n"
               << "      --virtual-cam / --no-virtual-cam\n"
@@ -569,6 +582,8 @@ void print_cli_help(const char* argv0) {
               << "      --enhance / --no-enhance  Sharper picture: capture at 1080p, output up to 720p (--width/--height and\n"
               << "                                --frame-size override this) and sharpen on the GPU (default: off)\n"
               << "      --sharpness <0..1>        Sharpening strength (default: 0.5; implies --enhance)\n"
+              << "      --remove-background       Show only you, on a green background (for OBS's Chroma Key filter)\n"
+              << "      --background <what>       green, blur, #rrggbb or a JPEG file (implies --remove-background)\n"
               << "      --frame-size <WxH>        Output stream resolution, e.g. 1280x720 or 720x720 (default: auto)\n"
               << "      --frame-fill <0.12..0.85> Desired face height ratio in frame (default: 0.34)\n"
               << "      --frame-headroom <0.18..0.65> Vertical face anchor from top (default: 0.42)\n"
@@ -685,6 +700,10 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
     }
     if (cfg.virtual_cam && cfg.virtual_cam_emotion && !cfg.enable_emotion) {
         err = "--virtual-cam-emotion needs the emotion module (remove --no-emotion)";
+        return false;
+    }
+    if (cfg.remove_background && !cfg.video_output_enabled()) {
+        err = "--remove-background needs video output (remove --no-camera or add --virtual-cam)";
         return false;
     }
     if (!(cfg.sharpness >= 0.0f && cfg.sharpness <= 1.0f)) { // also rejects NaN

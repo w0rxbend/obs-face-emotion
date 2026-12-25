@@ -157,10 +157,13 @@ set(SMARTCAM_TSAN_LINK_FLAGS
 add_library(obs_smartcam_core STATIC
     src/app_config.cpp
     src/features/auto_framer.cpp
+    src/features/background.cpp
     src/features/emotion_trigger.cpp
     src/features/gesture_reactions.cpp
     src/features/sharpen.cpp
-    src/overlay/canvas.cpp
+    src/overlay/flat_art.cpp
+    src/overlay/flat_face.cpp
+    src/overlay/flat_reaction.cpp
     src/overlay/overlay_renderer.cpp
     src/server/http_protocol.cpp
     src/server/mjpeg_channel.cpp
@@ -170,7 +173,6 @@ add_library(obs_smartcam_core STATIC
     src/server/svg_file_writer.cpp
 )
 target_include_directories(obs_smartcam_core PUBLIC src)
-target_include_directories(obs_smartcam_core SYSTEM PRIVATE third_party/nanosvg)
 target_link_libraries(obs_smartcam_core PUBLIC Threads::Threads)
 target_compile_options(obs_smartcam_core PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
@@ -187,6 +189,7 @@ add_library(obs_smartcam_vision STATIC
     src/vision/face_detector.cpp
     src/vision/hand_detector.cpp
     src/vision/emotion.cpp
+    src/vision/background_remover.cpp
     src/vision/frame_sharpener.cpp
 )
 target_include_directories(obs_smartcam_vision PUBLIC src)
@@ -340,7 +343,7 @@ smartcam_add_test(app_config_test
     LABELS core cli tsan_safe
 )
 smartcam_add_test(vision_test
-    LIBS obs_smartcam_vision
+    LIBS obs_smartcam_capture obs_smartcam_vision
     DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
     LABELS vision
 )
