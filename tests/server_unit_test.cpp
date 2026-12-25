@@ -1681,6 +1681,8 @@ void test_sse_channel_unit() {
             if (n > 0) {
                 stream.append(buf, static_cast<size_t>(n));
             } else {
+                // Like the server loop: resends a delta that met a full socket buffer in attach().
+                ch.prune_disconnected();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }
