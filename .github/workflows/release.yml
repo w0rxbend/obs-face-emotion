@@ -379,6 +379,11 @@ jobs:
           - Animated 3D SVG emotions: \`http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1\`
           - Fluid, flame & fireball masks / hollow fire rings: \`http://127.0.0.1:8787/mask?style=fireball&mode=ring&mirror=1\`
 
+          Use it as a normal webcam in Zoom, Meet or Discord with \`--virtual-cam\` (needs v4l2loopback; add \`--virtual-cam-reactions --virtual-cam-emotion\` for effects). See [setup](https://github.com/${GITHUB_REPOSITORY}#-virtual-camera).
+
+          ### ⚖️ Model Licenses
+          The embedded SCRFD face models are for **non-commercial research only**. See [THIRD_PARTY_NOTICES.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/THIRD_PARTY_NOTICES.md).
+
           ### 🔐 Verify Integrity & Provenance
           \`\`\`bash
           sha256sum -c SHA256SUMS.txt --ignore-missing
