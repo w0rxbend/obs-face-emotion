@@ -36,7 +36,34 @@ constexpr std::string_view kPageSecurityHeaders =
     "X-Frame-Options: SAMEORIGIN\r\n"
     "Referrer-Policy: no-referrer\r\n";
 constexpr std::string_view kSvgSecurityHeaders =
-    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n";
+    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n"
+    "X-Frame-Options: SAMEORIGIN\r\n"
+    "Referrer-Policy: no-referrer\r\n";
+
+bool is_ipv4_loopback(in_addr addr) {
+    return (ntohl(addr.s_addr) & 0xFF000000u) == 0x7F000000u;
+}
+
+bool probe_ipv4_bindable(in_addr addr, const ServerConfig& cfg, std::string& err) {
+    ScopedFd probe_sock(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (!probe_sock.valid()) {
+        const int err_no = errno;
+        err = "socket() failed: " + std::generic_category().message(err_no);
+        return false;
+    }
+    sockaddr_in probe_addr{};
+    probe_addr.sin_family = AF_INET;
+    probe_addr.sin_addr = addr;
+    probe_addr.sin_port = 0;
+    if (::bind(probe_sock.get(), reinterpret_cast<sockaddr*>(&probe_addr), sizeof(probe_addr)) != 0) {
+        const int err_no = errno;
+        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " +
+              std::generic_category().message(err_no);
+        return false;
+    }
+    return true;
+}
 
 void append_cors_origin_header(std::string& hdr, std::string_view origin) {
     if (is_loopback_origin(origin)) {
@@ -72,10 +99,23 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
         return false;
     }
 
-    const bool same_running_endpoint =
-        (listen_fd_ >= 0 || running_.load(std::memory_order_acquire)) &&
-        cfg.host == cfg_.host && cfg.port == cfg_.port;
-    if (same_running_endpoint) {
+    const bool was_running = (listen_fd_ >= 0 || running_.load(std::memory_order_acquire));
+    in_addr running_addr{};
+    const bool has_running_addr =
+        was_running && (::inet_pton(AF_INET, cfg_.host.c_str(), &running_addr) == 1);
+    const bool overlapping_running_endpoint =
+        has_running_addr && cfg.port == cfg_.port &&
+        (addr.sin_addr.s_addr == running_addr.s_addr ||
+         addr.sin_addr.s_addr == htonl(INADDR_ANY) ||
+         running_addr.s_addr == htonl(INADDR_ANY));
+    if (overlapping_running_endpoint) {
+        // Probe unassignable non-loopback targets before tearing down a live 0.0.0.0 listener.
+        if (running_addr.s_addr == htonl(INADDR_ANY) &&
+            addr.sin_addr.s_addr != htonl(INADDR_ANY) &&
+            !is_ipv4_loopback(addr.sin_addr) &&
+            !probe_ipv4_bindable(addr.sin_addr, cfg, err)) {
+            return false;
+        }
         stop();
     }
 
@@ -102,7 +142,7 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
         return false;
     }
 
-    if (!same_running_endpoint) {
+    if (!overlapping_running_endpoint) {
         stop();
     }
 
@@ -577,7 +617,7 @@ ObsServer::RouteOutcome ObsServer::handle_video_route(int fd, const HttpRequestC
         send_method_not_allowed(fd, "GET", req.cors_origin, req.is_head, kCorpSameSite);
         return RouteOutcome::Responded;
     }
-    if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
+    if (!req.origin_allowed) {
         send_cross_origin_forbidden(fd, kCorpSameSite, false);
         return RouteOutcome::Responded;
     }
@@ -615,7 +655,7 @@ ObsServer::RouteOutcome ObsServer::handle_snapshot_route(int fd, const HttpReque
         send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head, kCorpSameSite);
         return RouteOutcome::Responded;
     }
-    if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
+    if (!req.origin_allowed) {
         send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
         return RouteOutcome::Responded;
     }
@@ -659,7 +699,7 @@ ObsServer::RouteOutcome ObsServer::handle_sse_route(int fd, const HttpRequestCon
         send_method_not_allowed(fd, "GET", req.cors_origin, req.is_head, kCorpSameSite);
         return RouteOutcome::Responded;
     }
-    if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
+    if (!req.origin_allowed) {
         send_cross_origin_forbidden(fd, kCorpSameSite, false);
         return RouteOutcome::Responded;
     }
@@ -671,37 +711,47 @@ ObsServer::RouteOutcome ObsServer::handle_sse_route(int fd, const HttpRequestCon
 ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestContext& req) {
     const std::string_view target = req.line.target;
 
-    auto respond_json_read = [&](std::string_view body, std::string_view extra_headers = {},
-                                 bool require_allowed_origin = false) -> RouteOutcome {
+    if (target == "/health" || target == "/api/status") {
         if (!req.is_get && !req.is_head) {
-            send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head, extra_headers);
+            send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head);
             return RouteOutcome::Responded;
         }
-        if (require_allowed_origin &&
-            !is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-            send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
-            return RouteOutcome::Responded;
-        }
+        const std::string body = status_json();
         send_http_response(fd, {.status = "200 OK",
                                 .content_type = "application/json",
                                 .body = body,
                                 .origin = req.cors_origin,
-                                .extra_headers = extra_headers,
+                                .head_only = req.is_head});
+        return RouteOutcome::Responded;
+    }
+
+    auto respond_sse_state = [&](const SseChannel& channel) -> RouteOutcome {
+        if (!req.is_get && !req.is_head) {
+            send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head, kCorpSameSite);
+            return RouteOutcome::Responded;
+        }
+        if (!req.origin_allowed) {
+            send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
+            return RouteOutcome::Responded;
+        }
+        const std::string body = channel.snapshot();
+        send_http_response(fd, {.status = "200 OK",
+                                .content_type = "application/json",
+                                .body = body,
+                                .origin = req.cors_origin,
+                                .extra_headers = kCorpSameSite,
                                 .head_only = req.is_head});
         return RouteOutcome::Responded;
     };
 
-    if (target == "/health" || target == "/api/status") {
-        return respond_json_read(status_json(), {}, false);
-    }
     if (target == "/api/framing/state") {
-        return respond_json_read(framing_sse_.snapshot(), kCorpSameSite, true);
+        return respond_sse_state(framing_sse_);
     }
     if (target == "/api/reactions/state") {
-        return respond_json_read(reaction_sse_.snapshot(), kCorpSameSite, true);
+        return respond_sse_state(reaction_sse_);
     }
     if (target == "/api/emotion/state" || target == "/api/state") {
-        return respond_json_read(emotion_sse_.snapshot(), kCorpSameSite, true);
+        return respond_sse_state(emotion_sse_);
     }
 
     if (target == "/api/framing/events") {
@@ -714,15 +764,14 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
         return handle_sse_route(fd, req, emotion_sse_);
     }
 
-    auto respond_post_flag = [&](bool feature_enabled, std::string_view disabled_body,
-                                 std::atomic<bool>& flag, std::string_view ok_body) -> RouteOutcome {
+    auto guard_post_feature = [&](bool feature_enabled, std::string_view disabled_body) -> bool {
         if (!req.is_post) {
             send_method_not_allowed(fd, "POST", req.cors_origin, req.is_head, kCorpSameSite);
-            return RouteOutcome::Responded;
+            return false;
         }
-        if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
+        if (!req.origin_allowed) {
             send_cross_origin_forbidden(fd, kCorpSameSite, false);
-            return RouteOutcome::Responded;
+            return false;
         }
         if (!feature_enabled) {
             send_http_response(fd, {.status = "409 Conflict",
@@ -730,6 +779,14 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
                                     .body = disabled_body,
                                     .origin = req.cors_origin,
                                     .extra_headers = kCorpSameSite});
+            return false;
+        }
+        return true;
+    };
+
+    auto respond_post_flag = [&](bool feature_enabled, std::string_view disabled_body,
+                                 std::atomic<bool>& flag, std::string_view ok_body) -> RouteOutcome {
+        if (!guard_post_feature(feature_enabled, disabled_body)) {
             return RouteOutcome::Responded;
         }
         flag.store(true);
@@ -760,20 +817,8 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
                                  R"({"ok":true,"action":"reset"})");
     }
     if (target == "/api/reactions/trigger") {
-        if (!req.is_post) {
-            send_method_not_allowed(fd, "POST", req.cors_origin, req.is_head, kCorpSameSite);
-            return RouteOutcome::Responded;
-        }
-        if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-            send_cross_origin_forbidden(fd, kCorpSameSite, false);
-            return RouteOutcome::Responded;
-        }
-        if (!cfg_.reactions_enabled) {
-            send_http_response(fd, {.status = "409 Conflict",
-                                    .content_type = "application/json",
-                                    .body = R"({"ok":false,"error":"reactions_disabled"})",
-                                    .origin = req.cors_origin,
-                                    .extra_headers = kCorpSameSite});
+        if (!guard_post_feature(cfg_.reactions_enabled,
+                                R"({"ok":false,"error":"reactions_disabled"})")) {
             return RouteOutcome::Responded;
         }
         const auto name_param = find_query_param(req.line.query, "name");
@@ -865,14 +910,14 @@ void ObsServer::handle_client(int client_fd) {
         return;
     }
 
-    req.host = extract_host_header(header_block);
-    req.origin = extract_origin_header(header_block);
-    req.sec_fetch_site = extract_sec_fetch_site(header_block);
+    const HostHeader host = extract_host_header(header_block);
+    const OriginHeader origin = extract_origin_header(header_block);
+    const std::string_view sec_fetch_site = extract_sec_fetch_site(header_block);
     req.is_get = (req.line.method == "GET");
     req.is_head = (req.line.method == "HEAD");
     req.is_post = (req.line.method == "POST");
 
-    if (req.host.duplicate || (!req.host.present && req.line.version == "HTTP/1.1")) {
+    if (host.duplicate || (!host.present && req.line.version == "HTTP/1.1")) {
         send_http_response(fd.get(), {.status = "400 Bad Request",
                                       .content_type = "text/plain",
                                       .body = "Bad Request",
@@ -880,7 +925,7 @@ void ObsServer::handle_client(int client_fd) {
                                       .head_only = req.is_head});
         return;
     }
-    if (req.host.present && !is_allowed_host(req.host.value, cfg_.host, cfg_.port)) {
+    if (host.present && !is_allowed_host(host.value, cfg_.host, cfg_.port)) {
         send_http_response(fd.get(), {.status = "403 Forbidden",
                                       .content_type = "text/plain",
                                       .body = "Forbidden",
@@ -889,10 +934,8 @@ void ObsServer::handle_client(int client_fd) {
         return;
     }
 
-    req.cors_origin =
-        is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)
-            ? req.origin.value
-            : std::string_view{};
+    req.origin_allowed = is_allowed_origin_for_request(origin, sec_fetch_site, host.value, cfg_);
+    req.cors_origin = req.origin_allowed ? origin.value : std::string_view{};
 
     if (req.line.method == "OPTIONS") {
         send_options_response(fd.get(), req.cors_origin);

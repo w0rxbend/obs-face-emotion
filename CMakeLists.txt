@@ -22,6 +22,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include(CheckCXXCompilerFlag)
 include(CheckPIESupported)
 check_pie_supported()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -122,7 +123,16 @@ set(SMARTCAM_SAN_COMPILE_FLAGS
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>"
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>"
     "$<$<COMPILE_LANGUAGE:CXX>:-g1>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-D_GLIBCXX_ASSERTIONS>"
 )
+if(SMARTCAM_SANITIZERS)
+    check_cxx_compiler_flag("-fsanitize=float-divide-by-zero" SMARTCAM_HAS_FLOAT_DIV_ZERO_SAN)
+    if(SMARTCAM_HAS_FLOAT_DIV_ZERO_SAN)
+        list(APPEND SMARTCAM_SAN_COMPILE_FLAGS
+            "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=float-divide-by-zero>"
+        )
+    endif()
+endif()
 
 set(SMARTCAM_SAN_LINK_FLAGS
     -fsanitize=address,undefined
@@ -133,6 +143,7 @@ set(SMARTCAM_TSAN_COMPILE_FLAGS
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>"
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>"
     "$<$<COMPILE_LANGUAGE:CXX>:-g1>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-D_GLIBCXX_ASSERTIONS>"
 )
 
 set(SMARTCAM_TSAN_LINK_FLAGS
@@ -217,6 +228,8 @@ if(SMARTCAM_SANITIZERS OR SMARTCAM_TSAN)
     target_link_options(obs-smartcam PRIVATE ${_active_san_link_flags})
 endif()
 
+add_custom_target(tsan_safe_tests)
+
 function(smartcam_add_test name)
     cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;DEFS;ARGS;DEPENDS;LABELS" ${ARGN})
     if(NOT ARG_SOURCES)
@@ -259,6 +272,9 @@ function(smartcam_add_test name)
     endif()
     if(ARG_LABELS)
         set_tests_properties(${name} PROPERTIES LABELS "${ARG_LABELS}")
+    endif()
+    if("tsan_safe" IN_LIST ARG_LABELS)
+        add_dependencies(tsan_safe_tests ${name})
     endif()
 endfunction()
 

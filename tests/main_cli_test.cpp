@@ -1,3 +1,4 @@
+#include "capture/capture_health.hpp"
 #include "capture/jpeg_encoder.hpp"
 #include "cli_runtime.hpp"
 #include "test_macros.hpp"
@@ -762,6 +763,154 @@ void test_runtime_seams_and_capture_loss() {
     }
 }
 
+void test_stall_retry_state_settlement() {
+    // Mirrors LiveSessionPipeline::handle_grab_failure() retry settlement thresholds (R04-01):
+    // settle stale emotion/reaction/framing state whenever a Retry grab failure crosses either
+    // the stall duration threshold (>= 350ms) or CaptureHealth::kLogErrorThreshold (4).
+    constexpr int64_t kGrabStallSettleMs = 350;
+
+    struct StallFixture {
+        ofe::CaptureHealth health{};
+        ofe::FrameMotionMeter motion{};
+        FakeEmotionTrigger emo_trigger{};
+        FakeCalibrator cal{};
+        ofe::EmotionState emo_state{};
+        FakeReactionTrigger react_trigger{};
+        ofe::FramingState last_framing{};
+        uint64_t framing_seq = 20;
+        bool framing_settled = false;
+        FakeControlPublisher pub{};
+        std::vector<uint8_t> dark = std::vector<uint8_t>(64 * 36 * 3, 20);
+        std::vector<uint8_t> bright = std::vector<uint8_t>(64 * 36 * 3, 230);
+
+        StallFixture() {
+            motion.update(dark.data(), 64, 36, 100);
+            const auto m = motion.update(bright.data(), 64, 36, 133);
+            CHECK(m.energy > 0.1f);
+
+            emo_trigger.hold_until_ms = 2000;
+            emo_trigger.st.enabled = true;
+            emo_trigger.st.visible = true;
+            emo_trigger.st.emotion_index = 4;
+            emo_trigger.st.emotion = "Happiness";
+            emo_trigger.st.emoji = "😄";
+            emo_trigger.st.confidence = 0.88f;
+            emo_trigger.st.face_box = {true, 0.5f, 0.5f, 0.2f, 0.3f};
+            emo_trigger.st.framed_box = {true, 0.5f, 0.5f, 0.3f, 0.4f};
+            emo_state = emo_trigger.st;
+
+            react_trigger.trigger_manual(ofe::ReactionKind::Fireworks, 1000); // expires at 4500
+
+            last_framing.camera_enabled = true;
+            last_framing.auto_frame = true;
+            last_framing.tracking = true;
+            last_framing.holding = false;
+            last_framing.x = 0.15f;
+            last_framing.y = 0.10f;
+            last_framing.w = 0.70f;
+            last_framing.h = 0.70f;
+            last_framing.zoom = 1.42f;
+            last_framing.motion_vx = 0.45f;
+            last_framing.motion_vy = -0.25f;
+            last_framing.motion_energy = 0.75f;
+            last_framing.face = {true, 0.5f, 0.5f, 0.2f, 0.3f};
+            last_framing.face_rel = {true, 0.5f, 0.5f, 0.3f, 0.4f};
+            last_framing.seq = framing_seq;
+        }
+
+        ofe::CaptureLossSettleResult on_grab_failure(int64_t now_ms, int64_t elapsed_ms) {
+            const auto dec = health.classify_grab_failure(now_ms, elapsed_ms, false);
+            CHECK(dec.action == ofe::GrabFailureAction::Retry);
+            if (elapsed_ms >= kGrabStallSettleMs ||
+                health.consecutive_errors() >= ofe::CaptureHealth::kLogErrorThreshold) {
+                ofe::CaptureLossContext<FakeEmotionTrigger, FakeCalibrator,
+                                        FakeReactionTrigger, FakeControlPublisher>
+                    ctx{
+                        .camera_enabled = true,
+                        .auto_frame_enabled = true,
+                        .emotion_enabled = true,
+                        .reactions_active = true,
+                        .frame_motion = motion,
+                        .emotion_trigger = emo_trigger,
+                        .calibrator = cal,
+                        .emotion_state = emo_state,
+                        .reaction_trigger = react_trigger,
+                        .last_framing_state = last_framing,
+                        .framing_seq = framing_seq,
+                        .framing_settled = framing_settled,
+                        .publisher = pub,
+                    };
+                return ofe::settle_capture_loss_state(ctx, now_ms);
+            }
+            return {};
+        }
+    };
+
+    // Case A: Crossing the stall duration threshold (>= 350ms) settles stale states on the very first retry
+    {
+        StallFixture fx;
+        // Sub-threshold failure (349ms, error #1 < 4) does NOT settle yet
+        const auto r_sub = fx.on_grab_failure(1500, 349);
+        CHECK(!r_sub.published_emotion && !r_sub.published_reaction && !r_sub.published_framing);
+        CHECK(fx.last_framing.tracking && fx.last_framing.motion_energy > 0.5f);
+        CHECK(fx.emo_state.face_box.valid && fx.emo_state.visible);
+
+        // Stall-duration failure (350ms, error #2 < 4) crosses stall threshold and settles immediately
+        const auto r_stall = fx.on_grab_failure(1850, 350);
+        CHECK(r_stall.published_emotion && !r_stall.published_reaction && r_stall.published_framing);
+        CHECK(fx.emo_state.visible && !fx.emo_state.face_box.valid && !fx.emo_state.framed_box.valid);
+        CHECK(!fx.last_framing.tracking && !fx.last_framing.holding);
+        CHECK(fx.last_framing.motion_vx == 0.0f && fx.last_framing.motion_vy == 0.0f &&
+              fx.last_framing.motion_energy == 0.0f);
+        CHECK(!fx.last_framing.face.valid && !fx.last_framing.face_rel.valid);
+        CHECK(fx.last_framing.seq == 21);
+        CHECK(fx.motion.update(fx.bright.data(), 64, 36, 1883).energy == 0.0f);
+
+        // Subsequent stall retries past emotion hold (2000) and reaction expiry (4500) settle both cleanly
+        const auto r_emo_exp = fx.on_grab_failure(2200, 350);
+        CHECK(r_emo_exp.published_emotion && !r_emo_exp.published_reaction && !r_emo_exp.published_framing);
+        CHECK(!fx.emo_state.visible && fx.emo_state.emotion_index == ofe::kNeutralEmotionIndex);
+
+        const auto r_react_exp = fx.on_grab_failure(4600, 500);
+        CHECK(!r_react_exp.published_emotion && r_react_exp.published_reaction && !r_react_exp.published_framing);
+        CHECK(!fx.pub.published_reactions.back().active);
+    }
+
+    // Case B: Crossing the consecutive-error threshold (4) with short failures (< 350ms) settles stale states
+    {
+        StallFixture fx;
+        // Errors 1..3 with short elapsed_ms (< 350ms) do NOT settle
+        for (int i = 1; i <= 3; ++i) {
+            const auto r = fx.on_grab_failure(1500 + i * 50, 20);
+            CHECK(!r.published_emotion && !r.published_reaction && !r.published_framing);
+            CHECK(fx.health.consecutive_errors() == i);
+        }
+        CHECK(fx.last_framing.tracking && fx.emo_state.face_box.valid);
+
+        // Error #4 (consecutive_errors == kLogErrorThreshold) with short elapsed_ms (20ms < 350ms) settles!
+        const auto r4 = fx.on_grab_failure(2100, 20); // also past emotion hold_until_ms (2000)
+        CHECK(fx.health.consecutive_errors() == ofe::CaptureHealth::kLogErrorThreshold);
+        CHECK(r4.published_emotion && !r4.published_reaction && r4.published_framing);
+        CHECK(!fx.emo_state.visible && fx.emo_state.emotion_index == ofe::kNeutralEmotionIndex);
+        CHECK(!fx.last_framing.tracking && fx.last_framing.motion_energy == 0.0f);
+        CHECK(fx.last_framing.seq == 21);
+
+        // Error #5 past reaction active_until (4500) expires stale reaction while still in Retry
+        const auto r5 = fx.on_grab_failure(4550, 20);
+        CHECK(!r5.published_emotion && r5.published_reaction && !r5.published_framing);
+        CHECK(!fx.pub.published_reactions.back().active);
+
+        // After recovery (record_success + new frame), a later stall settles again with monotonic seq
+        fx.health.record_success();
+        fx.framing_settled = false;
+        fx.last_framing.tracking = true;
+        fx.last_framing.motion_energy = 0.6f;
+        const auto r_rec = fx.on_grab_failure(5000, 400);
+        CHECK(r_rec.published_framing && !fx.last_framing.tracking && fx.last_framing.motion_energy == 0.0f);
+        CHECK(fx.last_framing.seq == 22);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -780,6 +929,7 @@ int main(int argc, char** argv) {
     test_device_selection_seam();
     test_find_models_dir_seam(tmp_dir, tag);
     test_runtime_seams_and_capture_loss();
+    test_stall_retry_state_settlement();
 
     // 1. Immediate CLI flags
     bool has_embedded_models = false;
@@ -962,6 +1112,51 @@ int main(int argc, char** argv) {
         CHECK(r_va.out.find(" A=") != std::string::npos);
         CHECK(r_va.out.find("| crop=(") != std::string::npos);
         CHECK(r_va.out.find("Hands detected:") == std::string::npos);
+
+        // Camera-only auto-frame formatting (no emotion classifier, no hands)
+        std::vector<std::string> cam_only_args = {
+            "--cpu",
+            "--no-emotion",
+            "--no-reactions",
+            "--image", test_jpg.string(),
+        };
+        if (!has_embedded_models) {
+            cam_only_args.push_back("--models-dir");
+            cam_only_args.push_back(SMARTCAM_MODELS_DIR);
+        }
+        const auto r_cam_only = run_binary(bin, cam_only_args);
+        CHECK(r_cam_only.exit_code == 0);
+        CHECK(r_cam_only.err.empty());
+        CHECK(r_cam_only.out.find("Face @ (") != std::string::npos);
+        CHECK(r_cam_only.out.find("| crop=(") != std::string::npos);
+        CHECK(r_cam_only.out.find("| det=") != std::string::npos);
+        CHECK(r_cam_only.out.find("emo=") == std::string::npos);
+        CHECK(r_cam_only.out.find("total=") == std::string::npos);
+        CHECK(r_cam_only.out.find("Hands detected:") == std::string::npos);
+
+        // Emotion-only formatting (--no-camera omits crop) + RetinaFace ROI path (is_scrfd_detector == false)
+        std::vector<std::string> emo_rf_args = {
+            "--cpu",
+            "--no-camera",
+            "--no-reactions",
+            "--face-model", "RetinaFace_mobile320",
+            "--image", test_jpg.string(),
+        };
+        if (!has_embedded_models) {
+            emo_rf_args.push_back("--models-dir");
+            emo_rf_args.push_back(SMARTCAM_MODELS_DIR);
+        }
+        const auto r_emo_rf = run_binary(bin, emo_rf_args);
+        CHECK(r_emo_rf.exit_code == 0);
+        CHECK(r_emo_rf.err.empty());
+        CHECK(r_emo_rf.out.find("RetinaFace_mobile320") != std::string::npos);
+        CHECK(r_emo_rf.out.find("Face @ (") != std::string::npos);
+        CHECK(r_emo_rf.out.find("%)") != std::string::npos);
+        CHECK(r_emo_rf.out.find("| crop=(") == std::string::npos);
+        CHECK(r_emo_rf.out.find("| det=") != std::string::npos);
+        CHECK(r_emo_rf.out.find("emo=") != std::string::npos);
+        CHECK(r_emo_rf.out.find("total=") != std::string::npos);
+        CHECK(r_emo_rf.out.find("Hands detected:") == std::string::npos);
     }
 
     // 7c. Subprocess SIGINT & SIGTERM clean exit-0 tests (R04-06)

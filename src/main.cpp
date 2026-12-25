@@ -120,6 +120,10 @@ ofe::InputWaitStatus wait_for_stdin_ready() {
         pfd.events = POLLIN;
         const int pr = ::poll(&pfd, 1, 100);
         if (pr > 0) {
+            if ((pfd.revents & POLLNVAL) != 0 ||
+                ((pfd.revents & POLLERR) != 0 && (pfd.revents & POLLIN) == 0)) {
+                return ofe::InputWaitStatus::Error;
+            }
             return ofe::InputWaitStatus::Ready;
         }
         if (pr < 0) {
@@ -462,112 +466,148 @@ void print_live_status(const ofe::AppConfig& cfg, const LiveStatus& st) {
     std::fflush(stdout);
 }
 
+bool is_scrfd_detector(const ofe::FaceDetector& detector) {
+    return detector.model_name() != "RetinaFace_mobile320";
+}
+
+struct SingleImageFaceReport {
+    const ofe::FaceBox& face;
+    const ofe::FramingResult& framing;
+    const ofe::EmotionPrediction* emotion = nullptr;
+    double det_ms = 0.0;
+    double emo_ms = 0.0;
+};
+
+void print_single_image_face_report(const ofe::AppConfig& cfg,
+                                    const SingleImageFaceReport& report) {
+    const auto& f = report.face;
+    std::cout << std::fixed << std::setprecision(2)
+              << "Face @ (" << static_cast<int>(f.x1) << " " << static_cast<int>(f.y1)
+              << " " << static_cast<int>(f.x2) << " " << static_cast<int>(f.y2)
+              << ") score=" << std::setprecision(4) << f.score;
+    if (report.emotion != nullptr) {
+        const int emo_idx = ofe::sanitize_emotion_index(report.emotion->top_index);
+        std::cout << " | " << ofe::kEmotionNames[emo_idx] << " "
+                  << ofe::kEmotionEmojis[emo_idx] << " (" << std::setprecision(1)
+                  << (report.emotion->top_confidence * 100.0f) << "%)";
+        if (report.emotion->has_va) {
+            std::cout << std::setprecision(2)
+                      << " V=" << report.emotion->valence << " A=" << report.emotion->arousal;
+        }
+    }
+
+    if (cfg.enable_camera) {
+        std::cout << std::setprecision(2)
+                  << " | crop=(" << static_cast<int>(report.framing.crop_px.x) << ","
+                  << static_cast<int>(report.framing.crop_px.y) << " "
+                  << static_cast<int>(report.framing.crop_px.w) << "x"
+                  << static_cast<int>(report.framing.crop_px.h) << " "
+                  << report.framing.state.zoom << "x)";
+    }
+
+    std::cout << std::setprecision(2) << " | det=" << report.det_ms << "ms";
+    if (report.emotion != nullptr) {
+        std::cout << " emo=" << report.emo_ms << "ms total=" << (report.det_ms + report.emo_ms) << "ms";
+    }
+    std::cout << "\n";
+}
+
+bool run_single_image_face_and_emotion(const ofe::AppConfig& cfg,
+                                       const ofe::FrameRGB& frame,
+                                       const LoadedModels& models) {
+    if (!models.detector) {
+        return true;
+    }
+    if (stop_requested()) {
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto faces = models.detector->detect_rgb(
+        frame.data.data(), frame.width, frame.height, cfg.face_conf);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (stop_requested()) {
+        return false;
+    }
+
+    ofe::AutoFrameConfig effective_framing = cfg.framing;
+    effective_framing.enabled = cfg.enable_camera && cfg.framing.enabled;
+    ofe::AutoFramer framer(effective_framing);
+    const auto framing = framer.update(faces, frame.width, frame.height, 0);
+
+    if (framing.tracked_face_index < 0 ||
+        static_cast<size_t>(framing.tracked_face_index) >= faces.size()) {
+        std::cout << "No face detected in " << cfg.image_path << "\n";
+        return true;
+    }
+
+    const auto& face = faces[static_cast<size_t>(framing.tracked_face_index)];
+    const double det_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    double emo_ms = 0.0;
+    ofe::EmotionPrediction pred{};
+    if (models.classifier) {
+        if (stop_requested()) {
+            return false;
+        }
+        int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+        ofe::compute_emotion_roi(
+            face, is_scrfd_detector(*models.detector), frame.width, frame.height, rx1, ry1, rx2, ry2);
+        const auto t_emo0 = std::chrono::steady_clock::now();
+        pred = models.classifier->predict_roi_rgb(
+            frame.data.data(), frame.width, frame.height, rx1, ry1, rx2, ry2);
+        const auto t_emo1 = std::chrono::steady_clock::now();
+        emo_ms = std::chrono::duration<double, std::milli>(t_emo1 - t_emo0).count();
+        if (stop_requested()) {
+            return false;
+        }
+    }
+
+    print_single_image_face_report(
+        cfg,
+        SingleImageFaceReport{face, framing, models.classifier ? &pred : nullptr, det_ms, emo_ms});
+    return true;
+}
+
+void run_single_image_hands(const ofe::AppConfig& cfg,
+                            const ofe::FrameRGB& frame,
+                            const LoadedModels& models) {
+    if (!models.hand_detector || stop_requested()) {
+        return;
+    }
+
+    const auto th0 = std::chrono::steady_clock::now();
+    const auto hands = models.hand_detector->detect_rgb(
+        frame.data.data(), frame.width, frame.height, cfg.hand_conf, 2);
+    const auto th1 = std::chrono::steady_clock::now();
+    if (stop_requested()) {
+        return;
+    }
+
+    const double hand_ms = std::chrono::duration<double, std::milli>(th1 - th0).count();
+    std::cout << std::fixed << std::setprecision(2)
+              << "Hands detected: " << hands.size()
+              << " | candidate=" << ofe::reaction_id_str(ofe::detect_reaction_candidate(hands))
+              << " | hand=" << hand_ms << "ms\n";
+    for (size_t i = 0; i < hands.size(); ++i) {
+        const auto& h = hands[i];
+        std::cout << "  hand[" << i << "] palm=" << h.palm_score
+                  << " score=" << h.landmark_score
+                  << " pose=" << ofe::hand_pose_name(ofe::classify_hand_pose(h))
+                  << " wrist=(" << h.points[0].x << "," << h.points[0].y << ")"
+                  << " thumb=(" << h.points[4].x << "," << h.points[4].y << ")"
+                  << " idx=(" << h.points[8].x << "," << h.points[8].y << ")"
+                  << " mid=(" << h.points[12].x << "," << h.points[12].y << ")"
+                  << " pnk=(" << h.points[20].x << "," << h.points[20].y << ")\n";
+    }
+}
+
 int run_single_image(const ofe::AppConfig& cfg,
                      const ofe::FrameRGB& frame,
                      const LoadedModels& models) {
-    if (models.detector) {
-        if (stop_requested()) {
-            return 0;
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto faces = models.detector->detect_rgb(
-            frame.data.data(), frame.width, frame.height, cfg.face_conf);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (stop_requested()) {
-            return 0;
-        }
-
-        ofe::AutoFrameConfig effective_framing = cfg.framing;
-        effective_framing.enabled = cfg.enable_camera && cfg.framing.enabled;
-        ofe::AutoFramer framer(effective_framing);
-        const auto framing = framer.update(faces, frame.width, frame.height, 0);
-
-        if (framing.tracked_face_index < 0 ||
-            static_cast<size_t>(framing.tracked_face_index) >= faces.size()) {
-            std::cout << "No face detected in " << cfg.image_path << "\n";
-        } else {
-            const auto& f = faces[static_cast<size_t>(framing.tracked_face_index)];
-            const double det_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-            double emo_ms = 0.0;
-            ofe::EmotionPrediction pred{};
-            if (models.classifier) {
-                if (stop_requested()) {
-                    return 0;
-                }
-                int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
-                const bool is_scrfd = (models.detector->model_name() != "RetinaFace_mobile320");
-                ofe::compute_emotion_roi(f, is_scrfd, frame.width, frame.height, rx1, ry1, rx2, ry2);
-                const auto t_emo0 = std::chrono::steady_clock::now();
-                pred = models.classifier->predict_roi_rgb(
-                    frame.data.data(), frame.width, frame.height, rx1, ry1, rx2, ry2);
-                const auto t_emo1 = std::chrono::steady_clock::now();
-                emo_ms = std::chrono::duration<double, std::milli>(t_emo1 - t_emo0).count();
-                if (stop_requested()) {
-                    return 0;
-                }
-            }
-
-            std::cout << std::fixed << std::setprecision(2)
-                      << "Face @ (" << static_cast<int>(f.x1) << " " << static_cast<int>(f.y1)
-                      << " " << static_cast<int>(f.x2) << " " << static_cast<int>(f.y2)
-                      << ") score=" << std::setprecision(4) << f.score;
-            if (models.classifier) {
-                const int emo_idx = ofe::sanitize_emotion_index(pred.top_index);
-                std::cout << " | " << ofe::kEmotionNames[emo_idx] << " "
-                          << ofe::kEmotionEmojis[emo_idx] << " (" << std::setprecision(1)
-                          << (pred.top_confidence * 100.0f) << "%)";
-                if (pred.has_va) {
-                    std::cout << std::setprecision(2) << " V=" << pred.valence << " A=" << pred.arousal;
-                }
-            }
-
-            if (cfg.enable_camera) {
-                std::cout << std::setprecision(2)
-                          << " | crop=(" << static_cast<int>(framing.crop_px.x) << ","
-                          << static_cast<int>(framing.crop_px.y) << " "
-                          << static_cast<int>(framing.crop_px.w) << "x"
-                          << static_cast<int>(framing.crop_px.h) << " "
-                          << framing.state.zoom << "x)";
-            }
-
-            std::cout << std::setprecision(2) << " | det=" << det_ms << "ms";
-            if (models.classifier) {
-                std::cout << " emo=" << emo_ms << "ms total=" << (det_ms + emo_ms) << "ms";
-            }
-            std::cout << "\n";
-        }
-    }
-
-    if (stop_requested()) {
+    if (!run_single_image_face_and_emotion(cfg, frame, models) || stop_requested()) {
         return 0;
     }
-
-    if (models.hand_detector) {
-        const auto th0 = std::chrono::steady_clock::now();
-        const auto hands = models.hand_detector->detect_rgb(
-            frame.data.data(), frame.width, frame.height, cfg.hand_conf, 2);
-        const auto th1 = std::chrono::steady_clock::now();
-        if (stop_requested()) {
-            return 0;
-        }
-        const double hand_ms = std::chrono::duration<double, std::milli>(th1 - th0).count();
-        std::cout << std::fixed << std::setprecision(2)
-                  << "Hands detected: " << hands.size()
-                  << " | candidate=" << ofe::reaction_id_str(ofe::detect_reaction_candidate(hands))
-                  << " | hand=" << hand_ms << "ms\n";
-        for (size_t i = 0; i < hands.size(); ++i) {
-            const auto& h = hands[i];
-            std::cout << "  hand[" << i << "] palm=" << h.palm_score
-                      << " score=" << h.landmark_score
-                      << " pose=" << ofe::hand_pose_name(ofe::classify_hand_pose(h))
-                      << " wrist=(" << h.points[0].x << "," << h.points[0].y << ")"
-                      << " thumb=(" << h.points[4].x << "," << h.points[4].y << ")"
-                      << " idx=(" << h.points[8].x << "," << h.points[8].y << ")"
-                      << " mid=(" << h.points[12].x << "," << h.points[12].y << ")"
-                      << " pnk=(" << h.points[20].x << "," << h.points[20].y << ")\n";
-        }
-    }
+    run_single_image_hands(cfg, frame, models);
     return 0;
 }
 
@@ -625,7 +665,7 @@ public:
           effective_framing_(deps.effective_framing),
           out_w_(deps.out_w),
           out_h_(deps.out_h),
-          is_scrfd_(deps.models.detector && (deps.models.detector->model_name() != "RetinaFace_mobile320")),
+          is_scrfd_(deps.models.detector && is_scrfd_detector(*deps.models.detector)),
           auto_framer_(deps.effective_framing),
           emotion_trigger_(deps.cfg.trigger),
           calibrator_(deps.cfg.calibrate_ms, deps.cfg.neutral_bias),
@@ -702,10 +742,22 @@ public:
                 break;
             }
         }
+        reset_emotion_on_shutdown();
         return exit_code_;
     }
 
 private:
+    void reset_emotion_on_shutdown() {
+        if (!cfg_.enable_emotion || (!emotion_state_.visible && !emotion_state_.calibrating)) {
+            return;
+        }
+        calibrator_.reset();
+        emotion_trigger_.clear_active();
+        emotion_state_ = emotion_trigger_.update_no_face(steady_now_ms());
+        emotion_state_.calibrating = false;
+        server_.publish_emotion(emotion_state_);
+    }
+
     uint64_t next_framing_seq(uint64_t candidate) {
         framing_seq_ = std::max(candidate, framing_seq_ + 1);
         return framing_seq_;
@@ -820,13 +872,19 @@ private:
             return CaptureAction::Stopped;
         }
 
+        constexpr int64_t kGrabStallSettleMs = 350;
+        const int64_t now_ms = steady_now_ms();
         const ofe::GrabFailureDecision decision = capture_health_.classify_grab_failure(
-            steady_now_ms(), failure.elapsed_ms, camera_.disconnected());
+            now_ms, failure.elapsed_ms, camera_.disconnected());
         if (decision.should_log) {
             std::cerr << "\nWarning: V4L2 capture error (" << failure.error << ")\n";
         }
         if (decision.action == ofe::GrabFailureAction::Reopen) {
             return attempt_camera_reopen();
+        }
+        if (failure.elapsed_ms >= kGrabStallSettleMs ||
+            capture_health_.consecutive_errors() >= ofe::CaptureHealth::kLogErrorThreshold) {
+            settle_capture_loss(now_ms);
         }
         if (decision.backoff_ms > 0 && !sleep_interruptible_ms(decision.backoff_ms)) {
             return CaptureAction::Stopped;

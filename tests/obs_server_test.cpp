@@ -579,13 +579,18 @@ int main() {
                 CHECK(op_resp.find("Cross-Origin-Resource-Policy:") == std::string::npos);
             }
 
+            const std::string expected_svg_csp =
+                "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n";
             for (const char* emo_name : kEmotionNames) {
                 const std::string svg_resp = http_request(port, "GET", std::string("/emoji/") + emo_name + ".svg");
                 CHECK(svg_resp.find("200 OK") != std::string::npos);
                 CHECK(svg_resp.find("Content-Type: image/svg+xml") != std::string::npos);
                 CHECK(svg_resp.find("X-Content-Type-Options: nosniff\r\n") != std::string::npos);
-                CHECK(svg_resp.find("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n") !=
-                      std::string::npos);
+                CHECK(svg_resp.find(expected_svg_csp) != std::string::npos);
+                CHECK(svg_resp.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
+                CHECK(svg_resp.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
+                CHECK(svg_resp.find("Cross-Origin-Resource-Policy:") == std::string::npos);
                 CHECK(svg_resp.find("<svg") != std::string::npos);
             }
             CHECK(http_request(port, "GET", "/emoji/UnknownMood.svg").find("<svg") != std::string::npos);
@@ -1163,6 +1168,12 @@ int main() {
         CHECK(react_html.find("canvas.width = Math.max(1, Math.floor(W * DPR));") != std::string::npos);
         CHECK(react_html.find("canvas.height = Math.max(1, Math.floor(H * DPR));") != std::string::npos);
         CHECK(react_html.find("retryDelayMs = 500;\n      resize();\n      connect();") != std::string::npos);
+        CHECK(react_html.find("{ nx: 0, ny: 0,") != std::string::npos);
+        CHECK(react_html.find("{ nx: 1, ny: 0.44,") != std::string::npos);
+        CHECK(react_html.find("b.ox = b.nx * W;") != std::string::npos);
+        CHECK(react_html.find("b.oy = b.ny * H;") != std::string::npos);
+        CHECK(react_html.find("em.nx === 0 ? 4 : em.nx * W - 4") != std::string::npos);
+        CHECK(react_html.find("em.ny === 0 ? 4 : em.ny * H") != std::string::npos);
 
         const std::string mask_html = http_request(port, "GET", "/mask");
         CHECK(mask_html.find("200 OK") != std::string::npos);
@@ -1203,6 +1214,10 @@ int main() {
         CHECK(mask_html.find("parseFloat(") == std::string::npos);
         CHECK(mask_html.find("const v = Number(s);") != std::string::npos);
         CHECK(mask_html.find("emoDelayMs = 500;\n      resize();\n      connectSse();") != std::string::npos);
+        CHECK(mask_html.find("const defaultPalette = style === \"fluid\" ? \"blue\" : \"fire\";") != std::string::npos);
+        CHECK(mask_html.find("(params.get(\"palette\") || \"\").trim().toLowerCase()") != std::string::npos);
+        CHECK(mask_html.find("if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = defaultPalette;") !=
+              std::string::npos);
 
         for (const char* cam_path : {"/camera", "/frame", "/cam"}) {
             const std::string cam_html = http_request(port, "GET", cam_path);
@@ -1245,6 +1260,18 @@ int main() {
             CHECK(cam_html.find("clamp(parseNum(blobRadiusParam, defaultRadius), 0.20, 0.49)") != std::string::npos);
             CHECK(cam_html.find("startStream(true);\n      sseHadError = false;") != std::string::npos);
             CHECK(cam_html.find("sseDelayMs = 500;\n      resizeFx();\n      startStream();") != std::string::npos);
+            CHECK(cam_html.find("const defaultPalette = shape === \"fluid\" ? \"blue\" : \"fire\";") !=
+                  std::string::npos);
+            CHECK(cam_html.find("(params.get(\"palette\") || \"\").trim().toLowerCase()") != std::string::npos);
+            CHECK(cam_html.find("if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = defaultPalette;") !=
+                  std::string::npos);
+            CHECK(cam_html.find("typeof st.zoom === \"number\" && Number.isFinite(st.zoom)") != std::string::npos);
+            CHECK(cam_html.find("st.motion && typeof st.motion.energy === \"number\" && Number.isFinite(st.motion.energy)") !=
+                  std::string::npos);
+            CHECK(cam_html.find("Number.isFinite(st.face.w)") != std::string::npos);
+            CHECK(cam_html.find("Number.isFinite(st.face.h)") != std::string::npos);
+            CHECK(cam_html.find("Number.isFinite(st.crop.x)") != std::string::npos);
+            CHECK(cam_html.find("Number.isFinite(st.crop.h)") != std::string::npos);
         }
 
         const std::string emo_html = http_request(port, "GET", "/emotion");
@@ -1283,6 +1310,12 @@ int main() {
         CHECK(emo_html.find("let pendingSvgEmotion = \"\";") != std::string::npos);
         CHECK(emo_html.find("if (pendingSvgEmotion === emo) return;") != std::string::npos);
         CHECK(emo_html.find("currentEmotion === emo && renderedEmotion !== emo && root") != std::string::npos);
+        CHECK(emo_html.find("typeof st.emotion === \"string\" && st.emotion ? st.emotion : \"Neutral\"") !=
+              std::string::npos);
+        CHECK(emo_html.find("EMOTION_SET.has(emo) ? UNICODE_EMOJI[emo] : \"\"") != std::string::npos);
+        CHECK(emo_html.find("typeof fallbackEmoji === \"string\" && fallbackEmoji") != std::string::npos);
+        CHECK(emo_html.find("typeof st.valence === \"number\" && Number.isFinite(st.valence)") != std::string::npos);
+        CHECK(emo_html.find("typeof st.arousal === \"number\" && Number.isFinite(st.arousal)") != std::string::npos);
 
         srv.stop();
     }
@@ -1985,8 +2018,12 @@ int main() {
             const std::string trav = http_request(port, "GET", "/emoji/../../../etc/passwd.svg");
             CHECK(trav.find("200 OK") != std::string::npos);
             CHECK(trav.find("Content-Type: image/svg+xml") != std::string::npos);
-            CHECK(trav.find("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n") !=
+            CHECK(trav.find("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+                            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n") !=
                   std::string::npos);
+            CHECK(trav.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
+            CHECK(trav.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
+            CHECK(trav.find("Cross-Origin-Resource-Policy:") == std::string::npos);
             CHECK(trav.find("root:") == std::string::npos);
             CHECK(trav.find("/bin/") == std::string::npos);
             const size_t trav_sep = trav.find("\r\n\r\n");
@@ -3370,6 +3407,312 @@ int main() {
                 ::close(slow_fd);
                 CHECK(resp.find("200 OK") != std::string::npos);
             }
+
+            srv.stop();
+        }
+    }
+
+    // 14. Batch B05 (Iteration 7) regressions:
+    //     (a) Live 127.0.0.1:P <-> 0.0.0.0:P wildcard rebind + ephemeral-probe EADDRNOTAVAIL preservation
+    //     (b) Socketpair SseChannel::attach() delta-delivery failure at cap 32 with zero healthy-slot eviction
+    //     (c) Socketpair SseChannel::prune_disconnected() evicting a stalled pending-buffer client after kMaxSseStalls
+    //     (d) 2000ms total-header slow-loris timeout closing incomplete header without blocking /health
+    //     (e) HTTP/1.0 missing-Host + non-loopback Origin on a 0.0.0.0 server returning 403 Forbidden
+    //     (f) Body-less HEAD 405 responses with Allow: POST and CORP across all 4 POST /api/* endpoints
+    {
+        // (a) Live 127.0.0.1:P <-> 0.0.0.0:P rebind + non-loopback EADDRNOTAVAIL probe preservation
+        {
+            ObsServer srv;
+            ServerConfig cfg;
+            cfg.host = "127.0.0.1";
+            cfg.emotion_enabled = true;
+            cfg.camera_enabled = true;
+            cfg.reactions_enabled = true;
+            const int port = start_test_server(srv, cfg, 20100);
+            CHECK(srv.base_url() == "http://127.0.0.1:" + std::to_string(port) + "/");
+            CHECK(http_request(port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            // Live rebind 127.0.0.1:P -> 0.0.0.0:P on the same port succeeds without EADDRINUSE
+            std::string err;
+            cfg.host = "0.0.0.0";
+            cfg.port = port;
+            CHECK(srv.start(cfg, err));
+            CHECK(srv.base_url() == "http://0.0.0.0:" + std::to_string(port) + "/");
+            CHECK(raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 192.168.1.50:" + std::to_string(port) +
+                                             "\r\nConnection: close\r\n\r\n")
+                      .find("200 OK") != std::string::npos);
+
+            // Rebinding live 0.0.0.0:P -> unassignable non-loopback IP fails on ephemeral port-0 probe
+            // without tearing down the running 0.0.0.0:P server
+            ServerConfig bad_ip_cfg = cfg;
+            bad_ip_cfg.host = "192.0.2.1";
+            err.clear();
+            CHECK(!srv.start(bad_ip_cfg, err));
+            CHECK(err.find("bind(192.0.2.1:" + std::to_string(port) + ") failed:") != std::string::npos);
+            CHECK(srv.base_url() == "http://0.0.0.0:" + std::to_string(port) + "/");
+            CHECK(raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 192.168.1.50:" + std::to_string(port) +
+                                             "\r\nConnection: close\r\n\r\n")
+                      .find("200 OK") != std::string::npos);
+
+            // Live rebind 0.0.0.0:P -> 127.0.0.1:P on the same port succeeds and restores loopback Host policy
+            cfg.host = "127.0.0.1";
+            err.clear();
+            CHECK(srv.start(cfg, err));
+            CHECK(srv.base_url() == "http://127.0.0.1:" + std::to_string(port) + "/");
+            CHECK(http_request(port, "GET", "/health").find("200 OK") != std::string::npos);
+            CHECK(raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 192.168.1.50:" + std::to_string(port) +
+                                             "\r\nConnection: close\r\n\r\n")
+                      .find("403 Forbidden") != std::string::npos);
+
+            srv.stop();
+        }
+
+        // (b) Socketpair SseChannel::attach() delta-delivery failure at cap 32 -> zero healthy-slot eviction
+        {
+            auto drain_nonblock = [](int fd) {
+                char buf[16384];
+                while (::recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
+                }
+            };
+
+            std::atomic<bool> running{true};
+            SseChannel ch;
+            ch.reset(R"({"init":0})");
+
+            std::vector<int> healthy_peers;
+            healthy_peers.reserve(32);
+            for (int i = 0; i < 32; ++i) {
+                int sp[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+                int large_buf = 512 * 1024;
+                ::setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &large_buf, sizeof(large_buf));
+                ::setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &large_buf, sizeof(large_buf));
+                timeval tv{1, 0};
+                ::setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                CHECK(ch.attach(sp[0], "", -1, running));
+                CHECK(recv_until_double_lf(sp[1]).find("\"init\":0") != std::string::npos);
+                healthy_peers.push_back(sp[1]);
+            }
+            CHECK(ch.client_count() == 32);
+
+            // Prepare a constrained 33rd socketpair so attach()'s initial send pauses mid-flight
+            int sp33[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp33) == 0);
+            int tiny_buf = 4096;
+            ::setsockopt(sp33[0], SOL_SOCKET, SO_SNDBUF, &tiny_buf, sizeof(tiny_buf));
+            ::setsockopt(sp33[1], SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+
+            // Publish a 24 KiB initial state (> tiny_buf, << healthy large_buf) and drain healthy peers
+            ch.publish(std::string(R"({"init":")") + std::string(24 * 1024, 'I') + "\"}");
+            CHECK(ch.client_count() == 32);
+            for (int pfd : healthy_peers) {
+                drain_nonblock(pfd);
+            }
+
+            std::atomic<bool> attach_ok{true};
+            std::thread attacher([&]() {
+                attach_ok.store(ch.attach(sp33[0], "", -1, running));
+            });
+
+            int avail = 0;
+            for (int i = 0; i < 100 && avail == 0; ++i) {
+                ::ioctl(sp33[1], FIONREAD, &avail);
+                if (avail == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            CHECK(avail > 0);
+            CHECK(ch.client_count() == 32);
+
+            // Mutate latest_json_ to a 200 KiB delta while attacher is paused mid-init; healthy peers absorb it cleanly
+            ch.publish(std::string(R"({"delta":")") + std::string(200 * 1024, 'D') + "\"}");
+            CHECK(ch.client_count() == 32);
+
+            // Raise sp33's SO_SNDBUF to 32 KiB (64 KiB kernel cap) and read one 4 KiB chunk to wake POLLOUT:
+            // remaining init finishes with >32 KiB free, so delta sends >0 bytes then hits EAGAIN with
+            // rem > 64 KiB (kMaxSsePendingBytes) -> deterministic delta-delivery failure before eviction.
+            int mid_buf = 32 * 1024;
+            ::setsockopt(sp33[0], SOL_SOCKET, SO_SNDBUF, &mid_buf, sizeof(mid_buf));
+            char wake_buf[4096];
+            CHECK(::recv(sp33[1], wake_buf, sizeof(wake_buf), 0) > 0);
+
+            attacher.join();
+            CHECK(!attach_ok.load());
+            ::close(sp33[0]);
+            ::close(sp33[1]);
+
+            // Zero healthy slots were evicted: all 32 receive the next broadcast
+            CHECK(ch.client_count() == 32);
+            for (int pfd : healthy_peers) {
+                drain_nonblock(pfd);
+            }
+            ch.publish(R"({"verify":"ALL_32_PRESERVED"})");
+            for (int pfd : healthy_peers) {
+                CHECK(recv_until_double_lf(pfd).find("\"verify\":\"ALL_32_PRESERVED\"") != std::string::npos);
+            }
+            ch.close_all();
+            for (int pfd : healthy_peers) {
+                ::close(pfd);
+            }
+        }
+
+        // (c) Socketpair SseChannel::prune_disconnected() evicting stalled pending-buffer client after kMaxSseStalls
+        {
+            int sp[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            int small_buf = 4096;
+            ::setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
+            ::setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+            int sndbuf = 4096;
+            socklen_t optlen = sizeof(sndbuf);
+            ::getsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, &optlen);
+            timeval tv{1, 0};
+            ::setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            std::atomic<bool> running{true};
+            SseChannel ch;
+            ch.reset(R"({"p":0})");
+            CHECK(ch.attach(sp[0], "", -1, running));
+            CHECK(ch.client_count() == 1);
+            CHECK(recv_until_double_lf(sp[1]).find("\"p\":0") != std::string::npos);
+
+            // Force a partial write into Client::pending (rem <= 64 KiB, stall_count == 1) without reading sp[1]
+            const size_t body_len = std::clamp<size_t>(static_cast<size_t>(sndbuf) + 4096, 8192, 48 * 1024);
+            size_t total_published = 0;
+            int avail = 0;
+            for (int i = 0; i < 8; ++i) {
+                const std::string msg =
+                    std::string(R"({"i":)") + std::to_string(i) + R"(,"d":")" + std::string(body_len, 'P') + "\"}";
+                total_published += msg.size() + 8;
+                ch.publish(msg);
+                CHECK(ch.client_count() == 1);
+                avail = 0;
+                ::ioctl(sp[1], FIONREAD, &avail);
+                if (static_cast<size_t>(avail) < total_published) {
+                    break;
+                }
+            }
+            CHECK(static_cast<size_t>(avail) < total_published);
+
+            // With stall_count already 1 from the initial EAGAIN, 14 prune ticks (stall_count 2..15) keep the client,
+            // and the 15th prune tick (stall_count == kMaxSseStalls == 16) evicts it.
+            for (int tick = 0; tick < 14; ++tick) {
+                ch.prune_disconnected();
+                CHECK(ch.client_count() == 1);
+            }
+            ch.prune_disconnected();
+            CHECK(ch.client_count() == 0);
+
+            char drain[4096];
+            ssize_t n = 0;
+            while ((n = ::recv(sp[1], drain, sizeof(drain), 0)) > 0) {
+            }
+            CHECK(n == 0);
+            ::close(sp[1]);
+        }
+
+        // (d) 2000ms total-header slow-loris timeout closing incomplete header without blocking /health
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            const int port = start_test_server(srv, scfg, 20140);
+
+            int slow_fd = connect_local(port, 4);
+            CHECK(slow_fd >= 0);
+            const auto t0 = std::chrono::steady_clock::now();
+            const char part1[] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: a";
+            CHECK(::send(slow_fd, part1, sizeof(part1) - 1, MSG_NOSIGNAL) ==
+                  static_cast<ssize_t>(sizeof(part1) - 1));
+
+            // /health responds immediately while slow_fd holds an incomplete header
+            {
+                const auto h0 = std::chrono::steady_clock::now();
+                CHECK(http_request(port, "GET", "/health").find("200 OK") != std::string::npos);
+                const auto h_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - h0)
+                                      .count();
+                CHECK(h_ms < 250);
+            }
+
+            // Sleep past the 500ms first-byte timeout and trickle 1 more byte without terminating \r\n\r\n
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            const char trickle = 'b';
+            CHECK(::send(slow_fd, &trickle, 1, MSG_NOSIGNAL) == 1);
+            CHECK(http_request(port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            // Server closes slow_fd cleanly at the 2000ms total-header deadline with zero response bytes
+            char buf[64];
+            const ssize_t n = ::recv(slow_fd, buf, sizeof(buf), 0);
+            const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count();
+            CHECK(n == 0);
+            CHECK(total_ms >= 1850 && total_ms < 3500);
+            ::close(slow_fd);
+
+            CHECK(http_request(port, "GET", "/health").find("200 OK") != std::string::npos);
+            srv.stop();
+        }
+
+        // (e) HTTP/1.0 missing-Host + non-loopback Origin on a 0.0.0.0 server returning 403 Forbidden
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.host = "0.0.0.0";
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 20180);
+
+            const std::string bad_origin = "Origin: http://192.168.1.50:" + std::to_string(port) + "\r\n";
+
+            const std::string post_resp = raw_http_request(
+                port, "POST /api/calibrate HTTP/1.0\r\n" + bad_origin + "\r\n");
+            CHECK(post_resp.find("403 Forbidden") != std::string::npos);
+            CHECK(post_resp.find(R"({"ok":false,"error":"cross_origin_forbidden"})") != std::string::npos);
+            CHECK(post_resp.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            CHECK(post_resp.find("Access-Control-Allow-Origin:") == std::string::npos);
+            CHECK(!srv.take_calibrate_request());
+
+            const std::string state_resp = raw_http_request(
+                port, "GET /api/emotion/state HTTP/1.0\r\n" + bad_origin + "\r\n");
+            CHECK(state_resp.find("403 Forbidden") != std::string::npos);
+            CHECK(state_resp.find(R"({"ok":false,"error":"cross_origin_forbidden"})") != std::string::npos);
+            CHECK(state_resp.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            CHECK(state_resp.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+            const std::string snap_resp = raw_http_request(
+                port, "GET /snapshot.jpg HTTP/1.0\r\nOrigin: http://evil.example\r\n\r\n");
+            CHECK(snap_resp.find("403 Forbidden") != std::string::npos);
+            CHECK(snap_resp.find(R"({"ok":false,"error":"cross_origin_forbidden"})") != std::string::npos);
+            CHECK(snap_resp.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            CHECK(snap_resp.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+            srv.stop();
+        }
+
+        // (f) Body-less HEAD 405 responses with Allow: POST and CORP across all 4 POST /api/* endpoints
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 20220);
+
+            for (const char* post_path : {"/api/calibrate", "/api/calibrate/reset",
+                                          "/api/framing/reset", "/api/reactions/trigger?name=hearts"}) {
+                const std::string h405 = http_request(port, "HEAD", post_path);
+                CHECK(h405.find("405 Method Not Allowed") != std::string::npos);
+                CHECK(h405.find("Allow: POST\r\n") != std::string::npos);
+                CHECK(h405.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                const size_t sep = h405.find("\r\n\r\n");
+                CHECK(sep != std::string::npos && sep + 4 == h405.size());
+            }
+            CHECK(!srv.take_calibrate_request());
+            CHECK(!srv.take_calibrate_reset_request());
+            CHECK(!srv.take_framing_reset_request());
+            CHECK(srv.take_manual_reaction_request() == ReactionKind::None);
 
             srv.stop();
         }

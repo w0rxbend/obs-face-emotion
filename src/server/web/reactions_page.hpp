@@ -1493,10 +1493,10 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
 
     // 4 synchronized emitter hubs: top-left, top-right, mid-left, mid-right
     const emitters = [
-      { ox: 0, oy: 0, baseAngles: [0.36, 0.56, 0.78, 1.00], dir: 1, color: "#00f5d4" },
-      { ox: W, oy: 0, baseAngles: [Math.PI - 0.36, Math.PI - 0.56, Math.PI - 0.78, Math.PI - 1.00], dir: -1, color: "#ff00d4" },
-      { ox: 0, oy: H * 0.44, baseAngles: [-0.30, -0.06, 0.18, 0.42], dir: 1, color: "#9d4edd" },
-      { ox: W, oy: H * 0.44, baseAngles: [Math.PI + 0.30, Math.PI + 0.06, Math.PI - 0.18, Math.PI - 0.42], dir: -1, color: "#ffd60a" }
+      { nx: 0, ny: 0, baseAngles: [0.36, 0.56, 0.78, 1.00], dir: 1, color: "#00f5d4" },
+      { nx: 1, ny: 0, baseAngles: [Math.PI - 0.36, Math.PI - 0.56, Math.PI - 0.78, Math.PI - 1.00], dir: -1, color: "#ff00d4" },
+      { nx: 0, ny: 0.44, baseAngles: [-0.30, -0.06, 0.18, 0.42], dir: 1, color: "#9d4edd" },
+      { nx: 1, ny: 0.44, baseAngles: [Math.PI + 0.30, Math.PI + 0.06, Math.PI - 0.18, Math.PI - 0.42], dir: -1, color: "#ffd60a" }
     ];
 
     const beams = [];
@@ -1505,8 +1505,10 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         const col = palette[(eIdx * 2 + bIdx) % palette.length];
         beams.push({
           eIdx,
-          ox: em.ox,
-          oy: em.oy,
+          nx: em.nx,
+          ny: em.ny,
+          ox: em.nx * W,
+          oy: em.ny * H,
           baseAngle: ba,
           sweepAmp: 0.24 + (bIdx % 2) * 0.14,
           sweepFreq: 1.85 + (eIdx % 2) * 0.35,
@@ -1553,6 +1555,8 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
 
         // Update & draw volumetric concert laser beams
         for (const b of beams) {
+          b.ox = b.nx * W;
+          b.oy = b.ny * H;
           const ang =
             b.baseAngle +
             b.dir * (
@@ -1626,8 +1630,8 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         for (let i = 0; i < emitters.length; i++) {
           const em = emitters[i];
           const flarePulse = (0.82 + 0.18 * Math.sin(this.age * 14 + i * 1.5)) * env;
-          const fx = em.ox === 0 ? 4 : W - 4;
-          const fy = em.oy === 0 ? 4 : em.oy;
+          const fx = em.nx === 0 ? 4 : em.nx * W - 4;
+          const fy = em.ny === 0 ? 4 : em.ny * H;
 
           drawGlow(ctx, em.color, fx, fy, 92 * flarePulse, 0.85 * flarePulse);
           drawStarGlint(ctx, fx, fy, 64 * flarePulse, 0.95 * flarePulse, this.age * 0.7 + i);

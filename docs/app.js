@@ -475,9 +475,10 @@
       baseH = sensorAspect / aspectOut;
     }
 
+    const targetCropW = baseW / desiredZoom;
     const targetCropH = baseH / desiredZoom;
-    const desiredCx = sim.faceX;
-    const desiredCy = sim.faceY + (0.5 - 0.42) * targetCropH;
+    const desiredCx = clampVal(sim.faceX, targetCropW * 0.5, 1 - targetCropW * 0.5);
+    const desiredCy = clampVal(sim.faceY + (0.5 - 0.42) * targetCropH, targetCropH * 0.5, 1 - targetCropH * 0.5);
 
     let dz = 0.045 * (baseW / sim.zoom);
     if (singleShot || reducedMotion) {
@@ -510,8 +511,18 @@
 
     const cropW = baseW / sim.zoom;
     const cropH = baseH / sim.zoom;
-    const cx = clampVal(sim.cx, cropW * 0.5, 1 - cropW * 0.5);
-    const cy = clampVal(sim.cy, cropH * 0.5, 1 - cropH * 0.5);
+    const clampedCx = clampVal(sim.cx, cropW * 0.5, 1 - cropW * 0.5);
+    if (clampedCx !== sim.cx) {
+      sim.cx = clampedCx;
+      sim.vx = 0;
+    }
+    const clampedCy = clampVal(sim.cy, cropH * 0.5, 1 - cropH * 0.5);
+    if (clampedCy !== sim.cy) {
+      sim.cy = clampedCy;
+      sim.vy = 0;
+    }
+    const cx = sim.cx;
+    const cy = sim.cy;
     const x0 = cx - cropW * 0.5;
     const y0 = cy - cropH * 0.5;
 
@@ -1063,7 +1074,8 @@
         const sd = ct * mp.sloshX + st * mp.sloshY;
         const qs = (sd * sd - 0.35 * (mp.sloshX * mp.sloshX + mp.sloshY * mp.sloshY)) * 0.24;
         const rip = act * 0.036 * Math.sin(8 * th - maskPhase * 6.8 + sd * 5);
-        r = r0 * (1 + 0.068 * (1 + act * 0.9) * d - sd * 0.14 + qs + rip);
+        const disp = (0.068 * (1 + act * 0.9) * d - sd * 0.14 + qs + rip) * maskIntensity;
+        r = r0 * Math.max(0.55, 1 + disp);
       } else if (maskStyle === "flame") {
         const wx = -mp.vx * 0.85, wy = -1.0 - mp.vy * 0.35;
         const wl = Math.hypot(wx, wy) || 1;

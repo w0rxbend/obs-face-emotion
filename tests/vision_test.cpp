@@ -239,6 +239,12 @@ int main() {
         CHECK(fd.detect_rgb(rgb.data(), 0, 64).empty());
         CHECK(fd.detect_rgb(rgb.data(), 64, 0).empty());
         CHECK(fd.detect_rgb(rgb.data(), -32, -32).empty());
+        const std::vector<uint8_t> unloaded_1x1(1 * 1 * 3, 128);
+        const std::vector<uint8_t> unloaded_8x64(8 * 64 * 3, 128);
+        const std::vector<uint8_t> unloaded_64x8(64 * 8 * 3, 128);
+        CHECK(fd.detect_rgb(unloaded_1x1.data(), 1, 1).empty());
+        CHECK(fd.detect_rgb(unloaded_8x64.data(), 8, 64).empty());
+        CHECK(fd.detect_rgb(unloaded_64x8.data(), 64, 8).empty());
 
         HandDetector hd;
         CHECK(!hd.is_loaded());
@@ -369,10 +375,24 @@ int main() {
         // conf_thres > 1.0f short-circuits immediately (matching HandDetector::detect_rgb)
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 1.01f, 0.4f).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 2.5f, 0.4f).empty());
-        std::vector<uint8_t> one_px_f(3, 128);
-        std::vector<uint8_t> two_px_f(2 * 2 * 3, 128);
-        (void)fd.detect_rgb(one_px_f.data(), 1, 1);
-        (void)fd.detect_rgb(two_px_f.data(), 2, 2);
+        // Sub-9px dimensions short-circuit before resize/inference (cannot pass >= 8.0f box filter)
+        std::vector<uint8_t> exact_1x1(1 * 1 * 3, 128);
+        std::vector<uint8_t> exact_8x64(8 * 64 * 3, 128);
+        std::vector<uint8_t> exact_64x8(64 * 8 * 3, 128);
+        CHECK(fd.detect_rgb(exact_1x1.data(), 1, 1).empty());
+        CHECK(fd.detect_rgb(exact_8x64.data(), 8, 64).empty());
+        CHECK(fd.detect_rgb(exact_64x8.data(), 64, 8).empty());
+        CHECK(fd.detect_rgb(exact_1x1.data(), 1, 1, 0.0f, 0.4f).empty());
+        CHECK(fd.detect_rgb(exact_8x64.data(), 8, 64, 0.0f, 0.4f).empty());
+        CHECK(fd.detect_rgb(exact_64x8.data(), 64, 8, 0.0f, 0.4f).empty());
+
+        std::vector<uint8_t> small_buf(64 * 9 * 3, 128);
+        CHECK(fd.detect_rgb(small_buf.data(), 2, 2, 0.0f, 0.4f).empty());
+        CHECK(fd.detect_rgb(small_buf.data(), 1, 64, 0.0f, 0.4f).empty());
+        CHECK(fd.detect_rgb(small_buf.data(), 64, 1, 0.0f, 0.4f).empty());
+        CHECK(fd.detect_rgb(small_buf.data(), 8, 8, 0.0f, 0.4f).empty());
+        // Exact 9x9 minimum valid dimension runs cleanly
+        (void)fd.detect_rgb(small_buf.data(), 9, 9, 0.0f, 0.4f);
         (void)fd.detect_rgb(rgb64.data(), 64, 64);
 
         // Bounded EmbeddedModelData overload (using non-NUL-terminated param copy)
@@ -411,7 +431,42 @@ int main() {
         CHECK(scrfd.is_loaded());
         CHECK(scrfd.detect_rgb(rgb64.data(), 64, 64, 1.01f, 0.4f).empty());
         CHECK(scrfd.detect_rgb(rgb64.data(), 64, 64, 2.5f, 0.4f).empty());
+        std::vector<uint8_t> scrfd_1x1(1 * 1 * 3, 128);
+        std::vector<uint8_t> scrfd_8x64(8 * 64 * 3, 128);
+        std::vector<uint8_t> scrfd_64x8(64 * 8 * 3, 128);
+        CHECK(scrfd.detect_rgb(scrfd_1x1.data(), 1, 1).empty());
+        CHECK(scrfd.detect_rgb(scrfd_8x64.data(), 8, 64).empty());
+        CHECK(scrfd.detect_rgb(scrfd_64x8.data(), 64, 8).empty());
+        CHECK(scrfd.detect_rgb(scrfd_1x1.data(), 1, 1, 0.0f, 0.4f).empty());
+        CHECK(scrfd.detect_rgb(scrfd_8x64.data(), 8, 64, 0.0f, 0.4f).empty());
+        CHECK(scrfd.detect_rgb(scrfd_64x8.data(), 64, 8, 0.0f, 0.4f).empty());
+
+        std::vector<uint8_t> scrfd_small(64 * 9 * 3, 128);
+        CHECK(scrfd.detect_rgb(scrfd_small.data(), 1, 64, 0.0f, 0.4f).empty());
+        CHECK(scrfd.detect_rgb(scrfd_small.data(), 64, 1, 0.0f, 0.4f).empty());
+        CHECK(scrfd.detect_rgb(scrfd_small.data(), 8, 8, 0.0f, 0.4f).empty());
+        (void)scrfd.detect_rgb(scrfd_small.data(), 9, 9, 0.0f, 0.4f);
         (void)scrfd.detect_rgb(rgb64.data(), 64, 64, 0.0f, 0.4f);
+    }
+
+    // FaceDetector SCRFD 10g: exact-sized 1x1, 8x64, and 64x8 inputs cleanly return empty (R02-01)
+    if (std::filesystem::exists(models_dir / "scrfd_10g_kps.ncnn.param") &&
+        std::filesystem::exists(models_dir / "scrfd_10g_kps.ncnn.bin")) {
+        FaceDetector scrfd10;
+        CHECK(scrfd10.load(FaceModelKind::Scrfd10gKps,
+                           (models_dir / "scrfd_10g_kps.ncnn.param").string(),
+                           (models_dir / "scrfd_10g_kps.ncnn.bin").string(),
+                           false, 2, err));
+        CHECK(scrfd10.is_loaded());
+        const std::vector<uint8_t> buf_1x1(1 * 1 * 3, 128);
+        const std::vector<uint8_t> buf_8x64(8 * 64 * 3, 128);
+        const std::vector<uint8_t> buf_64x8(64 * 8 * 3, 128);
+        CHECK(scrfd10.detect_rgb(buf_1x1.data(), 1, 1).empty());
+        CHECK(scrfd10.detect_rgb(buf_8x64.data(), 8, 64).empty());
+        CHECK(scrfd10.detect_rgb(buf_64x8.data(), 64, 8).empty());
+        CHECK(scrfd10.detect_rgb(buf_1x1.data(), 1, 1, 0.0f, 0.4f).empty());
+        CHECK(scrfd10.detect_rgb(buf_8x64.data(), 8, 64, 0.0f, 0.4f).empty());
+        CHECK(scrfd10.detect_rgb(buf_64x8.data(), 64, 8, 0.0f, 0.4f).empty());
     }
 
     // EmotionClassifier: real param + truncated bin rejected; real load + out-of-bounds & inverted ROIs

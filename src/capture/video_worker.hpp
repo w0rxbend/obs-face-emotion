@@ -49,40 +49,39 @@ public:
             out_h_ = 0;
             return false;
         }
-        server_ = server;
-        out_w_ = out_w;
-        out_h_ = out_h;
-        quality_ = jpeg_quality;
         {
             std::lock_guard<std::mutex> slk(submit_mu_);
+            std::lock_guard<std::mutex> lk(mu_);
+            server_ = server;
+            out_w_ = out_w;
+            out_h_ = out_h;
+            quality_ = jpeg_quality;
             staging_rgb_.clear();
             framed_rgb_.clear();
             encode_error_count_.store(0, std::memory_order_relaxed);
-            last_err_log_time_ = std::chrono::steady_clock::time_point{};
-            std::lock_guard<std::mutex> lk(mu_);
+            last_err_log_ns_.store(kErrLogUnsetNs, std::memory_order_relaxed);
             pending_rgb_.clear();
             pending_w_ = 0;
             pending_h_ = 0;
             pending_crop_ = CropRect{};
             has_pending_ = false;
-            running_.store(true, std::memory_order_release);
-        }
-        try {
-            worker_ = std::thread(&AsyncVideoWorker::loop, this);
-        } catch (...) {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
+            try {
+                worker_ = std::thread(&AsyncVideoWorker::loop, this);
+            } catch (...) {
                 running_.store(false, std::memory_order_release);
                 has_pending_ = false;
-                pending_rgb_.clear();
                 pending_w_ = 0;
                 pending_h_ = 0;
+                pending_crop_ = CropRect{};
+                std::vector<uint8_t>{}.swap(staging_rgb_);
+                std::vector<uint8_t>{}.swap(pending_rgb_);
+                std::vector<uint8_t>{}.swap(framed_rgb_);
+                server_ = nullptr;
+                out_w_ = 0;
+                out_h_ = 0;
+                return false;
             }
-            server_ = nullptr;
-            out_w_ = 0;
-            out_h_ = 0;
-            framed_rgb_.clear();
-            return false;
+            running_.store(true, std::memory_order_release);
         }
         return true;
     }
@@ -133,7 +132,12 @@ public:
         {
             std::lock_guard<std::mutex> slk(submit_mu_);
             if (!running_.load(std::memory_order_acquire)) return;
-            staging_rgb_.assign(rgb.data(), rgb.data() + required_bytes);
+            try {
+                staging_rgb_.assign(rgb.data(), rgb.data() + required_bytes);
+            } catch (const std::bad_alloc&) {
+                record_encode_error("out of memory while staging video frame");
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!running_.load(std::memory_order_relaxed)) return;
@@ -164,17 +168,32 @@ private:
 
     void record_encode_error(const char* detail) {
         const uint64_t errs = encode_error_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-        const auto now = std::chrono::steady_clock::now();
-        if (errs == 1 || (now - last_err_log_time_) >= std::chrono::seconds(5)) {
-            last_err_log_time_ = now;
-            std::fprintf(stderr, "AsyncVideoWorker: JPEG encode failed (#%llu): %s\n",
-                         static_cast<unsigned long long>(errs), detail);
+        const int64_t raw_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+        const int64_t now_ns = (raw_now_ns == kErrLogUnsetNs) ? (kErrLogUnsetNs + 1) : raw_now_ns;
+        int64_t prev_ns = last_err_log_ns_.load(std::memory_order_relaxed);
+        for (;;) {
+            const bool should_log =
+                (prev_ns == kErrLogUnsetNs) ||
+                (now_ns >= prev_ns &&
+                 static_cast<uint64_t>(now_ns) - static_cast<uint64_t>(prev_ns) >=
+                     static_cast<uint64_t>(kErrLogIntervalNs));
+            if (!should_log) {
+                return;
+            }
+            if (last_err_log_ns_.compare_exchange_strong(
+                    prev_ns, now_ns, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "AsyncVideoWorker: JPEG encode failed (#%llu): %s\n",
+                             static_cast<unsigned long long>(errs), detail);
+                return;
+            }
         }
     }
 
     void loop() {
         std::vector<uint8_t> work_rgb;
-        while (running_.load(std::memory_order_acquire)) {
+        for (;;) {
             int sw = 0, sh = 0;
             CropRect crop{};
             {
@@ -221,13 +240,17 @@ private:
         }
     }
 
+    static constexpr int64_t kErrLogUnsetNs = std::numeric_limits<int64_t>::min();
+    static constexpr int64_t kErrLogIntervalNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(5)).count();
+
     ObsServer* server_ = nullptr;
     int out_w_ = 0;
     int out_h_ = 0;
     int quality_ = 85;
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> encode_error_count_{0};
-    std::chrono::steady_clock::time_point last_err_log_time_{};
+    std::atomic<int64_t> last_err_log_ns_{kErrLogUnsetNs};
 
     // Strict lock order: submit_mu_ -> mu_ (worker_ never acquires submit_mu_).
     std::mutex submit_mu_;

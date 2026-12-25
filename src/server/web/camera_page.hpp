@@ -135,8 +135,9 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   const borderParam = params.get("border");
   const blobRadiusParam = params.get("blobRadius");
 
-  let paletteKey = (params.get("palette") || (shape === "fluid" ? "blue" : "fire")).toLowerCase();
-  if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = "fire";
+  const defaultPalette = shape === "fluid" ? "blue" : "fire";
+  let paletteKey = (params.get("palette") || "").trim().toLowerCase();
+  if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = defaultPalette;
 
   const PALETTES = {
     fire: {
@@ -740,7 +741,14 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     miniCtx.lineWidth = 1;
     miniCtx.strokeRect(0.5, 0.5, mw - 1, mh - 1);
 
-    if (st.face && st.face.valid) {
+    if (
+      st.face &&
+      st.face.valid &&
+      Number.isFinite(st.face.x) &&
+      Number.isFinite(st.face.y) &&
+      Number.isFinite(st.face.w) &&
+      Number.isFinite(st.face.h)
+    ) {
       const fx = mirrorMode ? (1.0 - st.face.x) : st.face.x;
       const bx = (fx - st.face.w * 0.5) * mw;
       const by = (st.face.y - st.face.h * 0.5) * mh;
@@ -749,7 +757,13 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       miniCtx.strokeRect(bx, by, st.face.w * mw, st.face.h * mh);
     }
 
-    if (st.crop) {
+    if (
+      st.crop &&
+      Number.isFinite(st.crop.x) &&
+      Number.isFinite(st.crop.y) &&
+      Number.isFinite(st.crop.w) &&
+      Number.isFinite(st.crop.h)
+    ) {
       const cx = mirrorMode ? (1.0 - (st.crop.x + st.crop.w)) : st.crop.x;
       const rx = cx * mw;
       const ry = st.crop.y * mh;
@@ -837,9 +851,14 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       return;
     }
     const modeTxt = !st.auto_frame ? "UNCROPPED" : (st.tracking ? "TRACKING" : (st.holding ? "HOLD" : "WIDE"));
-    const zoomTxt = (st.zoom || 1.0).toFixed(2) + "x";
+    const safeZoom = typeof st.zoom === "number" && Number.isFinite(st.zoom) ? st.zoom : 1.0;
+    const zoomTxt = safeZoom.toFixed(2) + "x";
     const resTxt = (cam.naturalWidth && cam.naturalHeight) ? `${cam.naturalWidth}x${cam.naturalHeight}` : "...";
-    const mTxt = st.motion ? ` | motion=${(st.motion.energy || 0).toFixed(2)}` : "";
+    const safeMotionEnergy =
+      st.motion && typeof st.motion.energy === "number" && Number.isFinite(st.motion.energy)
+        ? st.motion.energy
+        : 0;
+    const mTxt = st.motion ? ` | motion=${safeMotionEnergy.toFixed(2)}` : "";
     debugHud.textContent =
       `FRAME: ${modeTxt} | zoom=${zoomTxt} | out=${resTxt} | shape=${shape || "rect"}${mTxt}\n` +
       `keys: r recenter · m mirror · s shape · p palette`;

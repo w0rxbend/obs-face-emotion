@@ -156,7 +156,7 @@ void NeutralCalibrator::reset() {
 }
 
 bool NeutralCalibrator::feed_sample(const EmotionPrediction& pred, int64_t now_ms) {
-    if (!calibrating_) return false;
+    if (!calibrating_ || now_ms < start_ms_) return false;
     for (int i = 0; i < kNumEmotions; ++i) {
         if (!std::isfinite(pred.logits[i])) {
             return false;

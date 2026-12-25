@@ -412,15 +412,15 @@ bool ReactionTrigger::expire_active(int64_t now_ms) {
 
 ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
                                       int frame_w, int frame_h, int64_t now_ms) {
-    const std::array<HandPose, 2> first_poses = update_live_hand_feedback(hands, frame_w, frame_h, now_ms);
-
     if (has_last_ms_ && now_ms < last_ms_) {
-        // Out-of-order / backwards timestamp: never rewind pending_last_seen_ms_
-        // or wipe an active pending hold / mutate cooldown or release state.
+        // Out-of-order / backwards timestamp: never rewind timestamp_ms, bump seq,
+        // overwrite live hand feedback, or mutate pending/cooldown/release state.
         return state_;
     }
     has_last_ms_ = true;
     last_ms_ = now_ms;
+
+    const std::array<HandPose, 2> first_poses = update_live_hand_feedback(hands, frame_w, frame_h, now_ms);
 
     if (state_.active && now_ms >= active_until_ms_) {
         state_.active = false;

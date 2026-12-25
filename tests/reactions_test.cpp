@@ -1054,15 +1054,27 @@ int main() {
                 CHECK(mt.update({tu1}, 1280, 720, 1000).candidate_id == "thumbs_up");
                 auto mh = mt.update({tu1}, 1280, 720, 1400);
                 CHECK(mh.candidate_id == "thumbs_up" && mh.hold_progress > 0.6f);
+                CHECK(mh.hands_detected == 1 && mh.hand_poses.size() == 1 && mh.hand_poses[0] == "thumbs_up");
+                CHECK(mh.timestamp_ms == 1400);
 
-                // Out-of-order backwards frames (same gesture, different gesture, and empty hands)
-                // MUST NOT rewind pending_last_seen_ms_ or wipe pending_
-                auto mb_same = mt.update({tu1}, 1280, 720, 900);
-                CHECK(mb_same.candidate_id == "thumbs_up" && mb_same.hold_progress > 0.6f);
-                auto mb_diff = mt.update({pc1}, 1280, 720, 950);
-                CHECK(mb_diff.candidate_id == "thumbs_up" && mb_diff.hold_progress > 0.6f);
-                auto mb_none = mt.update({}, 1280, 720, 980);
-                CHECK(mb_none.candidate_id == "thumbs_up" && mb_none.hold_progress > 0.6f);
+                // Out-of-order backwards frames (same gesture, different gesture/position, 2-hand, and empty hands)
+                // MUST NOT rewind timestamp_ms, bump seq, overwrite live hand feedback,
+                // rewind pending_last_seen_ms_, or wipe pending_
+                auto check_backwards_preserved = [](const ReactionState& actual, const ReactionState& expected) {
+                    CHECK(actual.candidate_id == expected.candidate_id);
+                    CHECK(actual.hold_progress == expected.hold_progress);
+                    CHECK(actual.timestamp_ms == expected.timestamp_ms);
+                    CHECK(actual.seq == expected.seq);
+                    CHECK(actual.hands_detected == expected.hands_detected);
+                    CHECK(actual.hand_poses == expected.hand_poses);
+                    CHECK(actual.anchor_x == expected.anchor_x);
+                    CHECK(actual.anchor_y == expected.anchor_y);
+                };
+
+                check_backwards_preserved(mt.update({tu1}, 1280, 720, 900), mh);
+                check_backwards_preserved(mt.update({pc2}, 1280, 720, 950), mh);
+                check_backwards_preserved(mt.update({pc1, pc2}, 1280, 720, 960), mh);
+                check_backwards_preserved(mt.update({}, 1280, 720, 980), mh);
 
                 // Brief dropout at t=1550 (150ms after 1400 <= flicker_ms 200):
                 // would have wiped pending_ if pending_last_seen_ms_ had been rewound to 900!
@@ -1074,15 +1086,17 @@ int main() {
                 CHECK(mfire.active && mfire.reaction == ReactionKind::ThumbsUp && mfire.trigger_id == 1);
 
                 // Start release tracking at t=1700, inject backwards non-empty gesture at t=1200 ->
-                // MUST NOT clear release_tracking_ or mutate cooldown/active state
-                mt.update({}, 1280, 720, 1700);
-                auto mb_rel = mt.update({tu1}, 1280, 720, 1200);
+                // MUST NOT clear release_tracking_, overwrite live feedback, or mutate cooldown/active state
+                auto m_rel_start = mt.update({}, 1280, 720, 1700);
+                auto mb_rel = mt.update({pc2}, 1280, 720, 1200);
                 CHECK(mb_rel.active && mb_rel.trigger_id == 1);
+                check_backwards_preserved(mb_rel, m_rel_start);
                 // Release completes at t=2000 (1700 + 300ms) -> re-arms once cooldown (1620+2000=3620) passes
-                mt.update({}, 1280, 720, 2000);
-                // Backwards timestamp during cooldown must NOT bypass or shorten cooldown
-                auto mb_cd = mt.update({pc1}, 1280, 720, 500);
+                auto m_rel_done = mt.update({}, 1280, 720, 2000);
+                // Backwards timestamp during cooldown must NOT bypass cooldown or overwrite live feedback
+                auto mb_cd = mt.update({pc1, pc2}, 1280, 720, 500);
                 CHECK(mb_cd.hold_progress == 0.0f && mb_cd.trigger_id == 1);
+                check_backwards_preserved(mb_cd, m_rel_done);
                 // Still blocked during cooldown at t=3600
                 CHECK(mt.update({pc1}, 1280, 720, 3600).hold_progress == 0.0f);
                 // Starts holding immediately at t=3620 (proving release completed at t=2000 despite backwards t=1200)
@@ -1091,11 +1105,14 @@ int main() {
                 CHECK(mfire2.active && mfire2.reaction == ReactionKind::Balloons && mfire2.trigger_id == 2);
 
                 // Backwards 1-hand demotion during 2-hand flicker window must NOT wipe 2-hand pending hold
+                // or overwrite live hand feedback/timestamp/seq
                 ReactionTrigger mt2(mcfg);
                 CHECK(mt2.update({tu1, tu2}, 1280, 720, 5000).candidate_id == "fireworks");
-                CHECK(mt2.update({tu1, tu2}, 1280, 720, 5350).candidate_id == "fireworks");
+                auto m_two = mt2.update({tu1, tu2}, 1280, 720, 5350);
+                CHECK(m_two.candidate_id == "fireworks" && m_two.hands_detected == 2);
                 auto mb_dem = mt2.update({tu1}, 1280, 720, 4800);
-                CHECK(!mb_dem.active && mb_dem.candidate_id == "fireworks");
+                CHECK(!mb_dem.active);
+                check_backwards_preserved(mb_dem, m_two);
                 // Brief 1-hand flicker at t=5500 (150ms after 5350 <= flicker_ms=200) still preserves Fireworks
                 auto mf_flick = mt2.update({tu1}, 1280, 720, 5500);
                 CHECK(!mf_flick.active && mf_flick.candidate_id == "fireworks");
@@ -1179,6 +1196,190 @@ int main() {
         CHECK(!max_et.expire_active(std::numeric_limits<int64_t>::max() - 1));
         CHECK(max_et.expire_active(std::numeric_limits<int64_t>::max()));
         CHECK(!max_et.state().active);
+    }
+
+    // 11. B07 coverage expansion (R10-04 + R03-01):
+    //     direct unrelated mid-hold switching, 1-hand RockOn (None) + 2-hand Lasers flicker vs expiry,
+    //     update()-driven Lasers & Hearts firing, and full label/emoji/alias parity
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 600;
+        cfg.flicker_ms = 250;
+        cfg.cooldown_ms = 1500;
+        cfg.duration_ms = 1200;
+        cfg.release_ms = 250;
+
+        // (a) Direct mid-hold switching between unrelated gestures (ThumbsUp -> Balloons) restarts hold timer
+        {
+            ReactionTrigger sw(cfg);
+            auto s0 = sw.update({tu1}, 1280, 720, 1000);
+            CHECK(!s0.active && s0.candidate_id == "thumbs_up" && s0.hold_progress == 0.0f);
+            auto s1 = sw.update({tu1}, 1280, 720, 1400);
+            CHECK(!s1.active && s1.candidate_id == "thumbs_up" && s1.hold_progress > 0.6f);
+
+            // Switch directly to unrelated Peace (Balloons) -> resets hold_progress to 0.0f
+            auto s2 = sw.update({pc1}, 1280, 720, 1450);
+            CHECK(!s2.active && s2.candidate_id == "balloons" && s2.hold_progress == 0.0f);
+
+            // At t=1950 (950ms since ThumbsUp start, only 500ms since Balloons switch < 600ms) -> not fired
+            auto s3 = sw.update({pc1}, 1280, 720, 1950);
+            CHECK(!s3.active && s3.candidate_id == "balloons" && s3.trigger_id == 0);
+
+            // At t=2050 (600ms since switch at 1450) -> fires Balloons
+            auto s4 = sw.update({pc1}, 1280, 720, 2050);
+            CHECK(s4.active && s4.reaction == ReactionKind::Balloons && s4.trigger_id == 1);
+            CHECK(s4.reaction_id == "balloons" && s4.label == "Balloons" && s4.emoji == "🎈");
+        }
+
+        // (b) Single-hand RockOn (None) + 2-hand Lasers -> 1-hand RockOn flicker tolerance vs expiry
+        //     and update()-driven Lasers firing
+        {
+            CHECK(detect_reaction_candidate({rk1}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({rk2}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({rk1, rk2}) == ReactionKind::Lasers);
+
+            // Flicker tolerance: 1-hand RockOn dropout <= flicker_ms (250ms) preserves pending Lasers
+            // without firing prematurely on the 1-hand frame, then fires once 2 hands return
+            ReactionTrigger t_lasers(cfg);
+            auto l0 = t_lasers.update({rk1}, 1280, 720, 900);
+            CHECK(!l0.active && l0.candidate_id == "none" && l0.hands_detected == 1 &&
+                  l0.hand_poses.size() == 1 && l0.hand_poses[0] == "rock_on");
+
+            auto l1 = t_lasers.update({rk1, rk2}, 1280, 720, 1000);
+            CHECK(!l1.active && l1.candidate_id == "lasers" && l1.hold_progress == 0.0f);
+            auto l2 = t_lasers.update({rk1, rk2}, 1280, 720, 1450);
+            CHECK(!l2.active && l2.candidate_id == "lasers" && l2.hold_progress > 0.7f);
+
+            // Drop to 1-hand RockOn at t=1650 (200ms after 1450 <= 250ms, held=650ms >= 600ms):
+            // must preserve Lasers candidate without firing on a 1-hand None frame!
+            auto l_flick = t_lasers.update({rk1}, 1280, 720, 1650);
+            CHECK(!l_flick.active && l_flick.trigger_id == 0 && l_flick.candidate_id == "lasers");
+            CHECK(l_flick.hands_detected == 1 && l_flick.hand_poses.size() == 1 &&
+                  l_flick.hand_poses[0] == "rock_on");
+
+            // Confirming 2 hands again at t=1680 fires Lasers cleanly
+            auto l_fire = t_lasers.update({rk1, rk2}, 1280, 720, 1680);
+            CHECK(l_fire.active && l_fire.reaction == ReactionKind::Lasers && l_fire.trigger_id == 1);
+            CHECK(l_fire.reaction_id == "lasers" && l_fire.label == "Lasers" && l_fire.emoji == "🤘");
+
+            // Flicker expiry: 1-hand RockOn dropout > flicker_ms (250ms) clears pending Lasers
+            ReactionTrigger t_lexp(cfg);
+            CHECK(t_lexp.update({rk1, rk2}, 1280, 720, 1000).candidate_id == "lasers");
+            CHECK(t_lexp.update({rk1, rk2}, 1280, 720, 1300).hold_progress > 0.45f);
+            auto l_exp = t_lexp.update({rk1}, 1280, 720, 1551); // 251ms > 250ms
+            CHECK(!l_exp.active && l_exp.candidate_id == "none" && l_exp.hold_progress == 0.0f);
+            CHECK(l_exp.hands_detected == 1 && l_exp.hand_poses[0] == "rock_on");
+
+            // Returning to 2-hand RockOn starts a fresh hold timer from 1600
+            auto l_re = t_lexp.update({rk1, rk2}, 1280, 720, 1600);
+            CHECK(!l_re.active && l_re.candidate_id == "lasers" && l_re.hold_progress == 0.0f);
+            CHECK(!t_lexp.update({rk1, rk2}, 1280, 720, 2199).active);
+            auto l_re_fire = t_lexp.update({rk1, rk2}, 1280, 720, 2200);
+            CHECK(l_re_fire.active && l_re_fire.reaction == ReactionKind::Lasers && l_re_fire.trigger_id == 1);
+        }
+
+        // (c) update()-driven Hearts firing (with mid-hold 1-hand flicker tolerance & expiry)
+        {
+            ReactionTrigger t_hearts(cfg);
+            auto h0 = t_hearts.update({hl, hr}, 1280, 720, 1000);
+            CHECK(!h0.active && h0.candidate_id == "hearts" && h0.hold_progress == 0.0f);
+            auto h1 = t_hearts.update({hl, hr}, 1280, 720, 1350);
+            CHECK(!h1.active && h1.candidate_id == "hearts" && h1.hold_progress > 0.5f);
+            // Brief 1-hand dropout <= 250ms preserves pending Hearts
+            auto h_flick = t_hearts.update({hl}, 1280, 720, 1550);
+            CHECK(!h_flick.active && h_flick.candidate_id == "hearts" && h_flick.trigger_id == 0);
+            // Re-confirming two-hand heart at t=1620 fires Hearts
+            auto h_fire = t_hearts.update({hl, hr}, 1280, 720, 1620);
+            CHECK(h_fire.active && h_fire.reaction == ReactionKind::Hearts && h_fire.trigger_id == 1);
+            CHECK(h_fire.reaction_id == "hearts" && h_fire.label == "Hearts" && h_fire.emoji == "❤️");
+
+            // Dropout > flicker_ms resets Hearts hold cleanly
+            ReactionTrigger t_hexp(cfg);
+            CHECK(t_hexp.update({hl, hr}, 1280, 720, 2000).candidate_id == "hearts");
+            CHECK(t_hexp.update({hl, hr}, 1280, 720, 2300).hold_progress > 0.45f);
+            auto h_exp = t_hexp.update({hl}, 1280, 720, 2551);
+            CHECK(!h_exp.active && h_exp.candidate_id == "none" && h_exp.hold_progress == 0.0f);
+        }
+
+        // (d) Complete reaction_id_str() / reaction_label_str() / reaction_emoji_str() / parse_reaction_name() parity
+        {
+            struct ReactionMeta {
+                ReactionKind kind;
+                const char* id;
+                const char* label;
+                const char* emoji;
+            };
+            const ReactionMeta table[] = {
+                {ReactionKind::None, "none", "", ""},
+                {ReactionKind::ThumbsUp, "thumbs_up", "Thumbs Up", "👍"},
+                {ReactionKind::ThumbsDown, "thumbs_down", "Thumbs Down", "👎"},
+                {ReactionKind::Fireworks, "fireworks", "Fireworks", "🎆"},
+                {ReactionKind::Rain, "rain", "Rain", "🌧️"},
+                {ReactionKind::Balloons, "balloons", "Balloons", "🎈"},
+                {ReactionKind::Confetti, "confetti", "Confetti", "🎉"},
+                {ReactionKind::Hearts, "hearts", "Hearts", "❤️"},
+                {ReactionKind::Lasers, "lasers", "Lasers", "🤘"},
+            };
+            for (const auto& m : table) {
+                CHECK(std::string(reaction_id_str(m.kind)) == m.id);
+                CHECK(std::string(reaction_label_str(m.kind)) == m.label);
+                CHECK(std::string(reaction_emoji_str(m.kind)) == m.emoji);
+                ReactionKind parsed = ReactionKind::None;
+                if (m.kind == ReactionKind::None) {
+                    CHECK(!parse_reaction_name(m.id, parsed));
+                } else {
+                    CHECK(parse_reaction_name(m.id, parsed) && parsed == m.kind);
+                }
+            }
+            const auto out_of_range = static_cast<ReactionKind>(99);
+            CHECK(std::string(reaction_id_str(out_of_range)) == "none");
+            CHECK(std::string(reaction_label_str(out_of_range)).empty());
+            CHECK(std::string(reaction_emoji_str(out_of_range)).empty());
+
+            // Exhaustive alias parity (canonical names, synonyms, mixed case)
+            const std::pair<const char*, ReactionKind> aliases[] = {
+                {"thumbs_up", ReactionKind::ThumbsUp},
+                {"thumbsup", ReactionKind::ThumbsUp},
+                {"ThumbsUp", ReactionKind::ThumbsUp},
+                {"like", ReactionKind::ThumbsUp},
+                {"LIKE", ReactionKind::ThumbsUp},
+                {"thumbs_down", ReactionKind::ThumbsDown},
+                {"thumbsdown", ReactionKind::ThumbsDown},
+                {"ThumbsDown", ReactionKind::ThumbsDown},
+                {"dislike", ReactionKind::ThumbsDown},
+                {"DISLIKE", ReactionKind::ThumbsDown},
+                {"fireworks", ReactionKind::Fireworks},
+                {"FiReWoRkS", ReactionKind::Fireworks},
+                {"rain", ReactionKind::Rain},
+                {"storm", ReactionKind::Rain},
+                {"StOrM", ReactionKind::Rain},
+                {"balloons", ReactionKind::Balloons},
+                {"peace", ReactionKind::Balloons},
+                {"PEACE", ReactionKind::Balloons},
+                {"confetti", ReactionKind::Confetti},
+                {"CONFETTI", ReactionKind::Confetti},
+                {"hearts", ReactionKind::Hearts},
+                {"heart", ReactionKind::Hearts},
+                {"HeArT", ReactionKind::Hearts},
+                {"lasers", ReactionKind::Lasers},
+                {"laser", ReactionKind::Lasers},
+                {"LASER", ReactionKind::Lasers},
+                {"rock", ReactionKind::Lasers},
+                {"RoCk", ReactionKind::Lasers},
+            };
+            for (const auto& [alias, expected] : aliases) {
+                ReactionKind parsed = ReactionKind::None;
+                CHECK(parse_reaction_name(alias, parsed));
+                CHECK(parsed == expected);
+            }
+
+            // Invalid names fail and preserve `out` untouched
+            for (const char* invalid : {"", "none", "NONE", "thumbs up", " lasers ", "hearts!", "unknown"}) {
+                ReactionKind sentinel = ReactionKind::Confetti;
+                CHECK(!parse_reaction_name(invalid, sentinel));
+                CHECK(sentinel == ReactionKind::Confetti);
+            }
+        }
     }
 
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";

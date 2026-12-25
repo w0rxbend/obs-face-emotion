@@ -317,10 +317,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         }
     ' <<< "${READELF_VERINFO}")"
     MIN_GLIBC="$(printf '2.35\n%s\n' "${GLIBC_VERSIONS}" | awk '/^[0-9]+(\.[0-9]+)+$/' | sort -V | tail -n 1)"
+    # Debian treats '-' as a revision separator (0.2.0-rc1 > 0.2.0);
+    # '~' sorts strictly before the final release (0.2.0~rc1 < 0.2.0).
+    DEB_VERSION="${VERSION/-/\~}"
 
     cat > "${DEB_PKG_ROOT}/DEBIAN/control" <<EOF
 Package: obs-smartcam
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: video
 Priority: optional
 Architecture: ${ARCH}

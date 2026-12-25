@@ -98,24 +98,38 @@ void decode_scrfd_stride(int feat_stride,
                          kps_blob.w == w &&
                          kps_blob.h == h;
 
+    const size_t uw = static_cast<size_t>(w);
+    const float fstride = static_cast<float>(feat_stride);
+
     for (int q = 0; q < 2; ++q) {
         if (q >= score_blob.c || (q * 4 + 3) >= bbox_blob.c) break;
-        const ncnn::Mat score = score_blob.channel(q);
-        const ncnn::Mat bbox = bbox_blob.channel_range(q * 4, 4);
-        const ncnn::Mat kps = has_kps ? kps_blob.channel_range(q * 10, 10) : ncnn::Mat();
+        const float* score_ptr = score_blob.channel(q);
+        const float* bbox_ptr[4] = {
+            bbox_blob.channel(q * 4 + 0),
+            bbox_blob.channel(q * 4 + 1),
+            bbox_blob.channel(q * 4 + 2),
+            bbox_blob.channel(q * 4 + 3),
+        };
+        const float* kps_ptr[10] = {};
+        if (has_kps) {
+            for (int c = 0; c < 10; ++c) {
+                kps_ptr[c] = kps_blob.channel(q * 10 + c);
+            }
+        }
 
         for (int i = 0; i < h; ++i) {
+            const size_t row_off = static_cast<size_t>(i) * uw;
+            const float cy = static_cast<float>(i) * fstride;
             for (int j = 0; j < w; ++j) {
-                const int idx = i * w + j;
-                const float prob = score[idx];
+                const size_t idx = row_off + static_cast<size_t>(j);
+                const float prob = score_ptr[idx];
                 if (std::isfinite(prob) && (prob >= prob_thres)) {
-                    const float dx = bbox.channel(0)[idx] * feat_stride;
-                    const float dy = bbox.channel(1)[idx] * feat_stride;
-                    const float dw = bbox.channel(2)[idx] * feat_stride;
-                    const float dh = bbox.channel(3)[idx] * feat_stride;
+                    const float dx = bbox_ptr[0][idx] * fstride;
+                    const float dy = bbox_ptr[1][idx] * fstride;
+                    const float dw = bbox_ptr[2][idx] * fstride;
+                    const float dh = bbox_ptr[3][idx] * fstride;
 
-                    const float cx = static_cast<float>(j * feat_stride);
-                    const float cy = static_cast<float>(i * feat_stride);
+                    const float cx = static_cast<float>(j) * fstride;
 
                     FaceBox box{};
                     box.x1 = cx - dx;
@@ -126,8 +140,8 @@ void decode_scrfd_stride(int feat_stride,
                     if (has_kps) {
                         box.has_landmarks = true;
                         for (int k = 0; k < 5; ++k) {
-                            box.landmarks[k].x = cx + kps.channel(k * 2)[idx] * feat_stride;
-                            box.landmarks[k].y = cy + kps.channel(k * 2 + 1)[idx] * feat_stride;
+                            box.landmarks[k].x = cx + kps_ptr[k * 2][idx] * fstride;
+                            box.landmarks[k].y = cy + kps_ptr[k * 2 + 1][idx] * fstride;
                         }
                     }
                     if (is_finite_face_box(box) && box.x2 > box.x1 && box.y2 > box.y1) {
@@ -382,6 +396,7 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,
 std::vector<FaceBox> FaceDetector::detect_rgb(const uint8_t* rgb, int width, int height,
                                               float conf_thres, float nms_thres) const {
     if (!loaded_ || !rgb || !is_valid_rgb24_dims(width, height) ||
+        width < 9 || height < 9 ||
         !std::isfinite(conf_thres) || conf_thres > 1.0f ||
         !std::isfinite(nms_thres)) {
         return {};

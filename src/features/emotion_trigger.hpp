@@ -1,8 +1,7 @@
 #pragma once
 
 #include "features/geometry.hpp"
-#include "vision/emotion.hpp"
-#include "vision/face_detector.hpp"
+#include "features/vision_types.hpp"
 
 #include <array>
 #include <cstdint>

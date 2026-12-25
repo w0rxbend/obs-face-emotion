@@ -10,6 +10,7 @@
 #include "vision/hand_detector.hpp"
 #include "vision/ncnn_loader.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <turbojpeg.h>
 #include <unistd.h>
 #include <vector>
 
@@ -72,6 +74,30 @@ int main() {
         const std::vector<uint8_t> saved_valid = out;
         CHECK(!enc.encode_rgb(rgb_small.data(), 9000, 24, 85, out, err));
         CHECK(out == saved_valid);
+
+        // JpegEncoder::reset() (idempotent) releases compressor/buffer and permits clean encode_rgb() reuse
+        enc.reset();
+        enc.reset();
+        std::vector<uint8_t> post_reset_jpg;
+        std::vector<uint8_t> rgb_color(48 * 32 * 3, 0);
+        for (size_t i = 0; i < rgb_color.size(); i += 3) {
+            rgb_color[i + 0] = 220;
+            rgb_color[i + 1] = 40;
+            rgb_color[i + 2] = 30;
+        }
+        err.clear();
+        CHECK(enc.encode_rgb(rgb_color.data(), 48, 32, 92, post_reset_jpg, err));
+        CHECK(post_reset_jpg.size() > 100);
+        CHECK(post_reset_jpg[0] == 0xFF && post_reset_jpg[1] == 0xD8);
+        CHECK(post_reset_jpg[post_reset_jpg.size() - 2] == 0xFF &&
+              post_reset_jpg[post_reset_jpg.size() - 1] == 0xD9);
+        FrameRGB decoded_after_reset;
+        CHECK(decode_mjpeg_frame(nullptr, post_reset_jpg.data(), post_reset_jpg.size(),
+                                 48, 32, decoded_after_reset, err));
+        CHECK(decoded_after_reset.width == 48 && decoded_after_reset.height == 32);
+        CHECK(decoded_after_reset.data[0] > 180 &&
+              decoded_after_reset.data[1] < 80 &&
+              decoded_after_reset.data[2] < 80);
     }
 
     // 2. V4L2Camera open/close validation, decode_yuyv_frame stride/truncation, and load_jpeg_file safety
@@ -117,6 +143,8 @@ int main() {
 
         FrameRGB frame;
         CHECK(!cam.grab_rgb(frame, 10, err));
+        CHECK(err == "Camera not open");
+        CHECK(!cam.disconnected());
 
         // YUYV padded row stride decoding (4x2 image, width*2 = 8 bytes, bytesperline = 16 bytes)
         const int yw = 4, yh = 2;
@@ -307,6 +335,7 @@ int main() {
 
             // Extraneous bytes before a header marker (e.g. DQT 0xFF 0xDB) must fail fast at
             // header stage without allocating/decoding or mutating `out`.
+            std::vector<uint8_t> bad_hdr = pat_jpg;
             {
                 size_t dqt_pos = 0;
                 for (size_t i = 2; i + 1 < sos_pos; ++i) {
@@ -316,7 +345,6 @@ int main() {
                     }
                 }
                 CHECK(dqt_pos >= 2);
-                std::vector<uint8_t> bad_hdr = pat_jpg;
                 const uint8_t junk_hdr[] = {0x11, 0x22, 0x33, 0x44};
                 bad_hdr.insert(bad_hdr.begin() + static_cast<std::ptrdiff_t>(dqt_pos),
                                std::begin(junk_hdr), std::end(junk_hdr));
@@ -417,6 +445,69 @@ int main() {
             CHECK(err.find("JPEG decode error:") != std::string::npos);
             CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
             CHECK(pat_out.data == pat_before.data);
+
+            // Persistent tjInitDecompress() handle reuse across:
+            // valid -> bad-header -> bad-Huffman -> EOI-padded -> valid MJPEG frames (R01-04)
+            {
+                struct ScopedTjDecompress {
+                    tjhandle handle = tjInitDecompress();
+                    ScopedTjDecompress() = default;
+                    ~ScopedTjDecompress() {
+                        if (handle) {
+                            tjDestroy(handle);
+                        }
+                    }
+                    ScopedTjDecompress(const ScopedTjDecompress&) = delete;
+                    ScopedTjDecompress& operator=(const ScopedTjDecompress&) = delete;
+                } persistent_tj;
+                CHECK(persistent_tj.handle != nullptr);
+
+                FrameRGB reuse_out;
+                // 1. Valid frame
+                err.clear();
+                CHECK(decode_mjpeg_frame(persistent_tj.handle, pat_jpg.data(), pat_jpg.size(),
+                                         64, 64, reuse_out, err));
+                CHECK(reuse_out.width == 64 && reuse_out.height == 64);
+                const FrameRGB valid_ref = reuse_out;
+
+                // 2. Bad header fails fast without mutating `reuse_out`
+                err.clear();
+                CHECK(!decode_mjpeg_frame(persistent_tj.handle, bad_hdr.data(), bad_hdr.size(),
+                                          64, 64, reuse_out, err));
+                CHECK(err.find("JPEG header error:") != std::string::npos);
+                CHECK(reuse_out.width == valid_ref.width && reuse_out.height == valid_ref.height);
+                CHECK(reuse_out.data == valid_ref.data);
+
+                // 3. Bad Huffman fails closed without mutating `reuse_out`
+                err.clear();
+                CHECK(!decode_mjpeg_frame(persistent_tj.handle, bad_huff.data(), bad_huff.size(),
+                                          64, 64, reuse_out, err));
+                CHECK(err.find("JPEG decode error:") != std::string::npos);
+                CHECK(err.find("Huffman") != std::string::npos);
+                CHECK(reuse_out.width == valid_ref.width && reuse_out.height == valid_ref.height);
+                CHECK(reuse_out.data == valid_ref.data);
+
+                // 4. EOI-padded frame decodes cleanly on the same persistent handle
+                err.clear();
+                CHECK(decode_mjpeg_frame(persistent_tj.handle, pat_padded.data(), pat_padded.size(),
+                                         64, 64, reuse_out, err));
+                CHECK(reuse_out.width == 64 && reuse_out.height == 64);
+                CHECK(reuse_out.data == valid_ref.data);
+
+                // 5. Subsequent valid frames (different dimensions & original dimensions) decode cleanly
+                err.clear();
+                CHECK(decode_mjpeg_frame(persistent_tj.handle, valid_jpg.data(), valid_jpg.size(),
+                                         48, 32, reuse_out, err));
+                CHECK(reuse_out.width == 48 && reuse_out.height == 32);
+                CHECK(reuse_out.data.size() == 48 * 32 * 3);
+                CHECK(reuse_out.data[0] > 190 && reuse_out.data[1] > 190 && reuse_out.data[2] > 190);
+
+                err.clear();
+                CHECK(decode_mjpeg_frame(persistent_tj.handle, pat_jpg.data(), pat_jpg.size(),
+                                         64, 64, reuse_out, err));
+                CHECK(reuse_out.width == 64 && reuse_out.height == 64);
+                CHECK(reuse_out.data == valid_ref.data);
+            }
         }
 
         // Dimension mismatch & invalid expected dims must fail cleanly without corrupting `out`
@@ -654,12 +745,76 @@ int main() {
             CHECK(worker.encode_error_count() == 0);
         }
 
-        // Stress rapid start/submit/stop cycles to verify no lost-wakeup shutdown deadlock
+        // Stress rapid start/submit/stop cycles to verify no lost-wakeup shutdown deadlock,
+        // plus immediate first-frame delivery right after start() (verifying loop() never exits
+        // prematurely before running_ becomes visible).
+        for (int iter = 0; iter < 12; ++iter) {
+            CHECK(worker.start(&server, 32, 24, 85));
+            CHECK(worker.is_running());
+            std::vector<uint8_t> solid(32 * 24 * 3, 0);
+            const bool red = (iter % 2) == 0;
+            for (size_t p = 0; p < solid.size(); p += 3) {
+                solid[p + 0] = red ? 235 : 20;
+                solid[p + 1] = 20;
+                solid[p + 2] = red ? 20 : 235;
+            }
+            worker.submit(solid, 32, 24, CropRect{0.0f, 0.0f, 32.0f, 24.0f});
+            bool delivered = false;
+            for (int poll = 0; poll < 40; ++poll) {
+                const std::string resp = http_request(port, "GET", "/snapshot.jpg");
+                const size_t hdr_end = resp.find("\r\n\r\n");
+                if (resp.find("200 OK") != std::string::npos && hdr_end != std::string::npos) {
+                    const std::string body = resp.substr(hdr_end + 4);
+                    FrameRGB dec;
+                    std::string derr;
+                    if (decode_mjpeg_frame(nullptr,
+                                           reinterpret_cast<const uint8_t*>(body.data()),
+                                           body.size(), 32, 24, dec, derr)) {
+                        const size_t center = (12 * 32 + 16) * 3;
+                        const bool matches = red
+                                                 ? (dec.data[center + 0] > 180 && dec.data[center + 2] < 80)
+                                                 : (dec.data[center + 2] > 180 && dec.data[center + 0] < 80);
+                        if (matches) {
+                            delivered = true;
+                            break;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(delivered);
+            worker.stop();
+            CHECK(!worker.is_running());
+        }
+
         for (int iter = 0; iter < 40; ++iter) {
             CHECK(worker.start(&server, 32, 24, 80));
             worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
             worker.stop();
             CHECK(!worker.is_running());
+        }
+
+        // Concurrent multi-thread submitters while running and across stop() (lock-order / TSan safety)
+        {
+            CHECK(worker.start(&server, 64, 48, 80));
+            std::atomic<bool> keep_submitting{true};
+            std::thread s1([&] {
+                while (keep_submitting.load(std::memory_order_relaxed)) {
+                    worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+                }
+            });
+            std::thread s2([&] {
+                while (keep_submitting.load(std::memory_order_relaxed)) {
+                    worker.submit(rgb, 64, 48, CropRect{8, 8, 48, 32});
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            worker.stop();
+            keep_submitting.store(false, std::memory_order_relaxed);
+            s1.join();
+            s2.join();
+            CHECK(!worker.is_running());
+            CHECK(worker.encode_error_count() == 0);
         }
 
         server.stop();
@@ -840,17 +995,25 @@ int main() {
                                  false, 2, err));
                 scrfd_faces = scrfd.detect_rgb(photo.data.data(), photo.width, photo.height, 0.45f);
                 CHECK(!scrfd_faces.empty());
+                const float scrfd_max_x = static_cast<float>(photo.width - 1);
+                const float scrfd_max_y = static_cast<float>(photo.height - 1);
                 for (const auto& f : scrfd_faces) {
                     CHECK(std::isfinite(f.x1) && std::isfinite(f.y1) &&
                           std::isfinite(f.x2) && std::isfinite(f.y2) &&
                           f.x2 > f.x1 && f.y2 > f.y1);
                     CHECK(f.x1 >= 0.0f && f.y1 >= 0.0f &&
-                          f.x2 <= static_cast<float>(photo.width) + 1e-2f &&
-                          f.y2 <= static_cast<float>(photo.height) + 1e-2f);
+                          f.x2 <= scrfd_max_x && f.y2 <= scrfd_max_y);
                     CHECK(f.has_landmarks);
                     for (const auto& lm : f.landmarks) {
                         CHECK(std::isfinite(lm.x) && std::isfinite(lm.y));
+                        CHECK(lm.x >= 0.0f && lm.y >= 0.0f &&
+                              lm.x <= scrfd_max_x && lm.y <= scrfd_max_y);
                     }
+                }
+                // Exercise dense proposal decoding across all SCRFD strides and hoisted pointers
+                const auto dense_scrfd = scrfd.detect_rgb(photo.data.data(), photo.width, photo.height, 0.0f);
+                for (const auto& f : dense_scrfd) {
+                    CHECK(std::isfinite(f.score) && f.x2 - f.x1 >= 8.0f && f.y2 - f.y1 >= 8.0f);
                 }
             }
 

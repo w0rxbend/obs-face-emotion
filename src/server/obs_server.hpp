@@ -85,10 +85,8 @@ private:
 
     struct HttpRequestContext {
         HttpRequestLine line{};
-        HostHeader host{};
-        OriginHeader origin{};
-        std::string_view sec_fetch_site{};
         std::string_view cors_origin{};
+        bool origin_allowed = false;
         bool is_get = false;
         bool is_head = false;
         bool is_post = false;

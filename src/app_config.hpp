@@ -3,8 +3,7 @@
 #include "features/auto_framer.hpp"
 #include "features/emotion_trigger.hpp"
 #include "features/gesture_reactions.hpp"
-#include "vision/emotion.hpp"
-#include "vision/face_detector.hpp"
+#include "features/vision_types.hpp"
 
 #include <cstdint>
 #include <string>

@@ -119,6 +119,7 @@ if [ -e "${TARGET_DIR}" ] || [ -L "${TARGET_DIR}" ]; then
 fi
 if [ -d "${TARGET_DIR}" ]; then
   check_target_dir_not_root
+  [ -w "${TARGET_DIR}" ] || err "Installation directory is not writable: ${TARGET_DIR} (re-run with sudo or set a writable INSTALL_DIR)"
 fi
 [ ! -d "${TARGET_PREFIX}/${BIN_NAME}" ] || err "Installation target is an existing directory: ${TARGET_PREFIX}/${BIN_NAME}"
 

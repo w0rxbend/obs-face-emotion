@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vision/hand_detector.hpp"
+#include "features/vision_types.hpp"
 
 #include <array>
 #include <cstdint>

@@ -767,6 +767,66 @@ int main() {
         CHECK(saturating_sub_i64(0, kMax) == kMin + 1);
         CHECK(saturating_sub_i64(kMin, 0) == kMin);
         CHECK(saturating_sub_i64(kMax, 0) == kMax);
+
+        // saturating_add_i64 edge cases (INT64_MAX/INT64_MIN overflow & underflow, R10-04)
+        CHECK(saturating_add_i64(0, 0) == 0);
+        CHECK(saturating_add_i64(10, 5) == 15);
+        CHECK(saturating_add_i64(10, -3) == 7);
+        CHECK(saturating_add_i64(-10, -5) == -15);
+        CHECK(saturating_add_i64(kMax, 0) == kMax);
+        CHECK(saturating_add_i64(0, kMax) == kMax);
+        CHECK(saturating_add_i64(kMax - 5, 5) == kMax);
+        CHECK(saturating_add_i64(kMax - 5, 6) == kMax);
+        CHECK(saturating_add_i64(kMax, 1) == kMax);
+        CHECK(saturating_add_i64(1, kMax) == kMax);
+        CHECK(saturating_add_i64(kMax, kMax) == kMax);
+        CHECK(saturating_add_i64(kMax / 2 + 1, kMax / 2 + 1) == kMax);
+        CHECK(saturating_add_i64(kMin, 0) == kMin);
+        CHECK(saturating_add_i64(0, kMin) == kMin);
+        CHECK(saturating_add_i64(kMin + 5, -5) == kMin);
+        CHECK(saturating_add_i64(kMin + 5, -6) == kMin);
+        CHECK(saturating_add_i64(kMin, -1) == kMin);
+        CHECK(saturating_add_i64(-1, kMin) == kMin);
+        CHECK(saturating_add_i64(kMin, kMin) == kMin);
+        CHECK(saturating_add_i64(kMin / 2 - 1, kMin / 2 - 1) == kMin);
+        CHECK(saturating_add_i64(kMax, kMin) == -1);
+        CHECK(saturating_add_i64(kMin, kMax) == -1);
+        CHECK(saturating_add_i64(kMax, -1) == kMax - 1);
+        CHECK(saturating_add_i64(kMin, 1) == kMin + 1);
+
+        // sanitize_finite edge cases (-0.0f signbit normalization, NaN, +/-Inf, R10-04)
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        CHECK(sanitize_finite(1.25f) == 1.25f);
+        CHECK(sanitize_finite(-3.5f) == -3.5f);
+        {
+            const float p0 = sanitize_finite(0.0f);
+            CHECK(p0 == 0.0f && !std::signbit(p0));
+            const float n0 = sanitize_finite(-0.0f);
+            CHECK(n0 == 0.0f && !std::signbit(n0));
+            const float n0_fb = sanitize_finite(-0.0f, 9.0f);
+            CHECK(n0_fb == 0.0f && !std::signbit(n0_fb));
+            const float nan_def = sanitize_finite(kNaN);
+            CHECK(nan_def == 0.0f && !std::signbit(nan_def));
+            CHECK(sanitize_finite(kNaN, 0.75f) == 0.75f);
+            CHECK(sanitize_finite(kInf) == 0.0f);
+            CHECK(sanitize_finite(kInf, -2.5f) == -2.5f);
+            CHECK(sanitize_finite(-kInf) == 0.0f);
+            CHECK(sanitize_finite(-kInf, 4.25f) == 4.25f);
+        }
+
+        // clamp_finite edge cases (in-range, out-of-range, non-finite & clamped fallbacks, R10-04)
+        CHECK(clamp_finite(0.5f, 0.0f, 1.0f, 0.25f) == 0.5f);
+        CHECK(clamp_finite(0.0f, 0.0f, 1.0f, 0.25f) == 0.0f);
+        CHECK(clamp_finite(1.0f, 0.0f, 1.0f, 0.25f) == 1.0f);
+        CHECK(clamp_finite(-10.0f, 0.0f, 1.0f, 0.25f) == 0.0f);
+        CHECK(clamp_finite(10.0f, 0.0f, 1.0f, 0.25f) == 1.0f);
+        CHECK(clamp_finite(kNaN, 0.0f, 1.0f, 0.4f) == 0.4f);
+        CHECK(clamp_finite(kInf, -1.0f, 1.0f, 0.2f) == 0.2f);
+        CHECK(clamp_finite(-kInf, -1.0f, 1.0f, -0.3f) == -0.3f);
+        CHECK(clamp_finite(kNaN, 0.1f, 0.9f, -5.0f) == 0.1f);
+        CHECK(clamp_finite(kInf, 0.1f, 0.9f, 5.0f) == 0.9f);
+        CHECK(clamp_finite(-kInf, 0.1f, 0.9f, -5.0f) == 0.1f);
     }
 
     // 11. B02 CLI null-argv guards, pre-populated framing preservation, and non-empty --frame-aspect/--frame-size

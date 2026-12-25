@@ -717,6 +717,10 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         err = "Camera not open";
         return false;
     }
+    if (disconnected_) {
+        err = "Camera disconnected; reopen required";
+        return false;
+    }
 
     pollfd pfd{};
     pfd.fd = fd_;

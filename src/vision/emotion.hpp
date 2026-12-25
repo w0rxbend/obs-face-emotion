@@ -1,53 +1,14 @@
 #pragma once
 
-#include <array>
+#include "features/vision_types.hpp"
+#include "vision/embedded_models.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 
-#include "vision/embedded_models.hpp"
-
 namespace ofe {
-
-constexpr int kNumEmotions = 8;
-
-inline constexpr std::array<const char*, kNumEmotions> kEmotionNames = {
-    "Anger",
-    "Contempt",
-    "Disgust",
-    "Fear",
-    "Happiness",
-    "Neutral",
-    "Sadness",
-    "Surprise",
-};
-
-inline constexpr std::array<const char*, kNumEmotions> kEmotionEmojis = {
-    "😠",
-    "😒",
-    "🤢",
-    "😨",
-    "😄",
-    "😐",
-    "😢",
-    "😲",
-};
-
-struct EmotionPrediction {
-    std::array<float, kNumEmotions> logits{};
-    std::array<float, kNumEmotions> probs{};
-    int top_index = 5; // Neutral
-    float top_confidence = 0.0f;
-    bool has_va = false;
-    float valence = 0.0f;
-    float arousal = 0.0f;
-};
-
-enum class EmotionModelKind {
-    MbfVaMtl,         // 112x112, mean=0.5, std=0.5, 8 emotions + Valence/Arousal
-    EnetB0BestVgaf,   // 224x224, ImageNet mean/std, 8 emotions
-};
 
 class EmotionClassifier {
 public:

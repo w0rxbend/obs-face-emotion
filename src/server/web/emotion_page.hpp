@@ -744,10 +744,13 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   }
 
   function renderEmotionGraphic(emo, fallbackEmoji) {
+    const unicodeGlyph = EMOTION_SET.has(emo) ? UNICODE_EMOJI[emo] : "";
+    const safeFallback = typeof fallbackEmoji === "string" && fallbackEmoji ? fallbackEmoji : "";
+    const fallbackText = unicodeGlyph || safeFallback || "😐";
     if (unicodeMode) {
       pendingSvgEmotion = "";
       emojiWrap.classList.add("unicode");
-      emojiWrap.textContent = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
+      emojiWrap.textContent = fallbackText;
       renderedEmotion = emo;
       return;
     }
@@ -759,7 +762,6 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       emojiWrap.replaceChildren(document.importNode(cached, true));
       renderedEmotion = emo;
     } else {
-      const fallbackText = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
       if (!emojiWrap.classList.contains("unicode") || emojiWrap.textContent !== fallbackText) {
         emojiWrap.classList.add("unicode");
         emojiWrap.textContent = fallbackText;
@@ -791,9 +793,12 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       } else if (st.calibrating) {
         debugBar.textContent = `[seq ${st.seq ?? 0}] CALIBRATING NEUTRAL BASELINE — look relaxed at screen...`;
       } else {
+        const val = typeof st.valence === "number" && Number.isFinite(st.valence) ? st.valence : 0;
+        const aro = typeof st.arousal === "number" && Number.isFinite(st.arousal) ? st.arousal : 0;
+        const dbgEmo = typeof st.emotion === "string" && st.emotion ? st.emotion : "-";
         debugBar.textContent =
-          `[seq ${st.seq ?? 0}] visible=${st.visible} ${st.emotion || "-"} (${pct}%)` +
-          (st.has_va ? ` V=${(st.valence ?? 0).toFixed(2)} A=${(st.arousal ?? 0).toFixed(2)}` : "");
+          `[seq ${st.seq ?? 0}] visible=${st.visible} ${dbgEmo} (${pct}%)` +
+          (st.has_va ? ` V=${val.toFixed(2)} A=${aro.toFixed(2)}` : "");
       }
     }
 
@@ -805,7 +810,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     }
 
     const wasVisible = badge.classList.contains("visible");
-    const emo = st.emotion || "Neutral";
+    const emo = typeof st.emotion === "string" && st.emotion ? st.emotion : "Neutral";
     const changed = emo !== currentEmotion;
 
     if (changed || renderedEmotion !== emo || (!unicodeMode && !emojiWrap.firstElementChild)) {
@@ -885,7 +890,10 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
           if (!svgCache.has(e)) ensureSvg(e);
         });
         if (currentEmotion && renderedEmotion !== currentEmotion) {
-          renderEmotionGraphic(currentEmotion, UNICODE_EMOJI[currentEmotion]);
+          renderEmotionGraphic(
+            currentEmotion,
+            EMOTION_SET.has(currentEmotion) ? UNICODE_EMOJI[currentEmotion] : ""
+          );
         }
       }
     };

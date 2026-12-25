@@ -631,7 +631,49 @@ int main() {
         for (int k = 0; k < 6; ++k) {
             CHECK(!cal_back.feed_sample(zero_logits, kI64Min + k));
         }
-        CHECK(cal_back.is_calibrating() && !cal_back.is_calibrated());
+        CHECK(cal_back.is_calibrating() && !cal_back.is_calibrated() && cal_back.sample_count() == 0);
+
+        // Pre-start timestamps (now_ms < start_ms_) are rejected without incrementing sample_count()
+        // or skewing baseline_ (both on initial calibration and live recalibration, R03-03)
+        {
+            NeutralCalibrator cal_pre(300, 2.5f);
+            cal_pre.start(2000);
+            EmotionPrediction skewed{};
+            skewed.logits = {250.0f, -250.0f, 125.0f, -125.0f, 80.0f, -80.0f, 40.0f, -40.0f};
+            for (int64_t pre_ts : {int64_t{-1000}, int64_t{0}, int64_t{1500}, int64_t{1999}}) {
+                CHECK(!cal_pre.feed_sample(skewed, pre_ts));
+                CHECK(cal_pre.sample_count() == 0);
+                CHECK(cal_pre.is_calibrating() && !cal_pre.is_calibrated());
+                for (float b : cal_pre.baseline()) {
+                    CHECK(b == 0.0f);
+                }
+            }
+            for (int k = 0; k < 4; ++k) {
+                CHECK(!cal_pre.feed_sample(base_a, 2000 + k * 50));
+            }
+            CHECK(cal_pre.feed_sample(base_a, 2300));
+            CHECK(cal_pre.is_calibrated() && cal_pre.sample_count() == 5);
+            for (int i = 0; i < kNumEmotions; ++i) {
+                CHECK(std::abs(cal_pre.baseline()[i] - base_a.logits[i]) < 1e-5f);
+            }
+
+            // Live recalibration rejects pre-start samples without altering sample_count() or prior baseline_
+            cal_pre.start(4000);
+            CHECK(!cal_pre.feed_sample(skewed, 3999));
+            CHECK(!cal_pre.feed_sample(skewed, 3000));
+            CHECK(cal_pre.sample_count() == 0);
+            for (int i = 0; i < kNumEmotions; ++i) {
+                CHECK(std::abs(cal_pre.baseline()[i] - base_a.logits[i]) < 1e-5f);
+            }
+            for (int k = 0; k < 4; ++k) {
+                CHECK(!cal_pre.feed_sample(base_b, 4000 + k * 50));
+            }
+            CHECK(cal_pre.feed_sample(base_b, 4300));
+            CHECK(cal_pre.sample_count() == 5);
+            for (int i = 0; i < kNumEmotions; ++i) {
+                CHECK(std::abs(cal_pre.baseline()[i] - base_b.logits[i]) < 1e-5f);
+            }
+        }
 
         // EmotionTrigger wide int64 spans
         TriggerConfig span_cfg;
@@ -1138,6 +1180,36 @@ int main() {
             CHECK(!st_cross.visible);
             CHECK(st_cross.emotion_index == 7 && st_cross.emotion == "Surprise");
             CHECK(std::abs(st_cross.confidence - 0.65f) < 1e-5f);
+        }
+    }
+
+    // 18. NeutralCalibrator pre-start timestamp rejection (R03-03)
+    {
+        NeutralCalibrator pre_cal(400, 2.5f);
+        pre_cal.start(5000);
+
+        EmotionPrediction poison{};
+        poison.logits = {500.0f, -500.0f, 250.0f, -250.0f, 100.0f, -100.0f, 50.0f, -50.0f};
+        CHECK(!pre_cal.feed_sample(poison, 0));
+        CHECK(!pre_cal.feed_sample(poison, 4900));
+        CHECK(!pre_cal.feed_sample(poison, 4999));
+        CHECK(pre_cal.is_calibrating() && !pre_cal.is_calibrated());
+        CHECK(pre_cal.sample_count() == 0);
+
+        EmotionPrediction clean{};
+        clean.logits = {2.0f, 1.0f, -0.5f, 0.0f, 0.25f, 1.5f, -1.0f, 0.5f};
+        // Exact start_ms boundary is accepted
+        CHECK(!pre_cal.feed_sample(clean, 5000));
+        CHECK(pre_cal.sample_count() == 1);
+        CHECK(!pre_cal.feed_sample(clean, 5100));
+        CHECK(!pre_cal.feed_sample(clean, 5200));
+        CHECK(!pre_cal.feed_sample(clean, 5300));
+        CHECK(pre_cal.sample_count() == 4);
+        CHECK(pre_cal.feed_sample(clean, 5400));
+        CHECK(!pre_cal.is_calibrating() && pre_cal.is_calibrated());
+        CHECK(pre_cal.sample_count() == 5);
+        for (int i = 0; i < kNumEmotions; ++i) {
+            CHECK(std::abs(pre_cal.baseline()[i] - clean.logits[i]) < 1e-5f);
         }
     }
 

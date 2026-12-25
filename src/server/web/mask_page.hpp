@@ -81,8 +81,9 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   if (modeParam === "border" || modeParam === "frame" || modeParam === "overlay") modeParam = "ring";
   let mode = MODES.includes(modeParam) ? modeParam : (style === "fluid" ? "mask" : "fire");
 
-  let paletteKey = (params.get("palette") || (style === "fluid" ? "blue" : "fire")).toLowerCase();
-  if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = "fire";
+  const defaultPalette = style === "fluid" ? "blue" : "fire";
+  let paletteKey = (params.get("palette") || "").trim().toLowerCase();
+  if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = defaultPalette;
 
   function parseNum(raw, fallback) {
     if (typeof raw !== "string") return fallback;

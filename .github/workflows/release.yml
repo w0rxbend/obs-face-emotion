@@ -154,9 +154,8 @@ jobs:
             -DSMARTCAM_EMBED_MODELS=OFF \
             -DSMARTCAM_STATIC_TURBOJPEG=ON
           JOBS="$(nproc)"
-          cmake --build build-tsan -j"${JOBS}" --target \
-            trigger_test auto_framer_test reactions_test obs_server_test app_config_test
-          ctest --test-dir build-tsan -L tsan_safe --output-on-failure
+          cmake --build build-tsan -j"${JOBS}" --target tsan_safe_tests
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure
 
       - name: Verify standalone binary from empty directory (zero external files)
         env:

@@ -75,6 +75,7 @@ public:
 
     FrameMotionSample update(const uint8_t* rgb, int w, int h, int64_t now_ms) {
         if (!rgb || w < kGW || h < kGH) {
+            reset();
             return FrameMotionSample{};
         }
 

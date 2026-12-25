@@ -81,6 +81,50 @@ void test_parsers_and_output_dimensions() {
     CHECK(ow == 720 && oh == 720);
     compute_output_dimensions(1280, 720, 0.0f, 0, 0, ow, oh);
     CHECK(ow == 1280 && oh == 720);
+
+    // Explicit req_w/req_h: exact even sizes, [64..3840]x[64..2160] clamping,
+    // odd-to-even rounding, and partial zero/negative fallback (R10-04)
+    compute_output_dimensions(1280, 720, 0.0f, 960, 540, ow, oh);
+    CHECK(ow == 960 && oh == 540);
+    compute_output_dimensions(1280, 720, 1.0f, 960, 540, ow, oh);
+    CHECK(ow == 960 && oh == 540);
+    // Clamping to [64..3840]x[64..2160]
+    compute_output_dimensions(1280, 720, 0.0f, 1, 1, ow, oh);
+    CHECK(ow == 64 && oh == 64);
+    compute_output_dimensions(1280, 720, 0.0f, 63, 63, ow, oh);
+    CHECK(ow == 64 && oh == 64);
+    compute_output_dimensions(1280, 720, 0.0f, 64, 64, ow, oh);
+    CHECK(ow == 64 && oh == 64);
+    compute_output_dimensions(1280, 720, 0.0f, 3840, 2160, ow, oh);
+    CHECK(ow == 3840 && oh == 2160);
+    compute_output_dimensions(1280, 720, 0.0f, 3841, 2161, ow, oh);
+    CHECK(ow == 3840 && oh == 2160);
+    compute_output_dimensions(1280, 720, 0.0f, 9000, 5000, ow, oh);
+    CHECK(ow == 3840 && oh == 2160);
+    // Odd-to-even rounding (always floored to even and >= 64)
+    compute_output_dimensions(1280, 720, 0.0f, 65, 65, ow, oh);
+    CHECK(ow == 64 && oh == 64);
+    compute_output_dimensions(1280, 720, 0.0f, 1281, 721, ow, oh);
+    CHECK(ow == 1280 && oh == 720);
+    compute_output_dimensions(1280, 720, 0.0f, 3839, 2159, ow, oh);
+    CHECK(ow == 3838 && oh == 2158);
+    compute_output_dimensions(1280, 720, 0.0f, 721, 1279, ow, oh);
+    CHECK(ow == 720 && oh == 1278);
+    // Partial zero or negative req_w/req_h falls back to source + target_aspect
+    compute_output_dimensions(1280, 720, 0.0f, 960, 0, ow, oh);
+    CHECK(ow == 1280 && oh == 720);
+    compute_output_dimensions(1280, 720, 1.0f, 960, 0, ow, oh);
+    CHECK(ow == 720 && oh == 720);
+    compute_output_dimensions(1280, 720, 0.0f, 0, 540, ow, oh);
+    CHECK(ow == 1280 && oh == 720);
+    compute_output_dimensions(1280, 720, 1.0f, 0, 540, ow, oh);
+    CHECK(ow == 720 && oh == 720);
+    compute_output_dimensions(1280, 720, 0.0f, -100, 540, ow, oh);
+    CHECK(ow == 1280 && oh == 720);
+    compute_output_dimensions(1280, 720, 1.0f, 960, -100, ow, oh);
+    CHECK(ow == 720 && oh == 720);
+    compute_output_dimensions(641, 481, 0.0f, 960, 0, ow, oh);
+    CHECK(ow == 640 && oh == 480);
 }
 
 FramingResult test_auto_framer_tracking_and_disabled() {
@@ -789,6 +833,73 @@ void test_async_video_worker_and_jpeg_edges() {
             stop_producers.store(true, std::memory_order_release);
             p1.join();
             p2.join();
+            CHECK(worker.encode_error_count() == 0);
+        }
+
+        // Multi-threaded submit() vs stop()/start() lifecycle stress test (R01-04, TSan-safe):
+        // producer threads continuously hammer submit() across stop(), start(), and in-place
+        // dimension-changing start() restarts without pausing between lifecycle transitions.
+        {
+            std::vector<uint8_t> small_rgb(32 * 24 * 3, 210);
+            std::atomic<bool> done{false};
+            std::atomic<int> ready{0};
+
+            std::thread prod_id([&]() {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!done.load(std::memory_order_acquire)) {
+                    worker.submit(valid_rgb, 64, 48, CropRect{0.0f, 0.0f, 64.0f, 48.0f});
+                }
+            });
+            std::thread prod_crop([&]() {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!done.load(std::memory_order_acquire)) {
+                    worker.submit(valid_rgb, 64, 48, CropRect{8.0f, 6.0f, 48.0f, 36.0f});
+                }
+            });
+            std::thread prod_small([&]() {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!done.load(std::memory_order_acquire)) {
+                    worker.submit(small_rgb, 32, 24, CropRect{0.0f, 0.0f, 32.0f, 24.0f});
+                }
+            });
+
+            while (ready.load(std::memory_order_acquire) < 3) {
+                std::this_thread::yield();
+            }
+
+            for (int cycle = 0; cycle < 20; ++cycle) {
+                CHECK(worker.start(&srv, 64, 48, 80));
+                CHECK(worker.is_running());
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                // In-place restart while producers are concurrently submitting
+                CHECK(worker.start(&srv, 32, 24, 82));
+                CHECK(worker.is_running());
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                worker.stop();
+                CHECK(!worker.is_running());
+            }
+
+            done.store(true, std::memory_order_release);
+            prod_id.join();
+            prod_crop.join();
+            prod_small.join();
+
+            // Verify worker still cleanly starts and publishes after the stress run
+            CHECK(worker.start(&srv, 64, 48, 85));
+            worker.submit(valid_rgb, 64, 48, CropRect{0.0f, 0.0f, 64.0f, 48.0f});
+            bool post_stress_ok = false;
+            for (int i = 0; i < 40; ++i) {
+                const std::string resp = http_request(port, "GET", "/snapshot.jpg");
+                if (resp.find("200 OK") != std::string::npos &&
+                    resp.find("Content-Type: image/jpeg") != std::string::npos) {
+                    post_stress_ok = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(post_stress_ok);
+            worker.stop();
+            CHECK(!worker.is_running());
             CHECK(worker.encode_error_count() == 0);
         }
         srv.stop();
@@ -2079,6 +2190,144 @@ void test_b2_post_reset_blink_clamping_motion_and_blending() {
     }
 }
 
+void test_b02_motion_reset_invariants() {
+    auto mk_face = [](float cx, float cy, float w, float h) {
+        return FaceBox{cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f, 0.96f, false, {}};
+    };
+
+    // (a) AutoFramer resolution change clears stale motion velocity, energy, and last_update_ms
+    //     for both enabled and disabled auto-framing modes (R03-02 + R10-06)
+    for (bool enabled : {true, false}) {
+        AutoFrameConfig cfg;
+        cfg.enabled = enabled;
+        AutoFramer framer(cfg);
+
+        int64_t t = 5000;
+        framer.update({mk_face(300.0f, 360.0f, 140.0f, 170.0f)}, 1280, 720, t);
+        FramingResult moving{};
+        for (int i = 1; i <= 8; ++i) {
+            t += 33;
+            moving = framer.update({mk_face(300.0f + i * 40.0f, 360.0f + i * 18.0f, 140.0f, 170.0f)},
+                                   1280, 720, t);
+        }
+        CHECK(moving.state.motion_vx > 0.25f);
+        CHECK(moving.state.motion_vy > 0.15f);
+        CHECK(moving.state.motion_energy > 0.30f);
+
+        // Resolution switch to 640x480 (forward timestamp) must clear motion telemetry immediately
+        // and resume clean tracking within the new frame bounds
+        t += 33;
+        const auto switched = framer.update({mk_face(320.0f, 240.0f, 90.0f, 110.0f)}, 640, 480, t);
+        CHECK(switched.tracked_face_index == 0);
+        CHECK(switched.state.tracking);
+        CHECK(switched.state.auto_frame == enabled);
+        CHECK(switched.crop_px.x >= 0.0f && switched.crop_px.y >= 0.0f);
+        CHECK(switched.crop_px.x + switched.crop_px.w <= 640.01f);
+        CHECK(switched.crop_px.y + switched.crop_px.h <= 480.01f);
+        CHECK(switched.state.motion_vx == 0.0f);
+        CHECK(switched.state.motion_vy == 0.0f);
+        CHECK(switched.state.motion_energy == 0.0f);
+
+        // Resume tracking cleanly after forward-timestamp resolution switch
+        FramingResult moved_fwd = switched;
+        for (int i = 1; i <= 6; ++i) {
+            t += 33;
+            moved_fwd = framer.update({mk_face(320.0f + i * 24.0f, 240.0f, 90.0f, 110.0f)},
+                                      640, 480, t);
+        }
+        CHECK(moved_fwd.tracked_face_index == 0);
+        CHECK(moved_fwd.state.motion_vx > 0.20f);
+        CHECK(moved_fwd.state.motion_energy > 0.20f);
+        if (enabled) {
+            CHECK(moved_fwd.crop_px.x > switched.crop_px.x);
+        }
+
+        // Resolution switch with a reset/earlier timestamp (t_new = 0 < t) must NOT be blocked
+        // by stale last_update_ms, zeroes motion telemetry, and resumes tracking cleanly
+        int64_t t_new = 0;
+        const auto switched_early = framer.update({mk_face(500.0f, 540.0f, 200.0f, 240.0f)},
+                                                  1920, 1080, t_new);
+        CHECK(switched_early.tracked_face_index == 0);
+        CHECK(switched_early.state.tracking);
+        CHECK(switched_early.state.auto_frame == enabled);
+        CHECK(switched_early.crop_px.x >= 0.0f && switched_early.crop_px.y >= 0.0f);
+        CHECK(switched_early.crop_px.x + switched_early.crop_px.w <= 1920.01f);
+        CHECK(switched_early.crop_px.y + switched_early.crop_px.h <= 1080.01f);
+        CHECK(switched_early.state.motion_vx == 0.0f);
+        CHECK(switched_early.state.motion_vy == 0.0f);
+        CHECK(switched_early.state.motion_energy == 0.0f);
+
+        FramingResult moved_after{};
+        for (int i = 1; i <= 6; ++i) {
+            t_new += 33;
+            moved_after = framer.update({mk_face(500.0f + i * 60.0f, 540.0f, 200.0f, 240.0f)},
+                                        1920, 1080, t_new);
+        }
+        CHECK(moved_after.tracked_face_index == 0);
+        CHECK(moved_after.state.motion_vx > 0.20f);
+        CHECK(moved_after.state.motion_energy > 0.20f);
+        if (enabled) {
+            CHECK(moved_after.crop_px.x > switched_early.crop_px.x);
+        }
+    }
+
+    // (b) FrameMotionMeter resets cleanly on null or undersized frames so the next valid frame
+    //     re-seeds instead of diffing against stale prev_ state (R04-04)
+    {
+        FrameMotionMeter meter;
+        const auto b0 = make_blob(128, 72, 16, 20, 24, 32);
+        const auto b1 = make_blob(128, 72, 40, 20, 24, 32);
+        const auto b2 = make_blob(128, 72, 64, 20, 24, 32);
+        const auto b_far = make_blob(128, 72, 96, 40, 24, 32);
+
+        (void)meter.update(b0.data(), 128, 72, 2000);
+        (void)meter.update(b1.data(), 128, 72, 2033);
+        const auto active = meter.update(b2.data(), 128, 72, 2066);
+        CHECK(active.energy > 0.20f && active.vx > 0.15f);
+
+        // Null frame clears prev_, smooth state, and last_ms_
+        const auto after_null = meter.update(nullptr, 128, 72, 2100);
+        CHECK(after_null.energy == 0.0f && after_null.vx == 0.0f && after_null.vy == 0.0f);
+
+        // Very next valid frame (drastically different content) re-seeds cleanly with zero energy/vel
+        const auto reseed_null = meter.update(b_far.data(), 128, 72, 2133);
+        CHECK(reseed_null.energy == 0.0f && reseed_null.vx == 0.0f && reseed_null.vy == 0.0f);
+
+        // Subsequent motion measures cleanly from the re-seeded frame
+        const auto moved_after_null = meter.update(b0.data(), 128, 72, 2166);
+        CHECK(moved_after_null.energy > 0.15f);
+
+        // Undersized frames (31x18 and 32x17) also reset cleanly, including last_ms_
+        std::vector<uint8_t> small_w(31 * 18 * 3, 200);
+        const auto after_small_w = meter.update(small_w.data(), 31, 18, 2200);
+        CHECK(after_small_w.energy == 0.0f && after_small_w.vx == 0.0f && after_small_w.vy == 0.0f);
+
+        // Earlier timestamp after undersized reset still re-seeds and measures fresh motion
+        const auto reseed_w = meter.update(b0.data(), 128, 72, 500);
+        CHECK(reseed_w.energy == 0.0f && reseed_w.vx == 0.0f && reseed_w.vy == 0.0f);
+        const auto moved_w = meter.update(b1.data(), 128, 72, 533);
+        CHECK(moved_w.energy > 0.15f);
+
+        std::vector<uint8_t> small_h(32 * 17 * 3, 200);
+        const auto after_small_h = meter.update(small_h.data(), 32, 17, 566);
+        CHECK(after_small_h.energy == 0.0f && after_small_h.vx == 0.0f && after_small_h.vy == 0.0f);
+        const auto reseed_h = meter.update(b_far.data(), 128, 72, 600);
+        CHECK(reseed_h.energy == 0.0f && reseed_h.vx == 0.0f && reseed_h.vy == 0.0f);
+
+        // Zero / negative dimensions also reset cleanly and re-seed with zero spike
+        const auto moved_h = meter.update(b0.data(), 128, 72, 633);
+        CHECK(moved_h.energy > 0.15f);
+        const auto after_zero = meter.update(b0.data(), 0, 72, 666);
+        CHECK(after_zero.energy == 0.0f && after_zero.vx == 0.0f && after_zero.vy == 0.0f);
+        const auto reseed_zero = meter.update(b_far.data(), 128, 72, 700);
+        CHECK(reseed_zero.energy == 0.0f && reseed_zero.vx == 0.0f && reseed_zero.vy == 0.0f);
+        const auto after_neg = meter.update(b0.data(), 128, -1, 733);
+        CHECK(after_neg.energy == 0.0f && after_neg.vx == 0.0f && after_neg.vy == 0.0f);
+        const auto reseed_neg = meter.update(b0.data(), 128, 72, 766);
+        CHECK(reseed_neg.energy == 0.0f && reseed_neg.vx == 0.0f && reseed_neg.vy == 0.0f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2095,6 +2344,7 @@ int main() {
     test_b02_numerical_stability_and_overflow_safety();
     test_capture_health_state_machine();
     test_b2_post_reset_blink_clamping_motion_and_blending();
+    test_b02_motion_reset_invariants();
 
     std::cout << "All auto-framer, CaptureHealth, JPEG, and decoupled ObsServer tests passed!\n";
     return 0;

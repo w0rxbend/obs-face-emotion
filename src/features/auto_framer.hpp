@@ -1,7 +1,7 @@
 #pragma once
 
 #include "features/geometry.hpp"
-#include "vision/face_detector.hpp"
+#include "features/vision_types.hpp"
 
 #include <cstdint>
 #include <string>
@@ -98,6 +98,22 @@ private:
         bool bypass_deadzone = false;
     };
 
+    struct FaceMotionTracker {
+        bool has_update = false;
+        int64_t last_update_ms = 0;
+        bool has_prev = false;
+        float prev_x = 0.5f;
+        float prev_y = 0.5f;
+        float prev_h = 0.25f;
+        int64_t prev_face_ms = 0;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float energy = 0.0f;
+
+        void reset() { *this = FaceMotionTracker{}; }
+        void update(bool has_face, float nx, float ny, float nh, int64_t now_ms, FramingState& state);
+    };
+
     int select_face(const std::vector<FaceBox>& faces, int src_w, int src_h, int64_t now_ms) const;
     FramingResult update_disabled(const std::vector<FaceBox>& faces, int tracked_idx,
                                   float sw, float sh, float max_w, float max_h, int64_t now_ms);
@@ -109,7 +125,6 @@ private:
                      float dt, int64_t now_ms, bool backwards_ts);
     CropRect clamp_and_build_crop(float sw, float sh, float ar,
                                   float min_crop_h, float max_crop_h);
-    void update_motion(bool has_face, float nx, float ny, float nh, int64_t now_ms, FramingState& state);
 
     AutoFrameConfig cfg_;
     bool initialized_ = false;
@@ -146,16 +161,7 @@ private:
     int64_t last_face_ms_ = 0;
 
     // Movement telemetry (drives fluid/flame/fireball reactive masks)
-    bool has_motion_update_ = false;
-    int64_t motion_last_update_ms_ = 0;
-    bool has_motion_prev_ = false;
-    float motion_prev_x_ = 0.5f;
-    float motion_prev_y_ = 0.5f;
-    float motion_prev_h_ = 0.25f;
-    int64_t motion_prev_face_ms_ = 0;
-    float motion_vx_ = 0.0f;
-    float motion_vy_ = 0.0f;
-    float motion_energy_ = 0.0f;
+    FaceMotionTracker motion_{};
 };
 
 // Serialize FramingState to compact single-line JSON (for /api/framing/state and /api/framing/events).

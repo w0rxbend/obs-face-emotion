@@ -1,0 +1,90 @@
+#pragma once
+
+#include <array>
+
+namespace ofe {
+
+struct FaceLandmark {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+struct FaceBox {
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float x2 = 0.0f;
+    float y2 = 0.0f;
+    float score = 0.0f;
+    bool has_landmarks = false;
+    // Standard 5-point landmarks: 0=left_eye, 1=right_eye, 2=nose, 3=left_mouth, 4=right_mouth
+    std::array<FaceLandmark, 5> landmarks{};
+};
+
+enum class FaceModelKind {
+    Scrfd10gKps,    // Best accuracy & landmark stability (640px dynamic, 8.1 MB)
+    Scrfd2_5gKps,   // Fast high-accuracy (640px dynamic, 1.6 MB)
+    RetinaFace320,  // Ultra-lightweight legacy fallback (320px, 834 KB)
+};
+
+constexpr int kNumEmotions = 8;
+
+inline constexpr std::array<const char*, kNumEmotions> kEmotionNames = {
+    "Anger",
+    "Contempt",
+    "Disgust",
+    "Fear",
+    "Happiness",
+    "Neutral",
+    "Sadness",
+    "Surprise",
+};
+
+inline constexpr std::array<const char*, kNumEmotions> kEmotionEmojis = {
+    "😠",
+    "😒",
+    "🤢",
+    "😨",
+    "😄",
+    "😐",
+    "😢",
+    "😲",
+};
+
+struct EmotionPrediction {
+    std::array<float, kNumEmotions> logits{};
+    std::array<float, kNumEmotions> probs{};
+    int top_index = 5; // Neutral
+    float top_confidence = 0.0f;
+    bool has_va = false;
+    float valence = 0.0f;
+    float arousal = 0.0f;
+};
+
+enum class EmotionModelKind {
+    MbfVaMtl,         // 112x112, mean=0.5, std=0.5, 8 emotions + Valence/Arousal
+    EnetB0BestVgaf,   // 224x224, ImageNet mean/std, 8 emotions
+};
+
+struct HandPoint {
+    float x = 0.0f; // pixel X in source image
+    float y = 0.0f; // pixel Y in source image
+    float z = 0.0f; // relative depth from MediaPipe landmark model
+};
+
+struct HandLandmarks {
+    float palm_score = 0.0f;
+    float landmark_score = 0.0f;
+    float cx = 0.0f; // center X in source pixels
+    float cy = 0.0f; // center Y in source pixels
+    float size = 0.0f;
+    // Standard MediaPipe 21 hand landmarks:
+    // 0: wrist
+    // 1-4: thumb (CMC, MCP, IP, TIP)
+    // 5-8: index (MCP, PIP, DIP, TIP)
+    // 9-12: middle (MCP, PIP, DIP, TIP)
+    // 13-16: ring (MCP, PIP, DIP, TIP)
+    // 17-20: pinky (MCP, PIP, DIP, TIP)
+    std::array<HandPoint, 21> points{};
+};
+
+} // namespace ofe

@@ -1,37 +1,15 @@
 #pragma once
 
-#include <array>
+#include "features/vision_types.hpp"
+#include "vision/embedded_models.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "vision/embedded_models.hpp"
-
 namespace ofe {
-
-struct HandPoint {
-    float x = 0.0f; // pixel X in source image
-    float y = 0.0f; // pixel Y in source image
-    float z = 0.0f; // relative depth from MediaPipe landmark model
-};
-
-struct HandLandmarks {
-    float palm_score = 0.0f;
-    float landmark_score = 0.0f;
-    float cx = 0.0f; // center X in source pixels
-    float cy = 0.0f; // center Y in source pixels
-    float size = 0.0f;
-    // Standard MediaPipe 21 hand landmarks:
-    // 0: wrist
-    // 1-4: thumb (CMC, MCP, IP, TIP)
-    // 5-8: index (MCP, PIP, DIP, TIP)
-    // 9-12: middle (MCP, PIP, DIP, TIP)
-    // 13-16: ring (MCP, PIP, DIP, TIP)
-    // 17-20: pinky (MCP, PIP, DIP, TIP)
-    std::array<HandPoint, 21> points{};
-};
 
 class HandDetector {
 public:

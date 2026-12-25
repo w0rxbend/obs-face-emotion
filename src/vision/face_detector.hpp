@@ -1,37 +1,15 @@
 #pragma once
 
-#include <array>
+#include "features/vision_types.hpp"
+#include "vision/embedded_models.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "vision/embedded_models.hpp"
-
 namespace ofe {
-
-struct FaceLandmark {
-    float x = 0.0f;
-    float y = 0.0f;
-};
-
-struct FaceBox {
-    float x1 = 0.0f;
-    float y1 = 0.0f;
-    float x2 = 0.0f;
-    float y2 = 0.0f;
-    float score = 0.0f;
-    bool has_landmarks = false;
-    // Standard 5-point landmarks: 0=left_eye, 1=right_eye, 2=nose, 3=left_mouth, 4=right_mouth
-    std::array<FaceLandmark, 5> landmarks{};
-};
-
-enum class FaceModelKind {
-    Scrfd10gKps,    // Best accuracy & landmark stability (640px dynamic, 8.1 MB)
-    Scrfd2_5gKps,   // Fast high-accuracy (640px dynamic, 1.6 MB)
-    RetinaFace320,  // Ultra-lightweight legacy fallback (320px, 834 KB)
-};
 
 class FaceDetector {
 public:
