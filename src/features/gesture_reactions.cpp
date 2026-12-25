@@ -336,20 +336,24 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
             if (!release_tracking_) {
                 release_start_ms_ = now_ms;
                 release_tracking_ = true;
-            } else if ((now_ms - release_start_ms_) >= cfg_.release_ms) {
+            } else if (saturating_sub_i64(now_ms, release_start_ms_) >= cfg_.release_ms) {
                 wait_release_ = false;
                 release_tracking_ = false;
                 pending_ = ReactionKind::None;
                 release_start_ms_ = 0;
             }
-        } else if (pending_ != ReactionKind::None && (now_ms - pending_last_seen_ms_) > cfg_.flicker_ms) {
+        } else if (pending_ != ReactionKind::None &&
+                   saturating_sub_i64(now_ms, pending_last_seen_ms_) > cfg_.flicker_ms) {
             pending_ = ReactionKind::None;
         }
         state_.candidate_id = reaction_id_str(pending_);
         const bool in_cooldown = (state_.trigger_id > 0) && (now_ms < cooldown_until_ms_);
-        state_.hold_progress = (pending_ != ReactionKind::None && !wait_release_ && !in_cooldown)
-                                   ? std::clamp(static_cast<float>(now_ms - pending_start_ms_) / static_cast<float>(cfg_.hold_ms), 0.0f, 1.0f)
-                                   : 0.0f;
+        state_.hold_progress =
+            (pending_ != ReactionKind::None && !wait_release_ && !in_cooldown)
+                ? std::clamp(static_cast<float>(saturating_sub_i64(now_ms, pending_start_ms_)) /
+                                 static_cast<float>(cfg_.hold_ms),
+                             0.0f, 1.0f)
+                : 0.0f;
         return state_;
     }
 
@@ -378,7 +382,7 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
         pending_ = cand;
         pending_last_seen_ms_ = now_ms;
     } else if (is_two_hand_demotion(pending_, cand) &&
-               (now_ms - pending_last_seen_ms_) <= cfg_.flicker_ms) {
+               saturating_sub_i64(now_ms, pending_last_seen_ms_) <= cfg_.flicker_ms) {
         // Ignore brief 1-hand flicker while holding a 2-hand gesture,
         // but do not fire the 2-hand reaction until 2 hands are confirmed again.
         confirmed_this_frame = false;
@@ -389,7 +393,7 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
     }
 
     state_.candidate_id = reaction_id_str(pending_);
-    const int64_t held = now_ms - pending_start_ms_;
+    const int64_t held = saturating_sub_i64(now_ms, pending_start_ms_);
     state_.hold_progress = std::clamp(static_cast<float>(held) / static_cast<float>(cfg_.hold_ms), 0.0f, 1.0f);
 
     if (confirmed_this_frame && held >= cfg_.hold_ms) {

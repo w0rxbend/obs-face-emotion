@@ -58,10 +58,22 @@ bool JpegEncoder::encode_rgb(const uint8_t* rgb, int width, int height, int qual
     }
 
     unsigned long jpeg_size = buf_cap_;
+    unsigned char* dst = buf_;
     if (tjCompress2(tj_handle_, rgb, width, 0, height, TJPF_RGB,
-                    &buf_, &jpeg_size, TJSAMP_420, q,
+                    &dst, &jpeg_size, TJSAMP_420, q,
                     TJFLAG_FASTDCT | TJFLAG_NOREALLOC) != 0) {
-        err = std::string("JPEG encode error: ") + tjGetErrorStr2(tj_handle_);
+        const char* tj_err = tjGetErrorStr2(tj_handle_);
+        err = std::string("JPEG encode error: ") + (tj_err ? tj_err : "unknown TurboJPEG error");
+        if (dst && dst != buf_) {
+            tjFree(dst);
+        }
+        return false;
+    }
+    if (dst != buf_) {
+        if (dst) {
+            tjFree(dst);
+        }
+        err = "JPEG encoder unexpectedly reallocated output buffer";
         return false;
     }
     if (jpeg_size == 0 || jpeg_size > buf_cap_) {

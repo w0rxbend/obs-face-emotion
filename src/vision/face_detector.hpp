@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -59,7 +60,7 @@ public:
                           bool use_vulkan, int cpu_threads, std::string& err, int target_size = 480);
 
     std::vector<FaceBox> detect_rgb(const uint8_t* rgb, int width, int height,
-                                    float conf_thres = 0.45f, float nms_thres = 0.4f);
+                                    float conf_thres = 0.45f, float nms_thres = 0.4f) const;
 
     bool is_loaded() const { return loaded_; }
     std::string model_name() const { return model_name_; }
@@ -67,12 +68,15 @@ public:
 
 private:
     void prepare_metadata(FaceModelKind kind, int target_size);
-    bool probe_inference();
-    void warmup();
+    bool load_with_backend(bool use_vulkan, int cpu_threads,
+                           const std::function<bool(std::string&)>& load_net,
+                           std::string& err);
+    bool probe_inference() const;
+    void warmup() const;
     std::vector<FaceBox> detect_scrfd(const uint8_t* rgb, int width, int height,
-                                      float conf_thres, float nms_thres);
+                                      float conf_thres, float nms_thres) const;
     std::vector<FaceBox> detect_retinaface(const uint8_t* rgb, int width, int height,
-                                           float conf_thres, float nms_thres);
+                                           float conf_thres, float nms_thres) const;
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

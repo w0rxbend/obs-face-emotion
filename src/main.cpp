@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -115,6 +116,12 @@ bool path_exists(const std::filesystem::path& p) {
     return std::filesystem::exists(p, ec) && !ec;
 }
 
+bool model_pair_exists(const std::filesystem::path& dir, std::string_view stem) {
+    const std::string base(stem);
+    return path_exists(dir / (base + ".ncnn.param")) &&
+           path_exists(dir / (base + ".ncnn.bin"));
+}
+
 std::string find_models_dir(const char* argv0, const std::string& cli_dir) {
     namespace fs = std::filesystem;
     if (!cli_dir.empty()) return cli_dir;
@@ -129,11 +136,12 @@ std::string find_models_dir(const char* argv0, const std::string& cli_dir) {
     }
     candidates.emplace_back("models");
     for (const auto& c : candidates) {
-        if (path_exists(c / "scrfd_10g_kps.ncnn.param") ||
-            path_exists(c / "scrfd_2.5g_kps.ncnn.param") ||
-            path_exists(c / "RetinaFace_mobile320.ncnn.param") ||
-            path_exists(c / "palm_full.ncnn.param") ||
-            path_exists(c / "enet_b0_8_best_vgaf.ncnn.param")) {
+        if (model_pair_exists(c, "scrfd_10g_kps") ||
+            model_pair_exists(c, "scrfd_2.5g_kps") ||
+            model_pair_exists(c, "RetinaFace_mobile320") ||
+            (model_pair_exists(c, "palm_full") && model_pair_exists(c, "hand_full")) ||
+            model_pair_exists(c, "enet_b0_8_best_vgaf") ||
+            model_pair_exists(c, "mbf_va_mtl")) {
             return c.string();
         }
     }
@@ -260,65 +268,92 @@ struct LoadedModels {
 bool load_face_model(const ofe::AppConfig& cfg, const std::string& models_dir,
                      std::unique_ptr<ofe::FaceDetector>& detector, std::string& err) {
     namespace fs = std::filesystem;
-    detector = std::make_unique<ofe::FaceDetector>();
+    auto local_detector = std::make_unique<ofe::FaceDetector>();
     ofe::FaceModelKind active_kind = cfg.face_model_kind;
     std::string active_name = cfg.face_model;
 
     const ofe::EmbeddedModelData* emb =
         cfg.models_dir.empty() ? ofe::find_embedded_model(active_name) : nullptr;
     if (emb) {
-        return detector->load_from_memory(active_kind, *emb,
-                                          cfg.use_vulkan, cfg.threads, err, cfg.face_input_size);
+        if (!local_detector->load_from_memory(active_kind, *emb,
+                                              cfg.use_vulkan, cfg.threads, err, cfg.face_input_size)) {
+            return false;
+        }
+        detector = std::move(local_detector);
+        return true;
     }
 
-    if (!path_exists(fs::path(models_dir) / (active_name + ".ncnn.param")) &&
+    const fs::path dir(models_dir);
+    if (!model_pair_exists(dir, active_name) &&
         active_kind != ofe::FaceModelKind::RetinaFace320 &&
-        path_exists(fs::path(models_dir) / "RetinaFace_mobile320.ncnn.param")) {
+        model_pair_exists(dir, "RetinaFace_mobile320")) {
         std::cerr << "Warning: " << active_name << " not found in " << models_dir
                   << ", falling back to RetinaFace_mobile320\n";
         active_kind = ofe::FaceModelKind::RetinaFace320;
         active_name = "RetinaFace_mobile320";
     }
-    return detector->load(active_kind,
-                          models_dir + "/" + active_name + ".ncnn.param",
-                          models_dir + "/" + active_name + ".ncnn.bin",
-                          cfg.use_vulkan, cfg.threads, err, cfg.face_input_size);
+    if (!local_detector->load(active_kind,
+                              (dir / (active_name + ".ncnn.param")).string(),
+                              (dir / (active_name + ".ncnn.bin")).string(),
+                              cfg.use_vulkan, cfg.threads, err, cfg.face_input_size)) {
+        return false;
+    }
+    detector = std::move(local_detector);
+    return true;
 }
 
 bool load_emotion_model(const ofe::AppConfig& cfg, const std::string& models_dir,
                         std::unique_ptr<ofe::EmotionClassifier>& classifier, std::string& err) {
-    classifier = std::make_unique<ofe::EmotionClassifier>();
+    namespace fs = std::filesystem;
+    auto local_classifier = std::make_unique<ofe::EmotionClassifier>();
     const ofe::EmbeddedModelData* emb =
         cfg.models_dir.empty() ? ofe::find_embedded_model(cfg.emotion_model) : nullptr;
     if (emb) {
-        return classifier->load_from_memory(cfg.emotion_model_kind, *emb,
-                                            cfg.use_vulkan, cfg.threads, err);
+        if (!local_classifier->load_from_memory(cfg.emotion_model_kind, *emb,
+                                                cfg.use_vulkan, cfg.threads, err)) {
+            return false;
+        }
+        classifier = std::move(local_classifier);
+        return true;
     }
-    return classifier->load(cfg.emotion_model_kind,
-                            models_dir + "/" + cfg.emotion_model + ".ncnn.param",
-                            models_dir + "/" + cfg.emotion_model + ".ncnn.bin",
-                            cfg.use_vulkan, cfg.threads, err);
+    const fs::path dir(models_dir);
+    if (!local_classifier->load(cfg.emotion_model_kind,
+                                (dir / (cfg.emotion_model + ".ncnn.param")).string(),
+                                (dir / (cfg.emotion_model + ".ncnn.bin")).string(),
+                                cfg.use_vulkan, cfg.threads, err)) {
+        return false;
+    }
+    classifier = std::move(local_classifier);
+    return true;
 }
 
 bool load_hand_models(const ofe::AppConfig& cfg, const std::string& models_dir,
                       LoadedModels& models, std::string& err) {
+    namespace fs = std::filesystem;
     const bool use_embedded = cfg.models_dir.empty();
     const ofe::EmbeddedModelData* palm_emb = use_embedded ? ofe::find_embedded_model("palm_full") : nullptr;
     const ofe::EmbeddedModelData* hand_emb = use_embedded ? ofe::find_embedded_model("hand_full") : nullptr;
     if (palm_emb && hand_emb) {
-        models.hand_detector = std::make_unique<ofe::HandDetector>();
-        return models.hand_detector->load_from_memory(
-            *palm_emb, *hand_emb, cfg.use_vulkan, cfg.threads, err);
+        auto local_hand = std::make_unique<ofe::HandDetector>();
+        if (!local_hand->load_from_memory(*palm_emb, *hand_emb, cfg.use_vulkan, cfg.threads, err)) {
+            return false;
+        }
+        models.hand_detector = std::move(local_hand);
+        return true;
     }
 
-    const std::string palm_p = models_dir + "/palm_full.ncnn.param";
-    const std::string palm_b = models_dir + "/palm_full.ncnn.bin";
-    const std::string hand_p = models_dir + "/hand_full.ncnn.param";
-    const std::string hand_b = models_dir + "/hand_full.ncnn.bin";
-    if (path_exists(palm_p) && path_exists(palm_b) && path_exists(hand_p) && path_exists(hand_b)) {
-        models.hand_detector = std::make_unique<ofe::HandDetector>();
-        return models.hand_detector->load(palm_p, palm_b, hand_p, hand_b,
-                                          cfg.use_vulkan, cfg.threads, err);
+    const fs::path dir(models_dir);
+    if (model_pair_exists(dir, "palm_full") && model_pair_exists(dir, "hand_full")) {
+        auto local_hand = std::make_unique<ofe::HandDetector>();
+        if (!local_hand->load((dir / "palm_full.ncnn.param").string(),
+                              (dir / "palm_full.ncnn.bin").string(),
+                              (dir / "hand_full.ncnn.param").string(),
+                              (dir / "hand_full.ncnn.bin").string(),
+                              cfg.use_vulkan, cfg.threads, err)) {
+            return false;
+        }
+        models.hand_detector = std::move(local_hand);
+        return true;
     }
 
     std::cerr << "Warning: hand gesture models (palm_full/hand_full) not found in "
@@ -336,15 +371,29 @@ bool load_models(const ofe::AppConfig& cfg, const char* argv0,
         err = "Interrupted";
         return false;
     }
-    if (need_face && !load_face_model(cfg, models_dir, models.detector, err)) {
-        return false;
+    if (need_face) {
+        bool ok = false;
+        {
+            ScopedStopSignalMask sig_mask;
+            ok = load_face_model(cfg, models_dir, models.detector, err);
+        }
+        if (!ok) {
+            return false;
+        }
     }
     if (stop_requested()) {
         err = "Interrupted";
         return false;
     }
-    if (cfg.enable_emotion && !load_emotion_model(cfg, models_dir, models.classifier, err)) {
-        return false;
+    if (cfg.enable_emotion) {
+        bool ok = false;
+        {
+            ScopedStopSignalMask sig_mask;
+            ok = load_emotion_model(cfg, models_dir, models.classifier, err);
+        }
+        if (!ok) {
+            return false;
+        }
     }
     if (stop_requested()) {
         err = "Interrupted";
@@ -352,8 +401,15 @@ bool load_models(const ofe::AppConfig& cfg, const char* argv0,
     }
 
     models.reactions_active = cfg.enable_reactions;
-    if (models.reactions_active && !load_hand_models(cfg, models_dir, models, err)) {
-        return false;
+    if (models.reactions_active) {
+        bool ok = false;
+        {
+            ScopedStopSignalMask sig_mask;
+            ok = load_hand_models(cfg, models_dir, models, err);
+        }
+        if (!ok) {
+            return false;
+        }
     }
     if (stop_requested()) {
         err = "Interrupted";
@@ -452,48 +508,6 @@ void print_startup_banner(const ofe::AppConfig& cfg,
     std::cout << "Press Ctrl+C to stop.\n";
 }
 
-struct ControlContext {
-    ofe::AutoFramer& auto_framer;
-    ofe::FrameMotionMeter& frame_motion;
-    ofe::NeutralCalibrator& calibrator;
-    ofe::ReactionTrigger& reaction_trigger;
-    ofe::ReactionState& last_reaction_state;
-    bool reactions_active = false;
-};
-
-void poll_control_requests(const ofe::AppConfig& cfg,
-                           ofe::ObsServer& server,
-                           ControlContext& ctx,
-                           int64_t poll_ms) {
-    if (cfg.enable_emotion && server.take_calibrate_request()) {
-        ctx.calibrator.start(poll_ms);
-        if (!cfg.quiet) {
-            std::cout << "\nRecalibrating neutral baseline (" << cfg.calibrate_ms
-                      << "ms) — look relaxed at your screen...\n";
-        }
-    }
-    if (cfg.enable_emotion && server.take_calibrate_reset_request()) {
-        ctx.calibrator.reset();
-        if (!cfg.quiet) {
-            std::cout << "\nNeutral calibration reset.\n";
-        }
-    }
-    if (cfg.enable_camera && server.take_framing_reset_request()) {
-        ctx.auto_framer.reset();
-        ctx.frame_motion.reset();
-        if (!cfg.quiet) {
-            std::cout << "\nAuto-framing reset.\n";
-        }
-    }
-    if (ctx.reactions_active) {
-        const auto manual_rk = server.take_manual_reaction_request();
-        if (manual_rk != ofe::ReactionKind::None) {
-            ctx.last_reaction_state = ctx.reaction_trigger.trigger_manual(manual_rk, poll_ms);
-            server.publish_reaction(ctx.last_reaction_state);
-        }
-    }
-}
-
 struct LiveStatus {
     uint64_t frame_count = 0;
     bool has_detector = false;
@@ -528,14 +542,18 @@ void print_live_status(const ofe::AppConfig& cfg, const LiveStatus& st) {
                                               : st.reaction_state->candidate_id.c_str());
     }
     if (cfg.enable_emotion && st.emo_state) {
-        std::string status_txt = "hidden";
+        char status_buf[64];
         if (st.emo_state->calibrating) {
-            status_txt = "CALIBRATING (" + std::to_string(st.calibration_samples) + ")";
+            std::snprintf(status_buf, sizeof(status_buf), "CALIBRATING (%d)", st.calibration_samples);
         } else if (st.emo_state->visible) {
-            status_txt = st.emo_state->emotion + " " + st.emo_state->emoji + " " +
-                         std::to_string(static_cast<int>(st.emo_state->confidence * 100)) + "%";
+            std::snprintf(status_buf, sizeof(status_buf), "%s %s %d%%",
+                          st.emo_state->emotion.c_str(),
+                          st.emo_state->emoji.c_str(),
+                          static_cast<int>(st.emo_state->confidence * 100));
+        } else {
+            std::snprintf(status_buf, sizeof(status_buf), "hidden");
         }
-        std::printf(" | emo: %-18s", status_txt.c_str());
+        std::printf(" | emo: %-18s", status_buf);
     }
     std::printf("   ");
     std::fflush(stdout);
@@ -591,12 +609,12 @@ CaptureAction attempt_camera_reopen(const ofe::AppConfig& cfg,
     }
 
     const int64_t backoff_ms = std::min<int64_t>(1000, 250 * std::min(health.reopen_attempts + 1, 4));
+    camera.close();
     if (!sleep_interruptible_ms(backoff_ms)) {
         return CaptureAction::Stopped;
     }
 
     ++health.reopen_attempts;
-    camera.close();
     std::string reopen_err;
     if (camera.open(health.device_path, cfg.width, cfg.height, cfg.fps, reopen_err)) {
         std::cerr << "\nInfo: reconnected camera " << health.device_path << " (" << camera.width()
@@ -736,91 +754,217 @@ int run_single_image(const ofe::AppConfig& cfg,
     return 0;
 }
 
-struct EmotionRuntime {
-    ofe::EmotionClassifier* classifier = nullptr;
-    ofe::EmotionTrigger& trigger;
-    ofe::NeutralCalibrator& calibrator;
-    bool is_scrfd = true;
+struct LiveSessionPipeline {
+    const ofe::AppConfig& cfg;
+    const LoadedModels& models;
+    ofe::V4L2Camera& camera;
+    ofe::ObsServer& server;
+    ofe::AsyncVideoWorker& video_worker;
+    ofe::AutoFrameConfig effective_framing;
+    int out_w = 0;
+    int out_h = 0;
+    bool is_scrfd = false;
+    ofe::AutoFramer auto_framer;
+    ofe::FrameMotionMeter frame_motion;
+    ofe::EmotionTrigger emotion_trigger;
+    ofe::NeutralCalibrator calibrator;
+    ofe::ReactionTrigger reaction_trigger;
+    ofe::EmotionState emotion_state{};
+    ofe::ReactionState reaction_state{};
+    uint64_t frame_count = 0;
+    uint64_t motion_only_seq = 0;
+    double det_ms_ema = 0.0;
+    double emo_ms_ema = 0.0;
+    double hand_ms_ema = 0.0;
+    int64_t last_print_ms = 0;
+    CaptureHealth capture_health;
+    int exit_code = 0;
 };
 
-double process_emotion_frame(const ofe::AppConfig& cfg,
-                             const ofe::FrameRGB& frame,
-                             const std::vector<ofe::FaceBox>& faces,
-                             const ofe::FramingResult& framing,
-                             int64_t now_ms,
-                             EmotionRuntime& emo_rt,
-                             ofe::ObsServer& server,
-                             ofe::EmotionState& out_state) {
-    out_state = ofe::EmotionState{};
-    if (!cfg.enable_emotion || !emo_rt.classifier) {
+struct LiveFrameContext {
+    const ofe::FrameRGB& frame;
+    const std::vector<ofe::FaceBox>& faces;
+    const ofe::FramingResult& framing;
+    int64_t now_ms = 0;
+};
+
+void poll_control_requests(LiveSessionPipeline& pipe, int64_t poll_ms) {
+    if (pipe.cfg.enable_emotion && pipe.server.take_calibrate_request()) {
+        pipe.calibrator.start(poll_ms);
+        if (!pipe.cfg.quiet) {
+            std::cout << "\nRecalibrating neutral baseline (" << pipe.cfg.calibrate_ms
+                      << "ms) — look relaxed at your screen...\n";
+        }
+    }
+    if (pipe.cfg.enable_emotion && pipe.server.take_calibrate_reset_request()) {
+        pipe.calibrator.reset();
+        if (!pipe.cfg.quiet) {
+            std::cout << "\nNeutral calibration reset.\n";
+        }
+    }
+    if (pipe.cfg.enable_camera && pipe.server.take_framing_reset_request()) {
+        pipe.auto_framer.reset();
+        pipe.frame_motion.reset();
+        if (!pipe.cfg.quiet) {
+            std::cout << "\nAuto-framing reset.\n";
+        }
+    }
+    if (pipe.models.reactions_active) {
+        const auto manual_rk = pipe.server.take_manual_reaction_request();
+        if (manual_rk != ofe::ReactionKind::None) {
+            pipe.reaction_state = pipe.reaction_trigger.trigger_manual(manual_rk, poll_ms);
+            pipe.server.publish_reaction(pipe.reaction_state);
+        }
+    }
+}
+
+bool sync_video_worker_dimensions(LiveSessionPipeline& pipe) {
+    if (!pipe.cfg.enable_camera) {
+        return true;
+    }
+    int new_out_w = 0;
+    int new_out_h = 0;
+    ofe::compute_output_dimensions(pipe.camera.width(), pipe.camera.height(),
+                                   pipe.effective_framing.target_aspect,
+                                   pipe.cfg.req_frame_width, pipe.cfg.req_frame_height,
+                                   new_out_w, new_out_h);
+    if (new_out_w == pipe.out_w && new_out_h == pipe.out_h) {
+        return true;
+    }
+
+    bool restarted = false;
+    {
+        ScopedStopSignalMask sig_mask;
+        restarted = pipe.video_worker.start(
+            &pipe.server, new_out_w, new_out_h, pipe.cfg.jpeg_quality);
+    }
+    if (!restarted) {
+        if (!stop_requested()) {
+            std::cerr << "\nError: failed to restart async video encoder worker ("
+                      << new_out_w << "x" << new_out_h << ")\n";
+            pipe.exit_code = 1;
+        }
+        return false;
+    }
+    pipe.out_w = new_out_w;
+    pipe.out_h = new_out_h;
+    if (!pipe.cfg.quiet) {
+        std::cerr << "\nInfo: resized video output to " << pipe.out_w << "x" << pipe.out_h << "\n";
+    }
+    return !stop_requested();
+}
+
+bool handle_capture_action(LiveSessionPipeline& pipe, CaptureAction action) {
+    switch (action) {
+        case CaptureAction::FatalExit:
+            pipe.exit_code = 1;
+            return false;
+        case CaptureAction::Stopped:
+            return false;
+        case CaptureAction::Reconnected:
+            pipe.frame_motion.reset();
+            return sync_video_worker_dimensions(pipe);
+        case CaptureAction::Retry:
+            return true;
+    }
+    return true;
+}
+
+ofe::FramingResult update_framing_and_video(LiveSessionPipeline& pipe,
+                                            const ofe::FrameRGB& frame,
+                                            const std::vector<ofe::FaceBox>& faces,
+                                            int64_t now_ms) {
+    const ofe::FrameMotionSample body_motion =
+        pipe.frame_motion.update(frame.data.data(), frame.width, frame.height, now_ms);
+
+    ofe::FramingResult framing{};
+    if (pipe.cfg.enable_camera || pipe.models.detector) {
+        framing = pipe.auto_framer.update(faces, frame.width, frame.height, now_ms);
+        framing.state.camera_enabled = pipe.cfg.enable_camera;
+        ofe::blend_frame_motion(framing.state, body_motion);
+        pipe.server.publish_framing(framing.state);
+        if (pipe.cfg.enable_camera && pipe.server.wants_video_frame()) {
+            pipe.video_worker.submit(frame.data, frame.width, frame.height, framing.crop_px);
+        }
+    } else {
+        ofe::FramingState mstate{};
+        mstate.camera_enabled = false;
+        mstate.auto_frame = false;
+        ofe::blend_frame_motion(mstate, body_motion);
+        mstate.timestamp_ms = now_ms;
+        mstate.seq = ++pipe.motion_only_seq;
+        pipe.server.publish_framing(mstate);
+    }
+    return framing;
+}
+
+double process_emotion_frame(LiveSessionPipeline& pipe, const LiveFrameContext& fctx) {
+    pipe.emotion_state = ofe::EmotionState{};
+    if (!pipe.cfg.enable_emotion || !pipe.models.detector || !pipe.models.classifier) {
         return 0.0;
     }
 
     double emo_ms = 0.0;
-    if (framing.tracked_face_index >= 0 &&
-        static_cast<size_t>(framing.tracked_face_index) < faces.size()) {
-        const auto& f = faces[static_cast<size_t>(framing.tracked_face_index)];
+    if (fctx.framing.tracked_face_index >= 0 &&
+        static_cast<size_t>(fctx.framing.tracked_face_index) < fctx.faces.size()) {
+        const auto& f = fctx.faces[static_cast<size_t>(fctx.framing.tracked_face_index)];
         int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
-        ofe::compute_emotion_roi(f, emo_rt.is_scrfd, frame.width, frame.height, rx1, ry1, rx2, ry2);
+        ofe::compute_emotion_roi(f, pipe.is_scrfd, fctx.frame.width, fctx.frame.height, rx1, ry1, rx2, ry2);
         const auto t_emo0 = std::chrono::steady_clock::now();
-        auto pred = emo_rt.classifier->predict_roi_rgb(
-            frame.data.data(), frame.width, frame.height, rx1, ry1, rx2, ry2);
+        auto pred = pipe.models.classifier->predict_roi_rgb(
+            fctx.frame.data.data(), fctx.frame.width, fctx.frame.height, rx1, ry1, rx2, ry2);
         const auto t_emo1 = std::chrono::steady_clock::now();
         emo_ms = std::chrono::duration<double, std::milli>(t_emo1 - t_emo0).count();
 
-        if (emo_rt.calibrator.is_calibrating()) {
-            const bool finished = emo_rt.calibrator.feed_sample(pred, now_ms);
-            out_state = emo_rt.trigger.update_no_face(now_ms);
-            out_state.calibrating = !finished;
-            out_state.face_box = framing.state.face;
-            out_state.framed_box = framing.state.face_rel;
-            if (finished && !cfg.quiet) {
-                const auto& b = emo_rt.calibrator.baseline();
+        if (pipe.calibrator.is_calibrating()) {
+            const bool finished = pipe.calibrator.feed_sample(pred, fctx.now_ms);
+            pipe.emotion_state = pipe.emotion_trigger.update_no_face(fctx.now_ms);
+            pipe.emotion_state.calibrating = !finished;
+            pipe.emotion_state.face_box = fctx.framing.state.face;
+            pipe.emotion_state.framed_box = fctx.framing.state.face_rel;
+            if (finished && !pipe.cfg.quiet) {
+                const auto& b = pipe.calibrator.baseline();
                 int max_idx = 0;
                 for (int i = 1; i < ofe::kNumEmotions; ++i) {
                     if (b[i] > b[max_idx]) max_idx = i;
                 }
-                std::cout << "\nCalibration complete (" << emo_rt.calibrator.sample_count()
-                          << " samples, removed " << ofe::kEmotionNames[max_idx]
-                          << " resting bias " << std::fixed << std::setprecision(2)
-                          << b[max_idx] << ")\n";
+                std::printf("\nCalibration complete (%d samples, removed %s resting bias %.2f)\n",
+                            pipe.calibrator.sample_count(),
+                            ofe::kEmotionNames[max_idx],
+                            static_cast<double>(b[max_idx]));
+                std::fflush(stdout);
             }
         } else {
-            if (emo_rt.calibrator.is_calibrated()) {
-                pred = emo_rt.calibrator.apply(pred);
+            if (pipe.calibrator.is_calibrated()) {
+                pred = pipe.calibrator.apply(pred);
             }
-            out_state = emo_rt.trigger.update(pred, framing.state.face, now_ms);
-            out_state.framed_box = framing.state.face_rel;
-            out_state.calibrating = false;
+            pipe.emotion_state = pipe.emotion_trigger.update(pred, fctx.framing.state.face, fctx.now_ms);
+            pipe.emotion_state.framed_box = fctx.framing.state.face_rel;
+            pipe.emotion_state.calibrating = false;
         }
     } else {
-        out_state = emo_rt.trigger.update_no_face(now_ms);
-        out_state.calibrating = emo_rt.calibrator.is_calibrating();
+        pipe.emotion_state = pipe.emotion_trigger.update_no_face(fctx.now_ms);
+        pipe.emotion_state.calibrating = pipe.calibrator.is_calibrating();
     }
-    server.publish_emotion(out_state);
+    pipe.server.publish_emotion(pipe.emotion_state);
     return emo_ms;
 }
 
-double process_reactions_frame(const ofe::AppConfig& cfg,
+double process_reactions_frame(LiveSessionPipeline& pipe,
                                const ofe::FrameRGB& frame,
-                               uint64_t frame_count,
-                               int64_t now_ms,
-                               const LoadedModels& models,
-                               ofe::ReactionTrigger& reaction_trigger,
-                               ofe::ObsServer& server,
-                               ofe::ReactionState& last_reaction_state) {
-    if (!models.reactions_active || !models.hand_detector) {
+                               int64_t now_ms) {
+    if (!pipe.models.reactions_active || !pipe.models.hand_detector) {
         return 0.0;
     }
-    if (cfg.hand_skip > 1 && (frame_count % static_cast<uint64_t>(cfg.hand_skip) != 0)) {
+    if (pipe.cfg.hand_skip > 1 && (pipe.frame_count % static_cast<uint64_t>(pipe.cfg.hand_skip) != 0)) {
         return 0.0;
     }
     const auto th0 = std::chrono::steady_clock::now();
-    const auto hands = models.hand_detector->detect_rgb(
-        frame.data.data(), frame.width, frame.height, cfg.hand_conf, 2);
+    const auto hands = pipe.models.hand_detector->detect_rgb(
+        frame.data.data(), frame.width, frame.height, pipe.cfg.hand_conf, 2);
     const auto th1 = std::chrono::steady_clock::now();
-    last_reaction_state = reaction_trigger.update(hands, frame.width, frame.height, now_ms);
-    server.publish_reaction(last_reaction_state);
+    pipe.reaction_state = pipe.reaction_trigger.update(hands, frame.width, frame.height, now_ms);
+    pipe.server.publish_reaction(pipe.reaction_state);
     return std::chrono::duration<double, std::milli>(th1 - th0).count();
 }
 
@@ -917,61 +1061,36 @@ int run_live_session(const ofe::AppConfig& cfg,
         camera,
         server);
 
-    ofe::AutoFramer auto_framer(effective_framing);
-    ofe::EmotionTrigger trigger(cfg.trigger);
-    ofe::ReactionTrigger reaction_trigger(cfg.reactions);
-    ofe::NeutralCalibrator calibrator(cfg.calibrate_ms, cfg.neutral_bias);
+    LiveSessionPipeline pipe{
+        .cfg = cfg,
+        .models = models,
+        .camera = camera,
+        .server = server,
+        .video_worker = video_worker,
+        .effective_framing = effective_framing,
+        .out_w = out_w,
+        .out_h = out_h,
+        .is_scrfd = models.detector && (models.detector->model_name() != "RetinaFace_mobile320"),
+        .auto_framer = ofe::AutoFramer(effective_framing),
+        .frame_motion = ofe::FrameMotionMeter{},
+        .emotion_trigger = ofe::EmotionTrigger(cfg.trigger),
+        .calibrator = ofe::NeutralCalibrator(cfg.calibrate_ms, cfg.neutral_bias),
+        .reaction_trigger = ofe::ReactionTrigger(cfg.reactions),
+        .capture_health = CaptureHealth{device_path},
+    };
     if (cfg.enable_emotion && cfg.calibrate) {
-        calibrator.start(steady_now_ms());
+        pipe.calibrator.start(steady_now_ms());
     }
 
-    const bool is_scrfd =
-        models.detector && (models.detector->model_name() != "RetinaFace_mobile320");
-    EmotionRuntime emo_rt{
-        (cfg.enable_emotion && models.detector) ? models.classifier.get() : nullptr,
-        trigger,
-        calibrator,
-        is_scrfd,
-    };
-
     ofe::FrameRGB frame;
-    uint64_t frame_count = 0;
-    double det_ms_ema = 0.0;
-    double emo_ms_ema = 0.0;
-    double hand_ms_ema = 0.0;
-    ofe::FrameMotionMeter frame_motion;
-    uint64_t motion_only_seq = 0;
-
-    int64_t last_print_ms = 0;
-    ofe::ReactionState last_reaction_state{};
-    CaptureHealth capture_health{device_path};
     std::string gerr;
-    int exit_code = 0;
-
-    ControlContext ctrl_ctx{
-        auto_framer,
-        frame_motion,
-        calibrator,
-        reaction_trigger,
-        last_reaction_state,
-        models.reactions_active,
-    };
 
     while (!stop_requested()) {
-        const int64_t poll_ms = steady_now_ms();
-        poll_control_requests(cfg, server, ctrl_ctx, poll_ms);
+        poll_control_requests(pipe, steady_now_ms());
 
-        if (capture_health.needs_reopen) {
-            const CaptureAction action = attempt_camera_reopen(cfg, camera, capture_health);
-            if (action == CaptureAction::FatalExit) {
-                exit_code = 1;
+        if (pipe.capture_health.needs_reopen) {
+            if (!handle_capture_action(pipe, attempt_camera_reopen(cfg, camera, pipe.capture_health))) {
                 break;
-            }
-            if (action == CaptureAction::Stopped) {
-                break;
-            }
-            if (action == CaptureAction::Reconnected) {
-                frame_motion.reset();
             }
             continue;
         }
@@ -980,20 +1099,13 @@ int run_live_session(const ofe::AppConfig& cfg,
         if (!camera.grab_rgb(frame, 500, gerr)) {
             const int64_t elapsed_ms = steady_now_ms() - grab_start_ms;
             const CaptureAction action =
-                handle_grab_failure(cfg, camera, capture_health, GrabFailure{gerr, elapsed_ms});
-            if (action == CaptureAction::FatalExit) {
-                exit_code = 1;
+                handle_grab_failure(cfg, camera, pipe.capture_health, GrabFailure{gerr, elapsed_ms});
+            if (!handle_capture_action(pipe, action)) {
                 break;
-            }
-            if (action == CaptureAction::Stopped) {
-                break;
-            }
-            if (action == CaptureAction::Reconnected) {
-                frame_motion.reset();
             }
             continue;
         }
-        capture_health.record_success();
+        pipe.capture_health.record_success();
 
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<ofe::FaceBox> faces;
@@ -1004,61 +1116,36 @@ int run_live_session(const ofe::AppConfig& cfg,
         const auto t1 = std::chrono::steady_clock::now();
         const int64_t now_ms = steady_now_ms();
 
-        const ofe::FrameMotionSample body_motion =
-            frame_motion.update(frame.data.data(), frame.width, frame.height, now_ms);
-
-        ofe::FramingResult framing{};
-        if (cfg.enable_camera || models.detector) {
-            framing = auto_framer.update(faces, frame.width, frame.height, now_ms);
-            framing.state.camera_enabled = cfg.enable_camera;
-            ofe::blend_frame_motion(framing.state, body_motion);
-            server.publish_framing(framing.state);
-            if (cfg.enable_camera && server.wants_video_frame()) {
-                video_worker.submit(frame.data, frame.width, frame.height, framing.crop_px);
-            }
-        } else {
-            ofe::FramingState mstate{};
-            mstate.camera_enabled = false;
-            mstate.auto_frame = false;
-            ofe::blend_frame_motion(mstate, body_motion);
-            mstate.timestamp_ms = now_ms;
-            mstate.seq = ++motion_only_seq;
-            server.publish_framing(mstate);
-        }
-
-        ofe::EmotionState emo_state{};
-        const double emo_ms =
-            process_emotion_frame(cfg, frame, faces, framing, now_ms, emo_rt, server, emo_state);
-
-        const double hand_ms = process_reactions_frame(
-            cfg, frame, frame_count, now_ms, models, reaction_trigger, server, last_reaction_state);
+        const ofe::FramingResult framing = update_framing_and_video(pipe, frame, faces, now_ms);
+        const double emo_ms = process_emotion_frame(pipe, LiveFrameContext{frame, faces, framing, now_ms});
+        const double hand_ms = process_reactions_frame(pipe, frame, now_ms);
 
         const double det_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        det_ms_ema = (det_ms_ema == 0.0) ? det_ms : (0.85 * det_ms_ema + 0.15 * det_ms);
-        emo_ms_ema = (emo_ms_ema == 0.0) ? emo_ms : (0.85 * emo_ms_ema + 0.15 * emo_ms);
+        pipe.det_ms_ema = (pipe.det_ms_ema == 0.0) ? det_ms : (0.85 * pipe.det_ms_ema + 0.15 * det_ms);
+        pipe.emo_ms_ema = (pipe.emo_ms_ema == 0.0) ? emo_ms : (0.85 * pipe.emo_ms_ema + 0.15 * emo_ms);
         if (hand_ms > 0.0) {
-            hand_ms_ema = (hand_ms_ema == 0.0) ? hand_ms : (0.85 * hand_ms_ema + 0.15 * hand_ms);
+            pipe.hand_ms_ema = (pipe.hand_ms_ema == 0.0) ? hand_ms : (0.85 * pipe.hand_ms_ema + 0.15 * hand_ms);
         }
-        ++frame_count;
+        ++pipe.frame_count;
 
-        if (!cfg.quiet && (now_ms - last_print_ms >= 200)) {
-            last_print_ms = now_ms;
+        if (!cfg.quiet && (now_ms - pipe.last_print_ms >= 200)) {
+            pipe.last_print_ms = now_ms;
             print_live_status(cfg, LiveStatus{
-                frame_count,
+                pipe.frame_count,
                 models.detector != nullptr,
                 models.reactions_active,
-                det_ms_ema,
-                emo_ms_ema,
-                hand_ms_ema,
+                pipe.det_ms_ema,
+                pipe.emo_ms_ema,
+                pipe.hand_ms_ema,
                 server.video_client_count(),
                 framing.state.zoom,
-                calibrator.sample_count(),
-                &emo_state,
-                &last_reaction_state,
+                pipe.calibrator.sample_count(),
+                &pipe.emotion_state,
+                &pipe.reaction_state,
             });
         }
 
-        if (cfg.max_frames > 0 && frame_count >= static_cast<uint64_t>(cfg.max_frames)) {
+        if (cfg.max_frames > 0 && pipe.frame_count >= static_cast<uint64_t>(cfg.max_frames)) {
             break;
         }
     }
@@ -1067,7 +1154,7 @@ int run_live_session(const ofe::AppConfig& cfg,
     video_worker.stop();
     server.stop();
     camera.close();
-    return exit_code;
+    return pipe.exit_code;
 }
 
 } // namespace

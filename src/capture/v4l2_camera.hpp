@@ -82,6 +82,7 @@ private:
     bool disconnected_ = false;
     std::vector<MmapBuffer> buffers_;
     void* tj_handle_ = nullptr;
+    std::vector<uint8_t> decode_scratch_;
 };
 
 } // namespace ofe

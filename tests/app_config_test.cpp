@@ -3,11 +3,14 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(cond)                                                                           \
@@ -543,6 +546,97 @@ int main() {
         CHECK(validate_app_config(direct, err));
         direct.trigger.threshold = std::numeric_limits<float>::quiet_NaN();
         CHECK(!validate_app_config(direct, err));
+
+        // Empty string values rejected for -d/--device, --image, --models-dir, --out-svg
+        expect_fail({"-d", ""});
+        expect_fail({"--device", ""});
+        expect_fail({"--image", ""});
+        expect_fail({"--models-dir", ""});
+        expect_fail({"--out-svg", ""});
+
+        // Direct validate_app_config() checks for framing.target_aspect & req_frame_width/height
+        {
+            const float kNaN = std::numeric_limits<float>::quiet_NaN();
+            const float kInf = std::numeric_limits<float>::infinity();
+
+            for (float bad_ar : {-1.0f, -0.01f, 0.19f, 5.01f, kNaN, kInf, -kInf}) {
+                AppConfig c{};
+                c.framing.target_aspect = bad_ar;
+                CHECK(!validate_app_config(c, err));
+            }
+            for (float good_ar : {0.0f, 0.2f, 1.0f, 16.0f / 9.0f, 5.0f}) {
+                AppConfig c{};
+                c.framing.target_aspect = good_ar;
+                CHECK(validate_app_config(c, err));
+            }
+
+            // req_frame_width / req_frame_height: both 0, or both in [64..3840]x[64..2160]
+            struct SizeCase {
+                int w;
+                int h;
+                float ar;
+                bool ok;
+            };
+            const SizeCase size_cases[] = {
+                {0, 0, 0.0f, true},
+                {720, 720, 0.0f, true},
+                {1280, 720, 0.0f, true},
+                {3840, 2160, 0.0f, true},
+                {64, 64, 0.0f, true},
+                {1280, 0, 0.0f, false},
+                {0, 720, 0.0f, false},
+                {-64, 720, 0.0f, false},
+                {63, 720, 0.0f, false},
+                {3841, 720, 0.0f, false},
+                {1280, 63, 0.0f, false},
+                {1280, 2161, 0.0f, false},
+                {3840, 64, 0.0f, false},  // derived aspect 60.0 > 5.0
+                {64, 1000, 0.0f, false},  // derived aspect 0.064 < 0.2
+                {3840, 64, 1.0f, true},   // explicit target_aspect overrides derived aspect
+                {64, 1000, 0.5f, true},   // explicit target_aspect overrides derived aspect
+            };
+            for (const auto& sc : size_cases) {
+                AppConfig c{};
+                c.req_frame_width = sc.w;
+                c.req_frame_height = sc.h;
+                c.framing.target_aspect = sc.ar;
+                CHECK(validate_app_config(c, err) == sc.ok);
+            }
+        }
+
+        // Existing directory (without trailing slash) rejected for --out-svg; regular file accepted
+        {
+            expect_fail({"--out-svg", "/tmp"});
+
+            const std::filesystem::path tmp_dir =
+                std::filesystem::temp_directory_path() /
+                ("obs_smartcam_cfg_dir_" + std::to_string(static_cast<long>(::getpid())));
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_dir, ec);
+            CHECK(std::filesystem::create_directories(tmp_dir, ec));
+
+            const std::string dir_str = tmp_dir.string();
+            AppConfig c_dir_cli{};
+            CHECK(!parse_args({"--out-svg", dir_str.c_str()}, c_dir_cli, err));
+            CHECK(!err.empty());
+
+            AppConfig c_dir_direct{};
+            c_dir_direct.out_svg = dir_str;
+            CHECK(!validate_app_config(c_dir_direct, err));
+
+            // Regular file inside the directory is accepted
+            const std::filesystem::path reg_file = tmp_dir / "out.svg";
+            {
+                std::ofstream ofs(reg_file);
+                ofs << "<svg/>";
+            }
+            const std::string file_str = reg_file.string();
+            AppConfig c_file_cli{};
+            CHECK(parse_args({"--out-svg", file_str.c_str()}, c_file_cli, err));
+            CHECK(c_file_cli.out_svg == file_str);
+
+            std::filesystem::remove_all(tmp_dir, ec);
+        }
     }
 
     // 10. format_utils strict parsers (std::from_chars) and write_json_string escaping
@@ -592,6 +686,24 @@ int main() {
         write_json_string(os, tricky);
         os << "," << 1.25f;
         CHECK(os.str() == "\"a\\\"b\\\\c\\nd\\re\\tf\\u0000\\u0008\\u001f😄\",1.2500");
+
+        // saturating_sub_i64 edge cases (UBSan-clean signed int64 subtraction)
+        constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        CHECK(saturating_sub_i64(10, 3) == 7);
+        CHECK(saturating_sub_i64(3, 10) == -7);
+        CHECK(saturating_sub_i64(kMax, kMin) == kMax);
+        CHECK(saturating_sub_i64(0, kMin) == kMax);
+        CHECK(saturating_sub_i64(-1, kMin) == kMax);
+        CHECK(saturating_sub_i64(-2, kMin) == kMax - 1);
+        CHECK(saturating_sub_i64(kMin, kMin) == 0);
+        CHECK(saturating_sub_i64(kMax, kMax) == 0);
+        CHECK(saturating_sub_i64(kMin, 1) == kMin);
+        CHECK(saturating_sub_i64(kMin, kMax) == kMin);
+        CHECK(saturating_sub_i64(-1, kMax) == kMin);
+        CHECK(saturating_sub_i64(0, kMax) == kMin + 1);
+        CHECK(saturating_sub_i64(kMin, 0) == kMin);
+        CHECK(saturating_sub_i64(kMax, 0) == kMax);
     }
 
     std::cout << "All AppConfig CLI tests passed!\n";

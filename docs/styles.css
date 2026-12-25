@@ -229,7 +229,7 @@ code, pre {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  background: linear-gradient(135deg, #0369a1, #4f46e5);
   color: #ffffff;
   box-shadow: 0 10px 30px -8px rgba(56, 189, 248, 0.55);
 }
@@ -440,6 +440,7 @@ code, pre {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: calc(100% - 28px);
   padding: 6px 12px;
   border-radius: 999px;
   font-size: 0.76rem;
@@ -452,6 +453,7 @@ code, pre {
 }
 
 .stage-live-dot {
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;

@@ -81,6 +81,8 @@ int main() {
         CHECK(!cam.open("/dev/nonexistent_smartcam_video", 640, 0, 30, err));
         CHECK(!cam.open("/dev/nonexistent_smartcam_video", 640, 480, 0, err));
         CHECK(!cam.open("/dev/nonexistent_smartcam_video", 640, 480, 30, err));
+        CHECK(!cam.open("/dev/null", 640, 480, 30, err));
+        CHECK(err.find("VIDIOC_QUERYCAP") != std::string::npos);
         CHECK(!cam.disconnected());
         CHECK(cam.width() == 0 && cam.height() == 0 && cam.bytesperline() == 0);
 
@@ -240,6 +242,74 @@ int main() {
             CHECK(mjpeg_out.data == before.data);
         }
 
+        // Non-allowlisted TJERR_WARNINGs (corrupt Huffman scan data & incomplete scanlines before EOI)
+        // must fail closed while extraneous bytes before EOI still decode cleanly.
+        {
+            JpegEncoder enc;
+            std::vector<uint8_t> patterned(64 * 64 * 3);
+            for (size_t i = 0; i < patterned.size(); ++i) {
+                patterned[i] = static_cast<uint8_t>((i * 73 + (i / 19) * 37) & 0xFF);
+            }
+            std::vector<uint8_t> pat_jpg;
+            CHECK(enc.encode_rgb(patterned.data(), 64, 64, 90, pat_jpg, err));
+            CHECK(pat_jpg.size() > 64);
+
+            // Locate entropy-coded scan start right after SOS (0xFF 0xDA) header.
+            size_t scan_start = 0;
+            for (size_t i = 2; i + 4 < pat_jpg.size(); ++i) {
+                if (pat_jpg[i] == 0xFF && pat_jpg[i + 1] == 0xDA) {
+                    const size_t sos_len = (static_cast<size_t>(pat_jpg[i + 2]) << 8) | pat_jpg[i + 3];
+                    scan_start = i + 2 + sos_len;
+                    break;
+                }
+            }
+            CHECK(scan_start > 0 && scan_start + 32 < pat_jpg.size() - 2);
+
+            // Extraneous bytes immediately before EOI still decode cleanly (allowlisted UVC padding).
+            std::vector<uint8_t> pat_padded(pat_jpg.begin(), pat_jpg.end() - 2);
+            pat_padded.insert(pat_padded.end(), {0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0xD9});
+            FrameRGB pat_out;
+            CHECK(decode_mjpeg_frame(nullptr, pat_padded.data(), pat_padded.size(), 64, 64, pat_out, err));
+            CHECK(pat_out.width == 64 && pat_out.height == 64);
+
+            const FrameRGB pat_before = pat_out;
+
+            // Corrupt Huffman codeword (24+ consecutive 1-bits via stuffed 0xFF 0x00) triggers
+            // TJERR_WARNING ("Corrupt JPEG data: bad Huffman code") which must fail closed.
+            std::vector<uint8_t> bad_huff = pat_jpg;
+            const size_t mid = scan_start + (pat_jpg.size() - 2 - scan_start) / 2;
+            const uint8_t ones_run[] = {0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00};
+            bad_huff.insert(bad_huff.begin() + static_cast<std::ptrdiff_t>(mid),
+                            std::begin(ones_run), std::end(ones_run));
+            err.clear();
+            CHECK(!decode_mjpeg_frame(nullptr, bad_huff.data(), bad_huff.size(), 64, 64, pat_out, err));
+            CHECK(err.find("JPEG decode error:") != std::string::npos);
+            CHECK(err.find("Huffman") != std::string::npos);
+            CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+            CHECK(pat_out.data == pat_before.data);
+
+            // Unexpected marker mid-scan must also be rejected without mutating `out`.
+            std::vector<uint8_t> corrupt_marker = pat_jpg;
+            corrupt_marker[mid] = 0xFF;
+            corrupt_marker[mid + 1] = 0xD0; // unexpected RST0 marker inside non-restart scan
+            err.clear();
+            CHECK(!decode_mjpeg_frame(nullptr, corrupt_marker.data(), corrupt_marker.size(), 64, 64, pat_out, err));
+            CHECK(err.find("JPEG decode error:") != std::string::npos);
+            CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+            CHECK(pat_out.data == pat_before.data);
+
+            // Incomplete scanlines (premature EOI right after a few scan bytes) must be rejected.
+            std::vector<uint8_t> incomplete_scan(pat_jpg.begin(),
+                                                 pat_jpg.begin() + static_cast<std::ptrdiff_t>(scan_start + 4));
+            incomplete_scan.push_back(0xFF);
+            incomplete_scan.push_back(0xD9);
+            err.clear();
+            CHECK(!decode_mjpeg_frame(nullptr, incomplete_scan.data(), incomplete_scan.size(), 64, 64, pat_out, err));
+            CHECK(err.find("JPEG decode error:") != std::string::npos);
+            CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+            CHECK(pat_out.data == pat_before.data);
+        }
+
         // Dimension mismatch & invalid expected dims must fail cleanly without corrupting `out`
         {
             const FrameRGB before = mjpeg_out;
@@ -299,12 +369,24 @@ int main() {
         std::vector<uint8_t> rgb(64 * 48 * 3, 180);
         worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
 
-        // Start validly, submit undersized & invalid frames (must not crash), then valid frame
+        // Start validly, submit undersized, invalid, and oversized (> kMaxFrameDim) frames
+        // (all must be rejected cleanly without publishing), then submit a valid frame.
         CHECK(worker.start(&server, 64, 48, 85));
         CHECK(worker.is_running());
         std::vector<uint8_t> undersized(10, 0);
         worker.submit(undersized, 64, 48, CropRect{0, 0, 64, 48});
         worker.submit(rgb, 0, 48, CropRect{0, 0, 64, 48});
+        std::vector<uint8_t> oversized_line(static_cast<size_t>(AsyncVideoWorker::kMaxFrameDim + 1) * 3, 200);
+        worker.submit(oversized_line, AsyncVideoWorker::kMaxFrameDim + 1, 1,
+                      CropRect{0, 0, AsyncVideoWorker::kMaxFrameDim + 1, 1});
+        worker.submit(oversized_line, 1, AsyncVideoWorker::kMaxFrameDim + 1,
+                      CropRect{0, 0, 1, AsyncVideoWorker::kMaxFrameDim + 1});
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        {
+            const std::string pre_resp = http_request(port, "GET", "/snapshot.jpg");
+            CHECK(pre_resp.find("200 OK") == std::string::npos);
+            CHECK(worker.encode_error_count() == 0);
+        }
         worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
 
         // Wait briefly for snapshot to become available via HTTP
@@ -365,23 +447,27 @@ int main() {
         std::string err;
 
         // Unloaded FaceDetector / HandDetector / EmotionClassifier return safely without crashing
+        // (invoked through const refs to verify const-correctness of inference entry points).
         FaceDetector fd;
-        CHECK(!fd.is_loaded());
-        CHECK(fd.detect_rgb(rgb.data(), 64, 64).empty());
-        CHECK(fd.detect_rgb(nullptr, 64, 64).empty());
-        CHECK(fd.detect_rgb(rgb.data(), 0, 64).empty());
+        const FaceDetector& cfd = fd;
+        CHECK(!cfd.is_loaded());
+        CHECK(cfd.detect_rgb(rgb.data(), 64, 64).empty());
+        CHECK(cfd.detect_rgb(nullptr, 64, 64).empty());
+        CHECK(cfd.detect_rgb(rgb.data(), 0, 64).empty());
 
         HandDetector hd;
-        CHECK(!hd.is_loaded());
-        CHECK(hd.detect_rgb(rgb.data(), 64, 64).empty());
-        CHECK(hd.detect_rgb(nullptr, 64, 64).empty());
-        CHECK(hd.detect_rgb(rgb.data(), 1, 1).empty());
+        const HandDetector& chd = hd;
+        CHECK(!chd.is_loaded());
+        CHECK(chd.detect_rgb(rgb.data(), 64, 64).empty());
+        CHECK(chd.detect_rgb(nullptr, 64, 64).empty());
+        CHECK(chd.detect_rgb(rgb.data(), 1, 1).empty());
 
         EmotionClassifier ec;
-        CHECK(!ec.is_loaded());
-        auto p0 = ec.predict_roi_rgb(nullptr, 0, 0, 0, 0, 10, 10);
+        const EmotionClassifier& cec = ec;
+        CHECK(!cec.is_loaded());
+        auto p0 = cec.predict_roi_rgb(nullptr, 0, 0, 0, 0, 10, 10);
         CHECK(p0.top_index == 5 && p0.top_confidence == 0.0f);
-        auto p1 = ec.predict_roi_rgb(rgb.data(), -10, -10, 0, 0, 10, 10);
+        auto p1 = cec.predict_roi_rgb(rgb.data(), -10, -10, 0, 0, 10, 10);
         CHECK(p1.top_index == 5 && p1.top_confidence == 0.0f);
 
         // Misaligned memory load rejected cleanly

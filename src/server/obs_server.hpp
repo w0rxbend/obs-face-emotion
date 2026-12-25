@@ -51,6 +51,7 @@ struct ServerConfig {
 
 // Pure HTTP parsing and validation helpers (exposed for unit testing).
 bool parse_http_request_line(std::string_view raw, HttpRequestLine& out);
+bool validate_http_header_block(std::string_view header_block);
 std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key);
 bool is_loopback_origin(std::string_view origin);
 HostHeader extract_host_header(std::string_view header_block);
@@ -185,6 +186,9 @@ private:
     ServerConfig cfg_{};
     std::mutex svg_mu_;
     std::string last_svg_emotion_ = "__init__";
+    std::string last_svg_fail_key_;
+    int svg_fail_streak_ = 0;
+    std::chrono::steady_clock::time_point last_svg_fail_{};
     std::chrono::steady_clock::time_point last_svg_warn_{};
     bool svg_warn_active_ = false;
 

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -76,7 +77,7 @@ public:
 
     // Classify a cropped face region inside an RGB24 frame.
     EmotionPrediction predict_roi_rgb(const uint8_t* rgb, int frame_w, int frame_h,
-                                      int x1, int y1, int x2, int y2);
+                                      int x1, int y1, int x2, int y2) const;
 
     bool is_loaded() const { return loaded_; }
     std::string model_name() const { return model_name_; }
@@ -84,8 +85,11 @@ public:
 
 private:
     void prepare_metadata(EmotionModelKind kind);
-    bool probe_inference();
-    void warmup();
+    bool load_with_backend(bool use_vulkan, int cpu_threads,
+                           const std::function<bool(std::string&)>& load_net,
+                           std::string& err);
+    bool probe_inference() const;
+    void warmup() const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <iostream>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <thread>
 
 namespace ofe {
@@ -95,6 +96,16 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
             out = argv[++i];
             return true;
         };
+        auto need_non_empty_val = [&](const std::string& flag, std::string& out) -> bool {
+            std::string val;
+            if (!need_val(flag, val)) return false;
+            if (val.empty()) {
+                err = "Empty value for " + flag;
+                return false;
+            }
+            out = std::move(val);
+            return true;
+        };
         auto parse_int_arg = [&](const std::string& flag, int& target) -> bool {
             std::string val;
             if (!need_val(flag, val)) return false;
@@ -148,11 +159,11 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         } else if (a == "--no-auto-frame") {
             cfg.framing.enabled = false;
         } else if (a == "-d" || a == "--device") {
-            if (!need_val(a, cfg.device)) return false;
+            if (!need_non_empty_val(a, cfg.device)) return false;
         } else if (a == "--image") {
-            if (!need_val(a, cfg.image_path)) return false;
+            if (!need_non_empty_val(a, cfg.image_path)) return false;
         } else if (a == "--models-dir") {
-            if (!need_val(a, cfg.models_dir)) return false;
+            if (!need_non_empty_val(a, cfg.models_dir)) return false;
         } else if (a == "-m" || a == "--model") {
             if (!need_val(a, cfg.emotion_model)) return false;
         } else if (a == "-t" || a == "--threshold") {
@@ -214,7 +225,7 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         } else if (a == "-p" || a == "--port") {
             if (!parse_int_arg(a, cfg.port)) return false;
         } else if (a == "--out-svg") {
-            if (!need_val(a, cfg.out_svg)) return false;
+            if (!need_non_empty_val(a, cfg.out_svg)) return false;
         } else if (a == "--width") {
             if (!parse_int_arg(a, cfg.width)) return false;
         } else if (a == "--height") {
@@ -289,6 +300,11 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
             err = "Invalid --out-svg path (must name a file, not a directory): '" + cfg.out_svg + "'";
             return false;
         }
+        struct stat st{};
+        if (::lstat(cfg.out_svg.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            err = "Invalid --out-svg path (target is an existing directory): '" + cfg.out_svg + "'";
+            return false;
+        }
     }
 
     if (cfg.port < 1 || cfg.port > 65535) {
@@ -354,6 +370,27 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
     if (!std::isfinite(cfg.neutral_bias) || cfg.neutral_bias < 0.0f) {
         err = "Invalid --neutral-bias (must be >= 0)";
         return false;
+    }
+    if (!std::isfinite(cfg.framing.target_aspect) ||
+        (cfg.framing.target_aspect != 0.0f &&
+         (cfg.framing.target_aspect < 0.2f || cfg.framing.target_aspect > 5.0f))) {
+        err = "Invalid --frame-aspect (expected 0 for auto or 0.2..5.0)";
+        return false;
+    }
+    if (cfg.req_frame_width != 0 || cfg.req_frame_height != 0) {
+        if (cfg.req_frame_width < 64 || cfg.req_frame_width > 3840 ||
+            cfg.req_frame_height < 64 || cfg.req_frame_height > 2160) {
+            err = "Invalid --frame-size (expected 0x0 for auto or [64..3840]x[64..2160])";
+            return false;
+        }
+        if (cfg.framing.target_aspect == 0.0f) {
+            const float derived_aspect =
+                static_cast<float>(cfg.req_frame_width) / static_cast<float>(cfg.req_frame_height);
+            if (!std::isfinite(derived_aspect) || derived_aspect < 0.2f || derived_aspect > 5.0f) {
+                err = "Derived aspect ratio from --frame-size is out of supported range [0.2, 5.0]";
+                return false;
+            }
+        }
     }
     if (!(cfg.framing.face_fill >= 0.12f && cfg.framing.face_fill <= 0.85f)) {
         err = "Invalid --frame-fill (expected 0.12..0.85)";

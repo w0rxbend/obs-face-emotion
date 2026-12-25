@@ -603,6 +603,8 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   const svgCache = new Map();
   const svgInflight = new Map();
+  const svgFailedUntil = new Map();
+  const SVG_RETRY_COOLDOWN_MS = 2000;
   let currentEmotion = "";
   let renderedEmotion = "";
   let currentEmotionClass = "emo-Neutral";
@@ -610,7 +612,15 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   let connGen = 0;
   let retryTimer = null;
   let retryDelayMs = 500;
+  let positionRafId = null;
   let destroyed = false;
+
+  function cancelPositionRaf() {
+    if (positionRafId !== null) {
+      cancelAnimationFrame(positionRafId);
+      positionRafId = null;
+    }
+  }
 
   emojiPulse.addEventListener("animationend", (ev) => {
     if (ev.target === emojiPulse) {
@@ -675,14 +685,24 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     const safeName = EMOTION_SET.has(name) ? name : "Neutral";
     if (svgCache.has(safeName)) return Promise.resolve(svgCache.get(safeName));
     if (svgInflight.has(safeName)) return svgInflight.get(safeName);
+    const failedUntil = svgFailedUntil.get(safeName) || 0;
+    if (performance.now() < failedUntil) return Promise.resolve(null);
     const req = fetch("/emoji/" + encodeURIComponent(safeName) + ".svg", { cache: "no-cache" })
       .then((resp) => (resp.ok ? resp.text() : ""))
       .then((txt) => {
         const root = parseSafeSvg(txt);
-        if (root) svgCache.set(safeName, root);
+        if (root) {
+          svgFailedUntil.delete(safeName);
+          svgCache.set(safeName, root);
+        } else {
+          svgFailedUntil.set(safeName, performance.now() + SVG_RETRY_COOLDOWN_MS);
+        }
         return root;
       })
-      .catch(() => null)
+      .catch(() => {
+        svgFailedUntil.set(safeName, performance.now() + SVG_RETRY_COOLDOWN_MS);
+        return null;
+      })
       .finally(() => {
         svgInflight.delete(safeName);
       });
@@ -690,7 +710,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     return req;
   }
 
-  if (!unicodeMode) {
+  if (!unicodeMode && !document.hidden) {
     EMOTIONS.forEach((e) => { ensureSvg(e); });
   }
 
@@ -711,6 +731,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   function renderEmotionGraphic(emo, fallbackEmoji) {
     if (unicodeMode) {
+      emojiWrap.classList.add("unicode");
       emojiWrap.textContent = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
       renderedEmotion = emo;
       return;
@@ -718,11 +739,19 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     const safeName = EMOTION_SET.has(emo) ? emo : "Neutral";
     const cached = svgCache.get(safeName);
     if (cached) {
+      emojiWrap.classList.remove("unicode");
       emojiWrap.replaceChildren(document.importNode(cached, true));
       renderedEmotion = emo;
     } else {
+      const fallbackText = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
+      if (!emojiWrap.classList.contains("unicode") || emojiWrap.textContent !== fallbackText) {
+        emojiWrap.classList.add("unicode");
+        emojiWrap.textContent = fallbackText;
+      }
+      renderedEmotion = "";
       ensureSvg(safeName).then((root) => {
         if (!destroyed && currentEmotion === emo && root) {
+          emojiWrap.classList.remove("unicode");
           emojiWrap.replaceChildren(document.importNode(root, true));
           renderedEmotion = emo;
         }
@@ -750,6 +779,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     }
 
     if (st.enabled === false || !st.visible) {
+      cancelPositionRaf();
       badge.classList.remove("visible", "positioned");
       emojiStage.classList.remove("switching");
       return;
@@ -777,15 +807,24 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     const trackBox = (framedMode && st.framed_box && st.framed_box.valid)
       ? st.framed_box
       : st.box;
-    if (trackMode && trackBox && trackBox.valid) {
+    if (
+      trackMode &&
+      trackBox &&
+      trackBox.valid &&
+      Number.isFinite(trackBox.x) &&
+      Number.isFinite(trackBox.y) &&
+      Number.isFinite(trackBox.w) &&
+      Number.isFinite(trackBox.h)
+    ) {
       const cx = mirrorMode ? (1.0 - trackBox.x) : trackBox.x;
       const offsetX = Math.min(0.92, Math.max(0.08, cx + (trackBox.w * 0.55)));
       const offsetY = Math.min(0.88, Math.max(0.10, trackBox.y - (trackBox.h * 0.42)));
       badge.style.left = `${(offsetX * 100).toFixed(2)}%`;
       badge.style.top = `${(offsetY * 100).toFixed(2)}%`;
-      if (!badge.classList.contains("positioned")) {
-        requestAnimationFrame(() => {
-          if (badge.classList.contains("visible")) {
+      if (!badge.classList.contains("positioned") && positionRafId === null) {
+        positionRafId = requestAnimationFrame(() => {
+          positionRafId = null;
+          if (!destroyed && !document.hidden && badge.classList.contains("visible")) {
             badge.classList.add("positioned");
           }
         });
@@ -817,6 +856,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     src.onopen = () => {
       if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       retryDelayMs = 500;
+      svgFailedUntil.clear();
       if (!unicodeMode) {
         EMOTIONS.forEach((e) => {
           if (!svgCache.has(e)) ensureSvg(e);
@@ -834,6 +874,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       if (myGen !== connGen || destroyed || es !== src) return;
       src.close();
       es = null;
+      cancelPositionRaf();
       badge.classList.remove("visible", "positioned");
       emojiStage.classList.remove("switching");
       if (retryTimer !== null) {
@@ -849,18 +890,26 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     };
   }
 
+  window.addEventListener("online", () => {
+    if (destroyed || document.hidden) return;
+    retryDelayMs = 500;
+    if (!es) connect();
+  });
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      cancelPositionRaf();
       badge.classList.remove("visible", "positioned");
       emojiStage.classList.remove("switching");
       disconnect();
     } else {
+      retryDelayMs = 500;
       connect();
     }
   });
 
-  window.addEventListener("pagehide", () => { destroyed = true; disconnect(); });
-  window.addEventListener("beforeunload", () => { destroyed = true; disconnect(); });
+  window.addEventListener("pagehide", () => { destroyed = true; cancelPositionRaf(); disconnect(); });
+  window.addEventListener("beforeunload", () => { destroyed = true; cancelPositionRaf(); disconnect(); });
 
   if (debugMode) {
     window.addEventListener("keydown", (e) => {

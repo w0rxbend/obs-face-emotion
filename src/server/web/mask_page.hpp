@@ -227,6 +227,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     vx: 0, vy: 0, energy: 0, surge: 0,
     sloshX: 0, sloshY: 0, sloshVx: 0, sloshVy: 0,
     emoTarget: 0, emo: 0,
+    lastMotionTs: 0,
     prevFaceValid: false, prevFaceX: 0.5, prevFaceY: 0.5, prevFaceTs: 0,
     pointerActive: false, ptrLastX: 0, ptrLastY: 0, ptrLastTs: 0
   };
@@ -235,6 +236,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     phys.rawVx = 0;
     phys.rawVy = 0;
     phys.rawEnergy = 0;
+    phys.lastMotionTs = 0;
     phys.prevFaceValid = false;
   }
 
@@ -305,13 +307,17 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       if (myGen !== frameGen || destroyed || frameEs !== fsrc || phys.pointerActive) return;
       try {
         const st = JSON.parse(ev.data);
-        if (st && st.motion && typeof st.motion.energy === "number") {
+        if (st && st.motion && typeof st.motion.energy === "number" && Number.isFinite(st.motion.energy)) {
           const signX = mirrorMode ? -1 : 1;
-          phys.rawVx = clamp((st.motion.vx || 0) * signX * motionGain, -1.5, 1.5);
-          phys.rawVy = clamp((st.motion.vy || 0) * motionGain, -1.5, 1.5);
-          phys.rawEnergy = clamp((st.motion.energy || 0) * motionGain, 0.0, 1.2);
-        } else if (st && st.face && st.face.valid) {
-          const now = st.ts || performance.now();
+          const mvx = typeof st.motion.vx === "number" && Number.isFinite(st.motion.vx) ? st.motion.vx : 0;
+          const mvy = typeof st.motion.vy === "number" && Number.isFinite(st.motion.vy) ? st.motion.vy : 0;
+          phys.rawVx = clamp(mvx * signX * motionGain, -1.5, 1.5);
+          phys.rawVy = clamp(mvy * motionGain, -1.5, 1.5);
+          phys.rawEnergy = clamp(st.motion.energy * motionGain, 0.0, 1.2);
+          phys.lastMotionTs = performance.now();
+          phys.prevFaceValid = false;
+        } else if (st && st.face && st.face.valid && Number.isFinite(st.face.x) && Number.isFinite(st.face.y)) {
+          const now = performance.now();
           if (phys.prevFaceValid && now > phys.prevFaceTs) {
             const dt = Math.max(0.01, (now - phys.prevFaceTs) * 0.001);
             const signX = mirrorMode ? -1 : 1;
@@ -325,6 +331,9 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
           phys.prevFaceX = st.face.x;
           phys.prevFaceY = st.face.y;
           phys.prevFaceTs = now;
+          phys.lastMotionTs = now;
+        } else {
+          resetMotionInput();
         }
       } catch {}
     };
@@ -621,6 +630,22 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       }
     }
 
+    // Decay stale SSE motion samples when framing updates pause
+    if (!phys.pointerActive && phys.lastMotionTs > 0 && now - phys.lastMotionTs > 450) {
+      const dec = Math.exp(-dt * 6.5);
+      phys.rawVx *= dec;
+      phys.rawVy *= dec;
+      phys.rawEnergy *= dec;
+      if (phys.rawEnergy < 0.001 && Math.abs(phys.rawVx) < 0.001 && Math.abs(phys.rawVy) < 0.001) {
+        phys.rawVx = 0;
+        phys.rawVy = 0;
+        phys.rawEnergy = 0;
+      }
+      if (now - phys.lastMotionTs > 1000) {
+        phys.prevFaceValid = false;
+      }
+    }
+
     // Smooth movement physics & detect sudden motion surges
     const prevE = phys.energy;
     const aVel = 1.0 - Math.exp(-dt / 0.075);
@@ -713,25 +738,34 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         drawFireTongues(fxCtx, pts, cx, cy, r0, phaseTime, act, speed, pal);
       }
 
-      // Multi-pass luminous contour rim
+      // Multi-pass luminous contour rim (layered additive strokes, zero shadowBlur for 60 FPS CEF perf)
       fxCtx.save();
+      fxCtx.globalCompositeOperation = "lighter";
+      fxCtx.shadowBlur = 0;
       fxCtx.lineJoin = "round";
       fxCtx.lineCap = "round";
       traceContour(fxCtx, pts);
-      fxCtx.shadowColor = rgba(pal.glow, 0.9);
-      fxCtx.shadowBlur = (18 + 18 * act) * dpr;
-      fxCtx.strokeStyle = rgba(pal.mid, 0.82);
-      fxCtx.lineWidth = (style === "fluid" ? 7 : 10) * dpr * intensity;
+      const isFluid = style === "fluid";
+      const auraScale = (1.0 + 0.45 * act) * dpr * intensity;
+
+      fxCtx.strokeStyle = rgba(pal.glow, isFluid ? 0.16 : 0.22);
+      fxCtx.lineWidth = (isFluid ? 24 : 30) * auraScale;
       fxCtx.stroke();
 
-      fxCtx.shadowBlur = (8 + 8 * act) * dpr;
-      fxCtx.strokeStyle = rgba(pal.inner, 0.92);
-      fxCtx.lineWidth = (style === "fluid" ? 3.5 : 5) * dpr * intensity;
+      fxCtx.strokeStyle = rgba(pal.glow, isFluid ? 0.28 : 0.36);
+      fxCtx.lineWidth = (isFluid ? 14 : 18) * auraScale;
       fxCtx.stroke();
 
-      fxCtx.shadowBlur = 4 * dpr;
+      fxCtx.strokeStyle = rgba(pal.mid, 0.78);
+      fxCtx.lineWidth = (isFluid ? 7 : 10) * dpr * intensity;
+      fxCtx.stroke();
+
+      fxCtx.strokeStyle = rgba(pal.inner, 0.90);
+      fxCtx.lineWidth = (isFluid ? 3.5 : 5) * dpr * intensity;
+      fxCtx.stroke();
+
       fxCtx.strokeStyle = rgba(pal.core, 0.95);
-      fxCtx.lineWidth = (style === "fluid" ? 1.8 : 2.4) * dpr;
+      fxCtx.lineWidth = (isFluid ? 1.8 : 2.4) * dpr;
       fxCtx.stroke();
       fxCtx.restore();
 
@@ -774,8 +808,9 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         drawFireTongues(ctx, pts, cx, cy, r0, phaseTime, act, speed, pal);
       }
 
-      // Main blazing body fill
+      // Main blazing body fill + layered additive rim glow (zero shadowBlur for 60 FPS CEF perf)
       ctx.save();
+      ctx.shadowBlur = 0;
       const bodyGrad = ctx.createRadialGradient(
         cx - phys.vx * r0 * 0.14,
         cy - phys.vy * r0 * 0.14,
@@ -789,10 +824,24 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       bodyGrad.addColorStop(0.78, rgba(pal.mid, 0.94));
       bodyGrad.addColorStop(1.0, rgba(pal.outer, 0.9));
       traceContour(ctx, pts);
-      ctx.shadowColor = rgba(pal.glow, 0.9);
-      ctx.shadowBlur = (20 + 18 * act) * dpr;
       ctx.fillStyle = bodyGrad;
       ctx.fill();
+
+      ctx.globalCompositeOperation = "lighter";
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      const fireAura = (1.0 + 0.45 * act) * dpr * intensity;
+      ctx.strokeStyle = rgba(pal.glow, 0.18);
+      ctx.lineWidth = 28 * fireAura;
+      ctx.stroke();
+
+      ctx.strokeStyle = rgba(pal.glow, 0.30);
+      ctx.lineWidth = 14 * fireAura;
+      ctx.stroke();
+
+      ctx.strokeStyle = rgba(pal.inner, 0.42);
+      ctx.lineWidth = 5 * dpr * intensity;
+      ctx.stroke();
       ctx.restore();
 
       // Bow-shock bright rim crescent on fireball leading edge when moving
@@ -854,7 +903,16 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       paletteKey = PALETTE_KEYS[(PALETTE_KEYS.indexOf(paletteKey) + 1) % PALETTE_KEYS.length];
     } else if (e.key === "m" || e.key === "M") {
       mirrorMode = !mirrorMode;
+      phys.rawVx = -phys.rawVx;
     }
+  });
+
+  window.addEventListener("online", () => {
+    if (destroyed || document.hidden) return;
+    frameDelayMs = 500;
+    emoDelayMs = 500;
+    if (!frameEs) connectFrameSse();
+    if (!emoEs) connectEmoSse();
   });
 
   document.addEventListener("visibilitychange", () => {
@@ -864,6 +922,8 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       clearPointer();
       disconnectSse();
     } else {
+      frameDelayMs = 500;
+      emoDelayMs = 500;
       connectSse();
       startLoop();
     }

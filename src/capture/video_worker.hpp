@@ -47,11 +47,11 @@ public:
             out_h_ = 0;
             return false;
         }
+        framed_rgb_.resize(uw * uh * 3);
         server_ = server;
         out_w_ = out_w;
         out_h_ = out_h;
         quality_ = jpeg_quality;
-        framed_rgb_.resize(uw * uh * 3);
         staging_rgb_.clear();
         encode_error_count_.store(0, std::memory_order_relaxed);
         last_err_log_time_ = std::chrono::steady_clock::time_point{};
@@ -97,15 +97,21 @@ public:
         if (worker_.joinable()) {
             worker_.join();
         }
+        server_ = nullptr;
+        out_w_ = 0;
+        out_h_ = 0;
     }
 
     bool is_running() const { return running_.load(std::memory_order_acquire); }
     uint64_t encode_error_count() const { return encode_error_count_.load(std::memory_order_relaxed); }
 
     // Submit the latest RGB frame + crop rect; overwrites any unconsumed previous slot immediately.
+    // Single-producer contract: must only be called from one producer thread at a time
+    // because `staging_rgb_` is owned by the producer without mutex protection.
     void submit(const std::vector<uint8_t>& rgb, int src_w, int src_h, const CropRect& crop) {
         if (!running_.load(std::memory_order_acquire)) return;
-        if (src_w <= 0 || src_h <= 0) return;
+        if (src_w <= 0 || src_h <= 0 ||
+            src_w > kMaxFrameDim || src_h > kMaxFrameDim) return;
         const size_t uw = static_cast<size_t>(src_w);
         const size_t uh = static_cast<size_t>(src_h);
         if (uw > std::numeric_limits<size_t>::max() / 3 / uh) return;
@@ -142,16 +148,18 @@ private:
                 crop = pending_crop_;
                 has_pending_ = false;
             }
-            if (sw <= 0 || sh <= 0) continue;
+            if (sw <= 0 || sh <= 0 || sw > kMaxFrameDim || sh > kMaxFrameDim) continue;
             const size_t usw = static_cast<size_t>(sw);
             const size_t ush = static_cast<size_t>(sh);
             if (usw > std::numeric_limits<size_t>::max() / 3 / ush) continue;
             if (work_rgb.size() < usw * ush * 3) continue;
 
             crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
+            if (!running_.load(std::memory_order_acquire)) break;
             std::vector<uint8_t> jpeg_bytes;
             std::string jerr;
             if (encoder_.encode_rgb(framed_rgb_.data(), out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
+                if (!running_.load(std::memory_order_acquire)) break;
                 server_->publish_video(std::move(jpeg_bytes));
             } else {
                 const uint64_t errs = encode_error_count_.fetch_add(1, std::memory_order_relaxed) + 1;

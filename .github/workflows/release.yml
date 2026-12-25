@@ -40,6 +40,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Configure ccache environment
         env:
@@ -92,6 +94,13 @@ jobs:
           restore-keys: |
             ccache-v1-${{ matrix.arch }}-
 
+      - name: Validate packaging script syntax
+        run: |
+          bash -n scripts/package.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/package.sh
+          fi
+
       - name: Build, test, and package self-contained artifacts
         env:
           TARGET_ARCH: ${{ matrix.arch }}
@@ -119,7 +128,7 @@ jobs:
           cmake -S . -B build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSMARTCAM_SANITIZERS=ON \
-            -DSMARTCAM_EMBED_MODELS=OFF \
+            -DSMARTCAM_EMBED_MODELS=ON \
             -DSMARTCAM_STATIC_TURBOJPEG=ON
           JOBS="$(nproc)"
           cmake --build build-asan -j"${JOBS}"

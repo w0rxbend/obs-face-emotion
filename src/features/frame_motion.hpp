@@ -66,6 +66,7 @@ public:
         smooth_energy_ = 0.0f;
         prev_cx_ = 0.5f;
         prev_cy_ = 0.5f;
+        prev_centroid_ms_ = 0;
         has_centroid_ = false;
         smooth_vx_ = 0.0f;
         smooth_vy_ = 0.0f;
@@ -82,14 +83,14 @@ public:
         }
 
         const bool was_initialized = initialized_;
-        if (was_initialized && now_ms < last_ms_) {
-            // Backwards timestamp: ignore out-of-order frame without mutating prev_ or last_ms_.
+        if (was_initialized && now_ms <= last_ms_) {
+            // Backwards or duplicate timestamp: clear centroid without mutating prev_ or last_ms_.
             has_centroid_ = false;
             return current_sample();
         }
 
         const double raw_dt = was_initialized
-                                  ? (static_cast<double>(now_ms - last_ms_) * 0.001)
+                                  ? (static_cast<double>(saturating_sub_i64(now_ms, last_ms_)) * 0.001)
                                   : 0.0;
 
         float cx_num = 0.0f;
@@ -126,16 +127,10 @@ public:
             return FrameMotionSample{};
         }
 
-        if (raw_dt <= 0.0) {
-            // Duplicate timestamp: clear centroid to avoid velocity spikes.
-            has_centroid_ = false;
-            return current_sample();
-        }
-
         if (raw_dt > 0.35) {
             // Large gap / stall: clear centroid and decay smoothly without emitting spikes.
             has_centroid_ = false;
-            const float decay_dt = std::clamp(static_cast<float>(raw_dt), 0.0f, 5.0f);
+            const float decay_dt = static_cast<float>(std::clamp(raw_dt, 0.0, 5.0));
             smooth_energy_ *= std::exp(-decay_dt / 0.26f);
             const float dec = std::exp(-decay_dt / 0.20f);
             smooth_vx_ *= dec;
@@ -152,16 +147,25 @@ public:
         if (w_sum > 0.15f) {
             const float cx = cx_num / w_sum;
             const float cy = cy_num / w_sum;
-            if (has_centroid_ && dt >= 0.004f) {
-                const float rvx = std::tanh(((cx - prev_cx_) / dt) * 0.9f);
-                const float rvy = std::tanh(((cy - prev_cy_) / dt) * 0.9f);
-                const float av = 1.0f - std::exp(-dt / 0.10f);
-                smooth_vx_ += (rvx - smooth_vx_) * av;
-                smooth_vy_ += (rvy - smooth_vy_) * av;
+            if (!has_centroid_) {
+                prev_cx_ = cx;
+                prev_cy_ = cy;
+                prev_centroid_ms_ = now_ms;
+                has_centroid_ = true;
+            } else {
+                const float centroid_dt =
+                    static_cast<float>(saturating_sub_i64(now_ms, prev_centroid_ms_)) * 0.001f;
+                if (centroid_dt >= 0.004f) {
+                    const float rvx = std::tanh(((cx - prev_cx_) / centroid_dt) * 0.9f);
+                    const float rvy = std::tanh(((cy - prev_cy_) / centroid_dt) * 0.9f);
+                    const float av = 1.0f - std::exp(-centroid_dt / 0.10f);
+                    smooth_vx_ += (rvx - smooth_vx_) * av;
+                    smooth_vy_ += (rvy - smooth_vy_) * av;
+                    prev_cx_ = cx;
+                    prev_cy_ = cy;
+                    prev_centroid_ms_ = now_ms;
+                }
             }
-            prev_cx_ = cx;
-            prev_cy_ = cy;
-            has_centroid_ = true;
         } else {
             const float dec = std::exp(-dt / 0.20f);
             smooth_vx_ *= dec;
@@ -191,6 +195,7 @@ private:
     float smooth_energy_ = 0.0f;
     float prev_cx_ = 0.5f;
     float prev_cy_ = 0.5f;
+    int64_t prev_centroid_ms_ = 0;
     bool has_centroid_ = false;
     float smooth_vx_ = 0.0f;
     float smooth_vy_ = 0.0f;

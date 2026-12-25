@@ -60,6 +60,16 @@ inline int64_t saturating_add_i64(int64_t a, int64_t b) {
     return a + b;
 }
 
+inline int64_t saturating_sub_i64(int64_t a, int64_t b) {
+    if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    if (b > 0 && a < std::numeric_limits<int64_t>::min() + b) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return a - b;
+}
+
 inline std::ostringstream make_json_stream(int precision = 4) {
     std::ostringstream os;
     os.imbue(std::locale::classic());

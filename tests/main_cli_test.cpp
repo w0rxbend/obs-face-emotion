@@ -242,6 +242,55 @@ int main(int argc, char** argv) {
         CHECK(r_full.out.find("Hands detected:") != std::string::npos);
     }
 
+    // 8. Model-pair validation (R04-05): dangling .param without .bin triggers fallback to complete RetinaFace pair,
+    //    and a dangling RetinaFace .param without .bin must NOT trigger a bogus fallback warning.
+    {
+        const auto models_src = std::filesystem::path(SMARTCAM_MODELS_DIR);
+        const auto rf_param = models_src / "RetinaFace_mobile320.ncnn.param";
+        const auto rf_bin = models_src / "RetinaFace_mobile320.ncnn.bin";
+        if (std::filesystem::exists(rf_param) && std::filesystem::exists(rf_bin)) {
+            const auto partial_dir = tmp_dir / ("smartcam_b04_partial_models_" + tag);
+            std::filesystem::create_directories(partial_dir, ec);
+            CHECK(!ec);
+            {
+                // Dangling scrfd_10g_kps.ncnn.param (missing .bin) alongside complete RetinaFace pair
+                std::ofstream ofs(partial_dir / "scrfd_10g_kps.ncnn.param");
+                ofs << "7767517\n0 0\n";
+            }
+            std::filesystem::copy_file(rf_param, partial_dir / "RetinaFace_mobile320.ncnn.param",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            CHECK(!ec);
+            std::filesystem::copy_file(rf_bin, partial_dir / "RetinaFace_mobile320.ncnn.bin",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            CHECK(!ec);
+
+            const auto r_fb = run_binary(bin, {
+                "--cpu",
+                "--no-emotion",
+                "--no-reactions",
+                "--models-dir", partial_dir.string(),
+                "--image", valid_jpg.string(),
+            });
+            CHECK(r_fb.exit_code == 0);
+            CHECK(r_fb.err.find("falling back to RetinaFace_mobile320") != std::string::npos);
+            CHECK(r_fb.out.find("RetinaFace_mobile320") != std::string::npos);
+
+            // Remove RetinaFace .bin so neither pair is complete: fallback must not trigger
+            std::filesystem::remove(partial_dir / "RetinaFace_mobile320.ncnn.bin", ec);
+            const auto r_nofb = run_binary(bin, {
+                "--cpu",
+                "--no-emotion",
+                "--no-reactions",
+                "--models-dir", partial_dir.string(),
+                "--image", valid_jpg.string(),
+            });
+            CHECK(r_nofb.exit_code == 1);
+            CHECK(r_nofb.err.find("falling back to RetinaFace_mobile320") == std::string::npos);
+
+            std::filesystem::remove_all(partial_dir, ec);
+        }
+    }
+
     std::filesystem::remove(valid_jpg, ec);
     std::filesystem::remove_all(empty_models, ec);
 

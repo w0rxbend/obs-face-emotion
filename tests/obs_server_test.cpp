@@ -75,6 +75,35 @@ int main() {
         const std::string with_nul = std::string("GET /a") + '\0' + "b HTTP/1.1\r\n";
         CHECK(!parse_http_request_line(with_nul, rl));
 
+        // Strict HTTP header block framing validation (RFC 9110 / 9112)
+        CHECK(validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
+        CHECK(validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+        CHECK(validate_http_header_block("GET /health HTTP/1.0\r\n"));
+        CHECK(validate_http_header_block("GET /health HTTP/1.0\r\n\r\n"));
+        CHECK(validate_http_header_block("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tab: a\tb\r\n"));
+        CHECK(validate_http_header_block("GET / HTTP/1.1\r\nX-!#$%&'*+-.^_`|~9: ok\r\n"));
+        CHECK(!validate_http_header_block(""));
+        CHECK(!validate_http_header_block("\r\n"));
+        CHECK(!validate_http_header_block("\r\n\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\nHost: 127.0.0.1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\nX-A: 1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\rX-A: 1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\n\r\nHost: 127.0.0.1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n obs-fold\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\tobs-fold\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nHost\t: 127.0.0.1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\n: empty-name\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nNoColonLine\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nBad(Name): 1\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nX-Ctl: a\x01" "b\r\n"));
+        CHECK(!validate_http_header_block("GET /health HTTP/1.1\r\nX-Del: a\x7f" "b\r\n"));
+        const std::string hdr_with_nul =
+            std::string("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Nul: a") + '\0' + "b\r\n";
+        CHECK(!validate_http_header_block(hdr_with_nul));
+
         // Exact '&'-delimited query parameter matching
         CHECK(find_query_param("username=foo&name=hearts", "name") == std::optional<std::string_view>("hearts"));
         CHECK(find_query_param("name=fireworks&other=1", "name") == std::optional<std::string_view>("fireworks"));
@@ -185,15 +214,27 @@ int main() {
             CHECK(extract_sec_fetch_site(
                       "GET / HTTP/1.1\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n\r\n") ==
                   "cross-site");
+            CHECK(extract_sec_fetch_site(
+                      "GET / HTTP/1.1\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-site\r\n\r\n") ==
+                  "cross-site");
+            CHECK(!extract_sec_fetch_site("GET / HTTP/1.1\r\nSec-Fetch-Site: \r\n\r\n").empty());
 
-            // is_allowed_origin_for_request
+            // is_allowed_origin_for_request (fail-closed W3C Fetch Metadata allowlist)
             ServerConfig local_cfg{};
             local_cfg.host = "127.0.0.1";
             local_cfg.port = 8787;
             CHECK(is_allowed_origin_for_request(o_none, "", "127.0.0.1:8787", local_cfg));
             CHECK(is_allowed_origin_for_request(o_none, "same-origin", "127.0.0.1:8787", local_cfg));
+            CHECK(is_allowed_origin_for_request(o_none, "Same-Origin", "127.0.0.1:8787", local_cfg));
+            CHECK(is_allowed_origin_for_request(o_none, "same-site", "127.0.0.1:8787", local_cfg));
+            CHECK(is_allowed_origin_for_request(o_none, "SAME-SITE", "127.0.0.1:8787", local_cfg));
+            CHECK(is_allowed_origin_for_request(o_none, "none", "127.0.0.1:8787", local_cfg));
+            CHECK(is_allowed_origin_for_request(o_none, "NONE", "127.0.0.1:8787", local_cfg));
             CHECK(!is_allowed_origin_for_request(o_none, "cross-site", "127.0.0.1:8787", local_cfg));
             CHECK(!is_allowed_origin_for_request(o_none, "CROSS-SITE", "127.0.0.1:8787", local_cfg));
+            CHECK(!is_allowed_origin_for_request(o_none, "same-origin, cross-site", "127.0.0.1:8787", local_cfg));
+            CHECK(!is_allowed_origin_for_request(o_none, "same-origin, same-site", "127.0.0.1:8787", local_cfg));
+            CHECK(!is_allowed_origin_for_request(o_none, "unknown-token", "127.0.0.1:8787", local_cfg));
             CHECK(is_allowed_origin_for_request(o_one, "same-origin", "127.0.0.1:8787", local_cfg));
             CHECK(!is_allowed_origin_for_request(o_one, "Cross-Site", "127.0.0.1:8787", local_cfg));
             CHECK(!is_allowed_origin_for_request(o_dup, "", "127.0.0.1:8787", local_cfg));
@@ -277,7 +318,8 @@ int main() {
             CHECK(resp.find("Access-Control-Allow-Origin:") == std::string::npos);
         }
 
-        // Malformed request -> 400 (bad version, control char, empty \r\n\r\n, truncated half-closed)
+        // Malformed request -> 400 (bad version, control char, empty \r\n\r\n, truncated half-closed,
+        // bare LF, bare CR, obs-fold, whitespace before ':', CTL/NUL)
         {
             const std::string r1 = raw_http_request(port, "GET /health HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n");
             CHECK(r1.find("400 Bad Request") != std::string::npos);
@@ -287,10 +329,56 @@ int main() {
             CHECK(r_empty.find("400 Bad Request") != std::string::npos);
             const std::string r_trunc = raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1", true);
             CHECK(r_trunc.find("400 Bad Request") != std::string::npos);
+            const std::string r_bare_lf_trunc =
+                raw_http_request(port, "GET /health HTTP/1.1\nHost: 127.0.0.1\n\n", true);
+            CHECK(r_bare_lf_trunc.find("400 Bad Request") != std::string::npos);
+            const std::string r_bare_lf_req =
+                raw_http_request(port, "GET /health HTTP/1.1\nHost: 127.0.0.1\r\n\r\n");
+            CHECK(r_bare_lf_req.find("400 Bad Request") != std::string::npos);
+            const std::string r_bare_lf_hdr =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\nX-Foo: bar\r\n\r\n");
+            CHECK(r_bare_lf_hdr.find("400 Bad Request") != std::string::npos);
+            const std::string r_bare_cr =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\rX-Smug: 1\r\n\r\n");
+            CHECK(r_bare_cr.find("400 Bad Request") != std::string::npos);
+            const std::string r_obs_sp =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n continued\r\n\r\n");
+            CHECK(r_obs_sp.find("400 Bad Request") != std::string::npos);
+            const std::string r_obs_tab =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\tcontinued\r\n\r\n");
+            CHECK(r_obs_tab.find("400 Bad Request") != std::string::npos);
+            const std::string r_ws_colon =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n");
+            CHECK(r_ws_colon.find("400 Bad Request") != std::string::npos);
+            const std::string r_ctl =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\x01" "b\r\n\r\n");
+            CHECK(r_ctl.find("400 Bad Request") != std::string::npos);
+            const std::string r_del =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\x7f" "b\r\n\r\n");
+            CHECK(r_del.find("400 Bad Request") != std::string::npos);
+            const std::string r_nul = raw_http_request(
+                port, std::string("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a") + '\0' + "b\r\n\r\n");
+            CHECK(r_nul.find("400 Bad Request") != std::string::npos);
+
+            // HTAB (0x09) inside field values remains valid per RFC 9110
+            const std::string r_htab_ok =
+                raw_http_request(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tab: a\tb\r\n\r\n");
+            CHECK(r_htab_ok.find("200 OK") != std::string::npos);
         }
 
-        // Oversized headers (> 8 KiB) -> 431
+        // Exact 8192-byte vs 8193-byte HTTP header boundary -> 200 OK vs 431
         {
+            const std::string prefix = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
+            const std::string suffix = "\r\n\r\n";
+            const size_t pad_exact = 8192 - prefix.size() - suffix.size();
+            const std::string exact_8192 = prefix + std::string(pad_exact, 'a') + suffix;
+            CHECK(exact_8192.size() == 8192);
+            CHECK(raw_http_request(port, exact_8192).find("200 OK") != std::string::npos);
+
+            const std::string over_8193 = prefix + std::string(pad_exact + 1, 'a') + suffix;
+            CHECK(over_8193.size() == 8193);
+            CHECK(raw_http_request(port, over_8193).find("431 Request Header Fields Too Large") != std::string::npos);
+
             std::string huge = "GET /health HTTP/1.1\r\nX-Pad: ";
             huge.append(9000, 'a');
             huge += "\r\n\r\n";
@@ -437,13 +525,36 @@ int main() {
             CHECK(srv.sse_client_count() == 0);
         }
 
-        // /emoji/<name>.svg for all 8 emotions + unknown fallback + 404 routes
+        // /emoji/<name>.svg for all 8 emotions + unknown fallback + 404 routes + CSP/Referrer/CORP headers
         {
+            const std::string expected_page_csp =
+                "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'\r\n";
+            for (const char* page : {"/", "/emotion", "/camera", "/reactions", "/mask"}) {
+                const std::string p = http_request(port, "HEAD", page);
+                CHECK(p.find("200 OK") != std::string::npos);
+                CHECK(p.find(expected_page_csp) != std::string::npos);
+                CHECK(p.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
+            }
+            for (const char* state_path : {"/api/framing/state", "/api/reactions/state",
+                                           "/api/emotion/state", "/api/state"}) {
+                const std::string st_resp = http_request(port, "GET", state_path);
+                CHECK(st_resp.find("200 OK") != std::string::npos);
+                CHECK(st_resp.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            }
+            for (const char* open_path : {"/health", "/api/status"}) {
+                const std::string op_resp = http_request(port, "GET", open_path);
+                CHECK(op_resp.find("200 OK") != std::string::npos);
+                CHECK(op_resp.find("Cross-Origin-Resource-Policy:") == std::string::npos);
+            }
+
             for (const char* emo_name : kEmotionNames) {
                 const std::string svg_resp = http_request(port, "GET", std::string("/emoji/") + emo_name + ".svg");
                 CHECK(svg_resp.find("200 OK") != std::string::npos);
                 CHECK(svg_resp.find("Content-Type: image/svg+xml") != std::string::npos);
                 CHECK(svg_resp.find("X-Content-Type-Options: nosniff\r\n") != std::string::npos);
+                CHECK(svg_resp.find("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n") !=
+                      std::string::npos);
                 CHECK(svg_resp.find("<svg") != std::string::npos);
             }
             CHECK(http_request(port, "GET", "/emoji/UnknownMood.svg").find("<svg") != std::string::npos);
@@ -476,6 +587,20 @@ int main() {
             CHECK(head_snap403.find("403 Forbidden") != std::string::npos);
             const size_t h403_sep = head_snap403.find("\r\n\r\n");
             CHECK(h403_sep != std::string::npos && h403_sep + 4 == head_snap403.size());
+
+            // Empty publish_video({}) is a no-op and must not wake /snapshot.jpg with an empty frame
+            {
+                std::string snap_empty;
+                std::thread waiter([&]() { snap_empty = http_request(port, "GET", "/snapshot.jpg"); });
+                for (int i = 0; i < 40 && !srv.wants_video_frame(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                CHECK(srv.wants_video_frame());
+                srv.publish_video({});
+                waiter.join();
+                CHECK(snap_empty.find("503 Service Unavailable") != std::string::npos);
+                CHECK(!srv.wants_video_frame());
+            }
 
             // GET /snapshot.jpg and HEAD /snapshot.jpg wake immediately when publish_video arrives
             const std::vector<uint8_t> fake_jpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9};
@@ -580,10 +705,15 @@ int main() {
 
         const std::string first_chunk = recv_until_double_lf(sfd);
         CHECK(first_chunk.find("text/event-stream") != std::string::npos);
+        CHECK(first_chunk.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
         CHECK(first_chunk.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
         CHECK(first_chunk.find("data: {") != std::string::npos);
-        CHECK(recv_until_double_lf(frm_fd).find("data: {") != std::string::npos);
-        CHECK(recv_until_double_lf(rct_fd).find("data: {") != std::string::npos);
+        const std::string frm_init = recv_until_double_lf(frm_fd);
+        CHECK(frm_init.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+        CHECK(frm_init.find("data: {") != std::string::npos);
+        const std::string rct_init = recv_until_double_lf(rct_fd);
+        CHECK(rct_init.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+        CHECK(rct_init.find("data: {") != std::string::npos);
         for (int i = 0; i < 40 && srv.sse_client_count() < 3; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -733,11 +863,55 @@ int main() {
         CHECK(r503_stream.find("503 Service Unavailable") != std::string::npos);
         CHECK(r503_stream.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
 
-        // Concurrent video publish during stop()
+        // Publish a frame and verify scatter-gather MJPEG part framing on client 0
         std::vector<uint8_t> fake_jpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9};
         srv.publish_video(fake_jpg);
-        srv.stop();
+        {
+            std::string received;
+            char buf[1024];
+            const std::string expected_part =
+                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 8\r\n\r\n" +
+                std::string(reinterpret_cast<const char*>(fake_jpg.data()), fake_jpg.size()) + "\r\n";
+            for (int i = 0; i < 16 && received.find(expected_part) == std::string::npos; ++i) {
+                const ssize_t n = ::recv(clients[0], buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                received.append(buf, static_cast<size_t>(n));
+            }
+            CHECK(received.find("200 OK") != std::string::npos);
+            CHECK(received.find(expected_part) != std::string::npos);
+        }
+
+        // Live MJPEG disconnect reaping WITHOUT stopping server:
+        // closing all 12 clients must drop count to 0, clear wants_video_frame(), release latest_jpeg_,
+        // reject stale /snapshot.jpg with 503, and allow a new /video client with 200 OK.
         for (int fd : clients) ::close(fd);
+        clients.clear();
+        for (int i = 0; i < 60 && (srv.video_client_count() > 0 || srv.wants_video_frame()); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK(srv.video_client_count() == 0);
+        CHECK(!srv.wants_video_frame());
+
+        // Stale-frame rejection on /snapshot.jpg after MJPEG disconnect
+        const std::string stale_snap = http_request(port, "GET", "/snapshot.jpg");
+        CHECK(stale_snap.find("503 Service Unavailable") != std::string::npos);
+        CHECK(!srv.wants_video_frame());
+
+        // New /video client succeeds with 200 OK after live slot reaping
+        {
+            int fresh_fd = connect_local(port);
+            CHECK(fresh_fd >= 0);
+            CHECK(::send(fresh_fd, vreq.data(), vreq.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(vreq.size()));
+            char hbuf[1024];
+            const ssize_t hn = ::recv(fresh_fd, hbuf, sizeof(hbuf), 0);
+            CHECK(hn > 0);
+            const std::string fresh_hdr(hbuf, static_cast<size_t>(hn));
+            CHECK(fresh_hdr.find("200 OK") != std::string::npos);
+            CHECK(fresh_hdr.find("multipart/x-mixed-replace") != std::string::npos);
+            srv.publish_video(fake_jpg);
+            srv.stop();
+            ::close(fresh_fd);
+        }
         CHECK(srv.video_client_count() == 0);
 
         // Rapid start/stop cycles (verifies clean FD close ordering and jpeg_seq_ reset)
@@ -871,6 +1045,46 @@ int main() {
         std::filesystem::remove_all(base_dir, ec);
     }
 
+    // 6c. Existing-directory --out-svg fails fast without creating staging temp files
+    {
+        char dir_tmpl[] = "/tmp/obs_smartcam_svg_dir_XXXXXX";
+        char* dir_cstr = ::mkdtemp(dir_tmpl);
+        CHECK(dir_cstr != nullptr);
+        const std::string base_dir(dir_cstr);
+        const std::string existing_dir = base_dir + "/as_dir.svg";
+        std::error_code ec;
+        CHECK(std::filesystem::create_directory(existing_dir, ec));
+
+        ObsServer srv;
+        ServerConfig scfg;
+        scfg.emotion_enabled = true;
+        scfg.out_svg_path = existing_dir;
+        (void)start_test_server(srv, scfg, 19320);
+
+        EmotionState happy{};
+        happy.enabled = true;
+        happy.visible = true;
+        happy.emotion = "Happiness";
+        for (int i = 0; i < 5; ++i) {
+            srv.publish_emotion(happy);
+        }
+
+        struct stat st{};
+        CHECK(::lstat(existing_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        for (const std::string& check_dir : {base_dir, existing_dir}) {
+            DIR* dp = ::opendir(check_dir.c_str());
+            CHECK(dp != nullptr);
+            while (dirent* ent = ::readdir(dp)) {
+                const std::string name(ent->d_name);
+                CHECK(name.rfind(".obs_smartcam_svg_", 0) != 0);
+            }
+            ::closedir(dp);
+        }
+
+        srv.stop();
+        std::filesystem::remove_all(base_dir, ec);
+    }
+
     // 7. Embedded OBS web overlay security, lifecycle, and strict decoupling contracts
     {
         ObsServer srv;
@@ -884,6 +1098,9 @@ int main() {
         CHECK(react_html.find("es !== src") != std::string::npos);
         CHECK(react_html.find("if (debugMode) {\n    const PREVIEW") != std::string::npos);
         CHECK(react_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string::npos);
+        CHECK(react_html.find("Number.isFinite(st.progress) ? clamp(st.progress, 0, 1) : 0") != std::string::npos);
+        CHECK(react_html.find("window.addEventListener(\"online\"") != std::string::npos);
+        CHECK(react_html.find("} else {\n      retryDelayMs = 500;\n      connect();") != std::string::npos);
 
         const std::string mask_html = http_request(port, "GET", "/mask");
         CHECK(mask_html.find("200 OK") != std::string::npos);
@@ -899,6 +1116,17 @@ int main() {
         CHECK(mask_html.find("Number.isFinite") != std::string::npos);
         CHECK(mask_html.find("canSpawn") != std::string::npos);
         CHECK(mask_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string::npos);
+        CHECK(mask_html.find("!phys.pointerActive && phys.lastMotionTs > 0 && now - phys.lastMotionTs > 450") !=
+              std::string::npos);
+        CHECK(mask_html.find("now - phys.lastMotionTs > 1000") != std::string::npos);
+        CHECK(mask_html.find("Number.isFinite(st.face.x) && Number.isFinite(st.face.y)") != std::string::npos);
+        CHECK(mask_html.find("st.ts ||") == std::string::npos);
+        CHECK(mask_html.find("phys.rawVx = -phys.rawVx;") != std::string::npos);
+        CHECK(mask_html.find("shadowColor") == std::string::npos);
+        CHECK(mask_html.find("fxCtx.shadowBlur = 0;") != std::string::npos);
+        CHECK(mask_html.find("ctx.shadowBlur = 0;") != std::string::npos);
+        CHECK(mask_html.find("window.addEventListener(\"online\"") != std::string::npos);
+        CHECK(mask_html.find("frameDelayMs = 500;\n      emoDelayMs = 500;") != std::string::npos);
 
         for (const char* cam_path : {"/camera", "/frame", "/cam"}) {
             const std::string cam_html = http_request(port, "GET", cam_path);
@@ -913,6 +1141,18 @@ int main() {
             CHECK(cam_html.find("cam.src = \"\";") != std::string::npos);
             CHECK(cam_html.find("sseHadError") != std::string::npos);
             CHECK(cam_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string::npos);
+            CHECK(cam_html.find("needsFramingData()") != std::string::npos);
+            CHECK(cam_html.find("needsFramingSse") == std::string::npos);
+            CHECK(cam_html.find("if (!needsFramingData()) return;") != std::string::npos);
+            CHECK(cam_html.find("onstalled") == std::string::npos);
+            CHECK(cam_html.find("if (streamTimer !== null) return;") != std::string::npos);
+            CHECK(cam_html.find("phys.lastMotionTs > 0 && now - phys.lastMotionTs > 450") != std::string::npos);
+            CHECK(cam_html.find("now - phys.lastMotionTs > 1000") != std::string::npos);
+            CHECK(cam_html.find("Number.isFinite(st.face.x) && Number.isFinite(st.face.y)") != std::string::npos);
+            CHECK(cam_html.find("st.ts ||") == std::string::npos);
+            CHECK(cam_html.find("phys.rawVx = -phys.rawVx;") != std::string::npos);
+            CHECK(cam_html.find("shadowColor") == std::string::npos);
+            CHECK(cam_html.find("frontCtx.shadowBlur = 0;") != std::string::npos);
         }
 
         const std::string emo_html = http_request(port, "GET", "/emotion");
@@ -926,6 +1166,16 @@ int main() {
         CHECK(emo_html.find("animation-play-state: paused !important;") != std::string::npos);
         CHECK(emo_html.find("es !== src") != std::string::npos);
         CHECK(emo_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string::npos);
+        CHECK(emo_html.find("SVG_RETRY_COOLDOWN_MS = 2000") != std::string::npos);
+        CHECK(emo_html.find("svgFailedUntil.clear()") != std::string::npos);
+        CHECK(emo_html.find("emojiWrap.classList.add(\"unicode\")") != std::string::npos);
+        CHECK(emo_html.find("emojiWrap.classList.remove(\"unicode\")") != std::string::npos);
+        CHECK(emo_html.find("if (!unicodeMode && !document.hidden)") != std::string::npos);
+        CHECK(emo_html.find("cancelPositionRaf()") != std::string::npos);
+        CHECK(emo_html.find("Number.isFinite(trackBox.x)") != std::string::npos);
+        CHECK(emo_html.find("Number.isFinite(trackBox.h)") != std::string::npos);
+        CHECK(emo_html.find("window.addEventListener(\"online\"") != std::string::npos);
+        CHECK(emo_html.find("} else {\n      retryDelayMs = 500;\n      connect();") != std::string::npos);
 
         srv.stop();
     }
@@ -976,6 +1226,10 @@ int main() {
         const char* forbidden_headers[] = {
             "Origin: http://evil.example\r\n",
             "Sec-Fetch-Site: Cross-Site\r\n",
+            "Sec-Fetch-Site: same-origin, cross-site\r\n",
+            "Sec-Fetch-Site: unknown-site\r\n",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-site\r\n",
+            "Sec-Fetch-Site: \r\n",
             "Origin: http://localhost:8787\r\nOrigin: http://localhost:8787\r\n",
             "Origin: null\r\n",
         };
@@ -990,6 +1244,14 @@ int main() {
         CHECK(!srv.take_calibrate_reset_request());
         CHECK(!srv.take_framing_reset_request());
         CHECK(srv.take_manual_reaction_request() == ReactionKind::None);
+
+        // Positive Fetch Metadata allowlist checks (same-site and none)
+        CHECK(http_request(port, "POST", "/api/calibrate", "Sec-Fetch-Site: same-site\r\n")
+                  .find("200 OK") != std::string::npos);
+        CHECK(srv.take_calibrate_request());
+        CHECK(http_request(port, "POST", "/api/calibrate", "Sec-Fetch-Site: none\r\n")
+                  .find("200 OK") != std::string::npos);
+        CHECK(srv.take_calibrate_request());
 
         // Cross-site resource-slot protection on /video, /stream, /camera.mjpg, /snapshot.jpg, and all SSE routes
         for (const char* vpath : {"/video", "/stream", "/camera.mjpg"}) {

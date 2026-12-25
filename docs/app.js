@@ -96,7 +96,7 @@
     } else {
       stopMaskDemoLoop();
       releaseMaskRingBuf();
-      if (document.hidden) maskParticles.length = 0;
+      maskParticles.length = 0;
     }
   }
 
@@ -315,6 +315,10 @@
     });
   }
 
+  function clearGimbalPointer() {
+    sim.pointerInside = false;
+  }
+
   if (sensorCanvas) {
     const updateFromEvent = (e) => {
       const r = sensorCanvas.getBoundingClientRect();
@@ -328,7 +332,11 @@
     };
     sensorCanvas.addEventListener("pointermove", updateFromEvent);
     sensorCanvas.addEventListener("pointerdown", updateFromEvent);
-    sensorCanvas.addEventListener("pointerleave", () => { sim.pointerInside = false; });
+    sensorCanvas.addEventListener("pointerleave", clearGimbalPointer);
+    sensorCanvas.addEventListener("pointercancel", clearGimbalPointer);
+    sensorCanvas.addEventListener("pointerup", (e) => {
+      if (e.pointerType !== "mouse") clearGimbalPointer();
+    });
   }
 
   function drawStylizedPerson(c, x, y, h, showLandmarks) {
@@ -699,6 +707,7 @@
   let maskRaf = null;
   let maskLast = performance.now();
   let maskPhase = 0;
+  let lastMaskPct = -1;
 
   const mp = {
     rawVx: 0, rawVy: 0, rawE: 0,
@@ -729,10 +738,14 @@
     const nextDpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.floor(cssW * nextDpr);
     const targetH = Math.floor(cssH * nextDpr);
+    const dprChanged = maskDpr !== nextDpr;
     maskDpr = nextDpr;
-    if (maskCanvas.width !== targetW || maskCanvas.height !== targetH) {
-      maskCanvas.width = targetW;
-      maskCanvas.height = targetH;
+    if (maskCanvas.width !== targetW || maskCanvas.height !== targetH || dprChanged) {
+      if (maskCanvas.width !== targetW || maskCanvas.height !== targetH) {
+        maskCanvas.width = targetW;
+        maskCanvas.height = targetH;
+      }
+      maskParticles.length = 0;
     }
     const ringW = (maskDemoActive && maskView === "ring") ? targetW : 0;
     const ringH = (maskDemoActive && maskView === "ring") ? targetH : 0;
@@ -799,6 +812,26 @@
     });
   }
 
+  function clearMaskPointer(renderIfReduced = true) {
+    mp.ptrOn = false;
+    mp.rawVx = 0;
+    mp.rawVy = 0;
+    mp.rawE = 0;
+    if (reducedMotion) {
+      mp.vx = 0;
+      mp.vy = 0;
+      mp.energy = 0;
+      mp.surge = 0;
+      mp.sloshX = 0;
+      mp.sloshY = 0;
+      mp.sloshVx = 0;
+      mp.sloshVy = 0;
+      mp.faceX = 0.5;
+      mp.faceY = 0.5;
+      if (renderIfReduced && maskDemoActive) renderMaskDemo(performance.now(), true);
+    }
+  }
+
   if (maskCanvas) {
     const onPtr = (e) => {
       const r = maskCanvas.getBoundingClientRect();
@@ -824,24 +857,10 @@
     };
     maskCanvas.addEventListener("pointermove", onPtr);
     maskCanvas.addEventListener("pointerdown", onPtr);
-    maskCanvas.addEventListener("pointerleave", () => {
-      mp.ptrOn = false;
-      mp.rawVx = 0;
-      mp.rawVy = 0;
-      mp.rawE = 0;
-      if (reducedMotion) {
-        mp.vx = 0;
-        mp.vy = 0;
-        mp.energy = 0;
-        mp.surge = 0;
-        mp.sloshX = 0;
-        mp.sloshY = 0;
-        mp.sloshVx = 0;
-        mp.sloshVy = 0;
-        mp.faceX = 0.5;
-        mp.faceY = 0.5;
-        if (maskDemoActive) renderMaskDemo(performance.now(), true);
-      }
+    maskCanvas.addEventListener("pointerleave", () => clearMaskPointer(true));
+    maskCanvas.addEventListener("pointercancel", () => clearMaskPointer(true));
+    maskCanvas.addEventListener("pointerup", (e) => {
+      if (e.pointerType !== "mouse") clearMaskPointer(true);
     });
   }
 
@@ -861,6 +880,10 @@
     }
     const dt = singleShot ? 0.016 : Math.min(0.05, Math.max(0.001, (now - maskLast) * 0.001));
     maskLast = now;
+
+    if (mp.ptrOn && !reducedMotion && now - mp.lts > 1200) {
+      mp.ptrOn = false;
+    }
 
     if (!mp.ptrOn) {
       if (!reducedMotion) {
@@ -1155,8 +1178,11 @@
     }
 
     const pct = Math.round(clampVal(mp.energy, 0, 1) * 100);
-    if (maskEnergyVal) maskEnergyVal.textContent = `${pct}%`;
-    if (maskEnergyBar) maskEnergyBar.style.width = `${pct}%`;
+    if (pct !== lastMaskPct) {
+      lastMaskPct = pct;
+      if (maskEnergyVal) maskEnergyVal.textContent = `${pct}%`;
+      if (maskEnergyBar) maskEnergyBar.style.width = `${pct}%`;
+    }
 
     if (!singleShot && maskDemoActive && !document.hidden && !reducedMotion) {
       maskRaf = requestAnimationFrame(renderMaskDemo);
@@ -1206,18 +1232,42 @@
     io.observe(playgroundShell);
   }
 
+  function onWindowBlur() {
+    clearGimbalPointer();
+    clearMaskPointer(true);
+  }
+  window.addEventListener("blur", onWindowBlur);
+
+  function pausePlaygroundForBfcache() {
+    stopGimbalLoop();
+    stopMaskDemoLoop();
+    clearGimbalPointer();
+    clearMaskPointer(false);
+    maskParticles.length = 0;
+    releaseMaskRingBuf();
+    if (vfxEngine) {
+      vfxEngine.pause();
+      vfxEngine.clear();
+    }
+  }
+
   let tornDown = false;
   function teardownPlayground() {
     if (tornDown) return;
     tornDown = true;
     stopGimbalLoop();
     stopMaskDemoLoop();
+    clearGimbalPointer();
+    clearMaskPointer(false);
     maskParticles.length = 0;
     releaseMaskRingBuf();
     if (vfxEngine) vfxEngine.destroy();
     if (io) { io.disconnect(); io = null; }
     if (maskRo) { maskRo.disconnect(); maskRo = null; }
     window.removeEventListener("resize", onMaskResize);
+    window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
     document.removeEventListener("visibilitychange", syncPlaygroundLoops);
     if (reducedMotionQuery && onReducedMotionChange) {
       if (typeof reducedMotionQuery.removeEventListener === "function") {
@@ -1227,7 +1277,23 @@
       }
     }
   }
-  window.addEventListener("pagehide", teardownPlayground);
+
+  function onPageHide(event) {
+    if (event && event.persisted) {
+      pausePlaygroundForBfcache();
+    } else {
+      teardownPlayground();
+    }
+  }
+
+  function onPageShow(event) {
+    if (event && event.persisted && !tornDown) {
+      syncPlaygroundLoops();
+    }
+  }
+
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onPageShow);
 
   // ---------------------------------------------------------------------------
   // 6. Interactive OBS Browser Source URL Builder
@@ -1243,7 +1309,7 @@
     "/camera": {
       size: "1280 × 720 (or 600 × 600)",
       mode: "MJPEG + Motion/Framing SSE",
-      tip: "Tip: Try shape=fireball, flame, or fluid for movement-reactive camera masks with live fire/liquid aura! Press S to cycle shapes or P to cycle palettes in OBS Interact.",
+      tip: "Tip: Try shape=fireball or flame for live fire aura (enabled by default), or shape=fluid with border=1 for a colored liquid aura! Press S to cycle shapes or P to cycle palettes in OBS Interact.",
       options: [
         { key: "mirror", label: "mirror=1 (selfie flip)", type: "bool", def: true },
         { key: "shape", label: "shape", type: "select", choices: ["", "circle", "rounded", "fluid", "flame", "fireball"], def: "" },
@@ -1296,17 +1362,41 @@
   function updateBuilderUrl() {
     const cfg = ROUTE_CONFIG[currentRoute];
     const params = new URLSearchParams();
+    const isFluidCamera = currentRoute === "/camera" && currentVals.shape === "fluid";
+    const autoFluidBorder = isFluidCamera && Boolean(currentVals.palette) && !currentVals.border;
+
     cfg.options.forEach((opt) => {
       const val = currentVals[opt.key];
-      if (opt.type === "bool" && val) params.set(opt.key, "1");
-      if (opt.type === "select" && val) params.set(opt.key, val);
+      if (opt.type === "bool" && val) {
+        params.set(opt.key, "1");
+      } else if (opt.type === "select") {
+        if (val) {
+          params.set(opt.key, val);
+        } else if (opt.key === "border" && autoFluidBorder) {
+          params.set("border", "1");
+        }
+      }
     });
+
+    let tip = cfg.tip;
+    if (isFluidCamera) {
+      if (autoFluidBorder) {
+        tip = "Tip: shape=fluid needs border=1 for its colored liquid aura, so border=1 was added automatically for your selected palette (set border: 0 to hide the aura).";
+      } else if (!currentVals.border) {
+        tip = "Tip: shape=fluid renders a borderless organic clip by default — set border: 1 (or choose a palette) to enable its colored liquid aura.";
+      } else if (currentVals.border === "0") {
+        tip = "Tip: border=0 hides the colored liquid aura on shape=fluid; set border: 1 to show the liquid aura.";
+      } else {
+        tip = "Tip: shape=fluid with border=1 renders a movement-reactive colored liquid aura! Pick a palette (default: blue) or press P in OBS Interact to cycle.";
+      }
+    }
+
     const qs = params.toString();
     const url = `http://127.0.0.1:8787${currentRoute}${qs ? "?" + qs : ""}`;
     if (builderUrlEl) builderUrlEl.textContent = url;
     if (builderSizeEl) builderSizeEl.textContent = cfg.size;
     if (builderModeEl) builderModeEl.textContent = cfg.mode;
-    if (builderTipEl) builderTipEl.textContent = cfg.tip;
+    if (builderTipEl) builderTipEl.textContent = tip;
   }
 
   function renderBuilderRoute(route) {

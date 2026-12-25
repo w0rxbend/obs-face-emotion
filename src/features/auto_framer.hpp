@@ -56,8 +56,7 @@ struct FramingResult {
 // Adaptive 1-Euro low-pass filter (Casiez et al.): ultra-steady at rest, zero lag during fast motion.
 class OneEuroFilter {
 public:
-    OneEuroFilter(float min_cutoff = 0.55f, float beta = 2.5f, float d_cutoff = 1.0f)
-        : min_cutoff_(min_cutoff), beta_(beta), d_cutoff_(d_cutoff) {}
+    OneEuroFilter(float min_cutoff = 0.55f, float beta = 2.5f, float d_cutoff = 1.0f);
 
     void reset() { initialized_ = false; }
     bool initialized() const { return initialized_; }
@@ -93,6 +92,7 @@ private:
     AutoFrameConfig cfg_;
     bool initialized_ = false;
     bool force_recenter_ = false;
+    bool face_lost_expired_ = false;
     int last_src_w_ = 0;
     int last_src_h_ = 0;
     int64_t last_ms_ = 0;

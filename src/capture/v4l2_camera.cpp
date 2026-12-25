@@ -13,6 +13,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <turbojpeg.h>
 #include <unistd.h>
 
@@ -23,6 +24,7 @@ namespace {
 constexpr int kMaxImageDim = 8192;
 constexpr off_t kMaxJpegFileBytes = 64 * 1024 * 1024; // 64 MiB
 constexpr uint32_t kMaxV4L2Buffers = 32;
+constexpr uint32_t kMaxV4L2Formats = 256;
 constexpr int kMinFps = 1;
 constexpr int kMaxFps = 1000;
 
@@ -70,14 +72,78 @@ bool is_tj_decode_failure(tjhandle handle, std::string& msg_out) {
     const int code = tjGetErrorCode(handle);
     const char* raw = tjGetErrorStr2(handle);
     msg_out = raw ? raw : "unknown TurboJPEG error";
-    if (code == TJERR_FATAL) {
+    if (code != TJERR_WARNING) {
         return true;
     }
-    // Reject truncated/premature-end warnings while allowing benign UVC padding warnings.
-    if (contains_icase(msg_out, "premature end")) {
-        return true;
+    // Allowlist only benign UVC padding warnings; fail closed on corrupt/truncated warnings.
+    if (contains_icase(msg_out, "extraneous bytes before marker")) {
+        return false;
     }
-    return false;
+    return true;
+}
+
+bool has_v4l2_streaming_capture_caps(const v4l2_capability& cap) {
+    const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
+                              ? cap.device_caps
+                              : cap.capabilities;
+    return (caps & V4L2_CAP_VIDEO_CAPTURE) != 0 &&
+           (caps & V4L2_CAP_STREAMING) != 0;
+}
+
+bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
+                               int expected_w, int expected_h,
+                               std::vector<uint8_t>& scratch,
+                               FrameRGB& out, std::string& err) {
+    if (!src || len == 0 ||
+        len > static_cast<size_t>(std::numeric_limits<unsigned long>::max())) {
+        err = "Empty or invalid MJPEG buffer";
+        return false;
+    }
+    if (expected_w < 0 || expected_h < 0 ||
+        (expected_w == 0) != (expected_h == 0) ||
+        expected_w > kMaxImageDim || expected_h > kMaxImageDim) {
+        err = "Invalid expected MJPEG frame dimensions";
+        return false;
+    }
+
+    TjDecompressGuard temp_tj(tj_handle ? nullptr : tjInitDecompress());
+    tjhandle active_tj = tj_handle ? static_cast<tjhandle>(tj_handle) : temp_tj.handle;
+    if (!active_tj) {
+        err = "tjInitDecompress failed";
+        return false;
+    }
+
+    int jw = 0, jh = 0, subsamp = 0, colorspace = 0;
+    if (tjDecompressHeader3(active_tj, src, static_cast<unsigned long>(len),
+                            &jw, &jh, &subsamp, &colorspace) != 0) {
+        std::string tj_msg;
+        if (is_tj_decode_failure(active_tj, tj_msg)) {
+            err = "JPEG header error: " + tj_msg;
+            return false;
+        }
+    }
+    if (jw <= 0 || jh <= 0 || jw > kMaxImageDim || jh > kMaxImageDim) {
+        err = "JPEG dimensions out of supported range (1..8192)";
+        return false;
+    }
+    if (expected_w > 0 && (jw != expected_w || jh != expected_h)) {
+        err = "MJPEG frame dimensions mismatch";
+        return false;
+    }
+
+    scratch.resize(static_cast<size_t>(jw) * static_cast<size_t>(jh) * 3);
+    if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
+                      scratch.data(), jw, 0, jh, TJPF_RGB, TJFLAG_FASTDCT) != 0) {
+        std::string tj_msg;
+        if (is_tj_decode_failure(active_tj, tj_msg)) {
+            err = "JPEG decode error: " + tj_msg;
+            return false;
+        }
+    }
+    out.width = jw;
+    out.height = jh;
+    out.data.swap(scratch);
+    return true;
 }
 
 int xioctl(int fd, unsigned long req, void* arg) {
@@ -137,97 +203,46 @@ std::vector<VideoDeviceInfo> list_video_devices() {
 
     std::vector<VideoDeviceInfo> result;
     for (const auto& dev_path : paths) {
-        int fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
-            fd = ::open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-            if (fd < 0) continue;
+        int raw_fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (raw_fd < 0) {
+            raw_fd = ::open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (raw_fd < 0) continue;
         }
+        FdGuard fd(raw_fd);
 
         v4l2_capability cap{};
-        if (xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
-            const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
-                                      ? cap.device_caps
-                                      : cap.capabilities;
-            const bool is_capture = (caps & V4L2_CAP_VIDEO_CAPTURE) != 0;
-            const bool has_streaming = (caps & V4L2_CAP_STREAMING) != 0;
+        if (xioctl(fd.fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+            has_v4l2_streaming_capture_caps(cap)) {
+            VideoDeviceInfo info;
+            info.index = static_cast<int>(result.size());
+            info.path = dev_path;
+            info.name = bounded_v4l2_string(cap.card);
+            info.driver = bounded_v4l2_string(cap.driver);
+            info.bus_info = bounded_v4l2_string(cap.bus_info);
 
-            if (is_capture && has_streaming) {
-                VideoDeviceInfo info;
-                info.index = static_cast<int>(result.size());
-                info.path = dev_path;
-                info.name = bounded_v4l2_string(cap.card);
-                info.driver = bounded_v4l2_string(cap.driver);
-                info.bus_info = bounded_v4l2_string(cap.bus_info);
-
+            for (uint32_t idx = 0; idx < kMaxV4L2Formats; ++idx) {
                 v4l2_fmtdesc fmtdesc{};
+                fmtdesc.index = idx;
                 fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-                for (fmtdesc.index = 0; xioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) == 0; ++fmtdesc.index) {
-                    info.formats.push_back(fourcc_to_string(fmtdesc.pixelformat));
+                if (xioctl(fd.fd, VIDIOC_ENUM_FMT, &fmtdesc) != 0) {
+                    break;
                 }
+                info.formats.push_back(fourcc_to_string(fmtdesc.pixelformat));
+            }
 
-                if (!info.formats.empty()) {
-                    result.push_back(std::move(info));
-                }
+            if (!info.formats.empty()) {
+                result.push_back(std::move(info));
             }
         }
-        ::close(fd);
     }
     return result;
 }
 
 bool decode_mjpeg_frame(void* tj_handle, const uint8_t* src, size_t len,
                         int expected_w, int expected_h, FrameRGB& out, std::string& err) {
-    if (!src || len == 0 ||
-        len > static_cast<size_t>(std::numeric_limits<unsigned long>::max())) {
-        err = "Empty or invalid MJPEG buffer";
-        return false;
-    }
-    if (expected_w < 0 || expected_h < 0 ||
-        (expected_w == 0) != (expected_h == 0) ||
-        expected_w > kMaxImageDim || expected_h > kMaxImageDim) {
-        err = "Invalid expected MJPEG frame dimensions";
-        return false;
-    }
-
-    TjDecompressGuard temp_tj(tj_handle ? nullptr : tjInitDecompress());
-    tjhandle active_tj = tj_handle ? static_cast<tjhandle>(tj_handle) : temp_tj.handle;
-    if (!active_tj) {
-        err = "tjInitDecompress failed";
-        return false;
-    }
-
-    int jw = 0, jh = 0, subsamp = 0, colorspace = 0;
-    if (tjDecompressHeader3(active_tj, src, static_cast<unsigned long>(len),
-                            &jw, &jh, &subsamp, &colorspace) != 0) {
-        std::string tj_msg;
-        if (is_tj_decode_failure(active_tj, tj_msg)) {
-            err = "JPEG header error: " + tj_msg;
-            return false;
-        }
-    }
-    if (jw <= 0 || jh <= 0 || jw > kMaxImageDim || jh > kMaxImageDim) {
-        err = "JPEG dimensions out of supported range (1..8192)";
-        return false;
-    }
-    if (expected_w > 0 && (jw != expected_w || jh != expected_h)) {
-        err = "MJPEG frame dimensions mismatch";
-        return false;
-    }
-
-    FrameRGB decoded;
-    decoded.width = jw;
-    decoded.height = jh;
-    decoded.data.resize(static_cast<size_t>(jw) * static_cast<size_t>(jh) * 3);
-    if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
-                      decoded.data.data(), jw, 0, jh, TJPF_RGB, TJFLAG_FASTDCT) != 0) {
-        std::string tj_msg;
-        if (is_tj_decode_failure(active_tj, tj_msg)) {
-            err = "JPEG decode error: " + tj_msg;
-            return false;
-        }
-    }
-    out = std::move(decoded);
-    return true;
+    std::vector<uint8_t> scratch;
+    return decode_mjpeg_into_scratch(tj_handle, src, len, expected_w, expected_h,
+                                     scratch, out, err);
 }
 
 bool load_jpeg_file(const std::string& path, FrameRGB& out, std::string& err) {
@@ -343,7 +358,21 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
 
     fd_ = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
-        err = "Cannot open " + device_path + ": " + std::strerror(errno);
+        err = "Cannot open " + device_path + ": " + std::generic_category().message(errno);
+        return false;
+    }
+
+    v4l2_capability cap{};
+    if (xioctl(fd_, VIDIOC_QUERYCAP, &cap) != 0) {
+        const int cap_err = errno;
+        err = "VIDIOC_QUERYCAP failed on " + device_path + ": " +
+              std::generic_category().message(cap_err);
+        close();
+        return false;
+    }
+    if (!has_v4l2_streaming_capture_caps(cap)) {
+        err = "Device does not support V4L2 streaming video capture: " + device_path;
+        close();
         return false;
     }
 
@@ -368,7 +397,9 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         v4l2_format fmt{};
         fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         if (xioctl(fd_, VIDIOC_G_FMT, &fmt) != 0) {
-            err = "Failed to negotiate V4L2 format on " + device_path;
+            const int gfmt_err = errno;
+            err = "Failed to negotiate V4L2 format on " + device_path + ": " +
+                  std::generic_category().message(gfmt_err);
             close();
             return false;
         }
@@ -506,6 +537,7 @@ void V4L2Camera::close() {
     pixfmt_str_.clear();
     bytesperline_ = 0;
     disconnected_ = false;
+    decode_scratch_.clear();
 }
 
 bool V4L2Camera::requeue_buffer(uint32_t index, int* out_errno) {
@@ -529,7 +561,8 @@ bool V4L2Camera::decode_mjpeg(const uint8_t* src, size_t len, FrameRGB& out, std
         err = "MJPEG decompressor not initialized";
         return false;
     }
-    return decode_mjpeg_frame(tj_handle_, src, len, width_, height_, out, err);
+    return decode_mjpeg_into_scratch(tj_handle_, src, len, width_, height_,
+                                     decode_scratch_, out, err);
 }
 
 bool V4L2Camera::decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) const {
@@ -574,18 +607,23 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
             if (is_disconnect_errno(dq_err)) {
                 disconnected_ = true;
             }
-            if (got && latest.index < buffers_.size()) {
+            if (got) {
                 (void)requeue_buffer(latest.index);
             }
             err = "VIDIOC_DQBUF failed: " + std::string(std::strerror(dq_err));
             return false;
         }
+        if (buf.index >= buffers_.size()) {
+            if (got) {
+                (void)requeue_buffer(latest.index);
+            }
+            err = "V4L2 returned out-of-range buffer index";
+            return false;
+        }
         if (got) {
             int q_err = 0;
             if (!requeue_buffer(latest.index, &q_err)) {
-                if (buf.index < buffers_.size()) {
-                    (void)requeue_buffer(buf.index);
-                }
+                (void)requeue_buffer(buf.index);
                 err = "VIDIOC_QBUF failed while draining: " + std::string(std::strerror(q_err));
                 return false;
             }
@@ -596,11 +634,6 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
 
     if (!got) {
         err = "No frame ready";
-        return false;
-    }
-
-    if (latest.index >= buffers_.size()) {
-        err = "V4L2 returned out-of-range buffer index";
         return false;
     }
 

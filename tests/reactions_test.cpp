@@ -611,6 +611,194 @@ int main() {
         CHECK(ej.find("\"candidate\":\"cand\\u001f\"") != std::string::npos);
     }
 
+    // 9. Gesture pose rejections, scale & mirror invariance, clamp bounds / flicker_ms==0, and wide int64 spans
+    {
+        auto scale_hand = [](const HandLandmarks& src, float cx, float cy, float s) {
+            HandLandmarks out = src;
+            out.cx = cx + (src.cx - cx) * s;
+            out.cy = cy + (src.cy - cy) * s;
+            out.size = src.size * s;
+            for (auto& p : out.points) {
+                p.x = cx + (p.x - cx) * s;
+                p.y = cy + (p.y - cy) * s;
+            }
+            return out;
+        };
+        auto mirror_hand_x = [](const HandLandmarks& src, float axis_x) {
+            HandLandmarks out = src;
+            out.cx = 2.0f * axis_x - src.cx;
+            for (auto& p : out.points) {
+                p.x = 2.0f * axis_x - p.x;
+            }
+            return out;
+        };
+        auto invert_hand_y = [](const HandLandmarks& src, float axis_y) {
+            HandLandmarks out = src;
+            out.cy = 2.0f * axis_y - src.cy;
+            for (auto& p : out.points) {
+                p.y = 2.0f * axis_y - p.y;
+            }
+            return out;
+        };
+
+        // (a) Pose rejections: closed-V Peace, inverted Peace/RockOn, horizontal thumb -> Fist
+        {
+            // Closed-V Peace: index + middle upright and extended, but tips close together (sep <= 0.18 * palm)
+            HandLandmarks closed_v = make_base_hand(400.0f, 360.0f);
+            extend_finger(closed_v, 5, +10.0f, 98.0f);
+            extend_finger(closed_v, 9, -8.0f, 98.0f);
+            // Move tips right next to each other (sep ~ 4px << 18px)
+            closed_v.points[8].x = closed_v.points[12].x - 4.0f;
+            closed_v.points[8].y = closed_v.points[12].y;
+            CHECK(classify_hand_pose(closed_v) != HandPose::Peace);
+            CHECK(classify_hand_pose(closed_v) == HandPose::Unknown);
+
+            // Inverted Peace (pointing downward) -> rejected
+            const HandLandmarks inv_peace = invert_hand_y(make_peace(400.0f, 360.0f), 360.0f);
+            CHECK(classify_hand_pose(inv_peace) != HandPose::Peace);
+            CHECK(classify_hand_pose(inv_peace) == HandPose::Unknown);
+
+            // Inverted RockOn (pointing downward) -> rejected
+            const HandLandmarks inv_rock = invert_hand_y(make_rock_on(400.0f, 360.0f), 360.0f);
+            CHECK(classify_hand_pose(inv_rock) != HandPose::RockOn);
+            CHECK(classify_hand_pose(inv_rock) == HandPose::Unknown);
+
+            // Horizontal thumb with 4 curled fingers -> Fist (NOT ThumbsUp or ThumbsDown)
+            HandLandmarks horiz_thumb = make_base_hand(400.0f, 360.0f);
+            horiz_thumb.points[1] = {376.0f, 370.0f, 0.0f};
+            horiz_thumb.points[2] = {346.0f, 366.0f, 0.0f};
+            horiz_thumb.points[3] = {310.0f, 364.0f, 0.0f};
+            horiz_thumb.points[4] = {270.0f, 362.0f, 0.0f};
+            CHECK(classify_hand_pose(horiz_thumb) == HandPose::Fist);
+        }
+
+        // (b) Scale invariance (0.5x and 2.5x) and horizontal mirror invariance across all poses & heart
+        {
+            const std::pair<HandLandmarks, HandPose> cases[] = {
+                {make_thumbs_up(400.0f, 360.0f), HandPose::ThumbsUp},
+                {make_thumbs_down(400.0f, 360.0f), HandPose::ThumbsDown},
+                {make_peace(400.0f, 360.0f), HandPose::Peace},
+                {make_rock_on(400.0f, 360.0f), HandPose::RockOn},
+                {make_open_palm(400.0f, 360.0f), HandPose::OpenPalm},
+                {make_fist(400.0f, 360.0f), HandPose::Fist},
+            };
+            for (const auto& [h, expected] : cases) {
+                for (float s : {0.5f, 2.5f}) {
+                    CHECK(classify_hand_pose(scale_hand(h, 400.0f, 360.0f, s)) == expected);
+                }
+                CHECK(classify_hand_pose(mirror_hand_x(h, 400.0f)) == expected);
+            }
+
+            // Two-hand heart scale & mirror invariance
+            const auto [hl0, hr0] = make_two_hand_heart(640.0f, 360.0f);
+            for (float s : {0.5f, 2.5f}) {
+                CHECK(is_two_hand_heart(scale_hand(hl0, 640.0f, 360.0f, s),
+                                        scale_hand(hr0, 640.0f, 360.0f, s)));
+            }
+            CHECK(is_two_hand_heart(mirror_hand_x(hl0, 640.0f), mirror_hand_x(hr0, 640.0f)));
+            CHECK(detect_reaction_candidate({mirror_hand_x(hl0, 640.0f), mirror_hand_x(hr0, 640.0f)}) ==
+                  ReactionKind::Hearts);
+        }
+
+        // (c) ReactionTrigger constructor clamp bounds & flicker_ms == 0
+        {
+            // Below-min clamps: hold=150, cooldown=500, duration=500, flicker=0, release=100
+            ReactionConfig lo;
+            lo.hold_ms = 0;
+            lo.cooldown_ms = 0;
+            lo.duration_ms = 0;
+            lo.flicker_ms = -50;
+            lo.release_ms = 0;
+            ReactionTrigger t_lo(lo);
+
+            // Hold must not fire at 140ms, must fire at 150ms
+            CHECK(!t_lo.update({pc1}, 1280, 720, 1000).active);
+            CHECK(!t_lo.update({pc1}, 1280, 720, 1140).active);
+            // flicker_ms == 0: even 1ms dropout clears pending immediately!
+            auto drop1 = t_lo.update({}, 1280, 720, 1141);
+            CHECK(drop1.candidate_id == "none" && drop1.hold_progress == 0.0f);
+
+            // flicker_ms == 0: 1ms 2-hand -> 1-hand demotion immediately switches to 1-hand with fresh timer
+            CHECK(t_lo.update({tu1, tu2}, 1280, 720, 1200).candidate_id == "fireworks");
+            auto dem1 = t_lo.update({tu1}, 1280, 720, 1201);
+            CHECK(!dem1.active && dem1.candidate_id == "thumbs_up" && dem1.hold_progress == 0.0f);
+            // Fires ThumbsUp at 1201 + 150 = 1351
+            auto fire_lo = t_lo.update({tu1}, 1280, 720, 1351);
+            CHECK(fire_lo.active && fire_lo.reaction == ReactionKind::ThumbsUp && fire_lo.trigger_id == 1);
+
+            // duration_ms clamped to 500: still active at 1351 + 499 = 1850, expires at 1851
+            // release_ms clamped to 100: 99ms release does not re-arm, 100ms does
+            CHECK(t_lo.update({}, 1280, 720, 1400).active);
+            CHECK(t_lo.update({}, 1280, 720, 1499).active); // 99ms < 100ms
+            CHECK(t_lo.update({}, 1280, 720, 1500).active); // 100ms >= 100ms -> wait_release cleared!
+            // cooldown_ms clamped to 500: 1351 + 500 = 1851 -> at 1850 still in cooldown & active
+            auto in_cd = t_lo.update({pc1}, 1280, 720, 1850);
+            CHECK(in_cd.active && in_cd.hold_progress == 0.0f);
+            auto after_cd = t_lo.update({pc1}, 1280, 720, 1851);
+            CHECK(!after_cd.active && after_cd.candidate_id == "balloons");
+
+            // Above-max clamps: hold=3000, cooldown=15000, duration=10000, flicker=800, release=3000
+            ReactionConfig hi;
+            hi.hold_ms = 99999;
+            hi.cooldown_ms = 99999;
+            hi.duration_ms = 99999;
+            hi.flicker_ms = 99999;
+            hi.release_ms = 99999;
+            ReactionTrigger t_hi(hi);
+            CHECK(!t_hi.update({pc1}, 1280, 720, 1000).active);
+            // flicker clamped to 800: 800ms dropout preserves pending, 801ms clears
+            CHECK(t_hi.update({}, 1280, 720, 1800).candidate_id == "balloons");
+            CHECK(t_hi.update({}, 1280, 720, 1801).candidate_id == "none");
+            // hold clamped to 3000: 2999ms does not fire, 3000ms fires
+            CHECK(!t_hi.update({pc1}, 1280, 720, 2000).active);
+            CHECK(!t_hi.update({pc1}, 1280, 720, 4999).active);
+            auto fire_hi = t_hi.update({pc1}, 1280, 720, 5000);
+            CHECK(fire_hi.active && fire_hi.trigger_id == 1);
+            // duration clamped to 10000: active at 14999, inactive at 15000
+            CHECK(t_hi.update({}, 1280, 720, 14999).active);
+            CHECK(!t_hi.update({}, 1280, 720, 15000).active);
+            // release clamped to 3000 (started at 14999 -> released at 17999)
+            // cooldown clamped to 15000 (5000 + 15000 = 20000)
+            CHECK(t_hi.update({}, 1280, 720, 18000).candidate_id == "none");
+            CHECK(t_hi.update({tu1}, 1280, 720, 19999).hold_progress == 0.0f);
+            CHECK(t_hi.update({tu1}, 1280, 720, 20000).candidate_id == "thumbs_up");
+        }
+
+        // (d) Wide signed int64 timestamp spans across all ReactionTrigger branches (UBSan clean)
+        {
+            constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+            constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+            ReactionConfig scfg;
+            scfg.hold_ms = 500;
+            scfg.flicker_ms = 200;
+            scfg.release_ms = 300;
+            scfg.cooldown_ms = 1000;
+            ReactionTrigger st(scfg);
+
+            // Start pending at INT64_MIN, dropout at INT64_MAX (saturates > flicker_ms)
+            auto r1 = st.update({tu1, tu2}, 1280, 720, kI64Min);
+            CHECK(r1.candidate_id == "fireworks");
+            auto r2 = st.update({}, 1280, 720, kI64Max);
+            CHECK(r2.candidate_id == "none" && std::isfinite(r2.hold_progress));
+
+            // Start pending at INT64_MIN, demotion at INT64_MAX (saturates > flicker_ms)
+            auto r3 = st.update({tu1, tu2}, 1280, 720, kI64Min);
+            CHECK(r3.candidate_id == "fireworks");
+            auto r4 = st.update({tu1}, 1280, 720, kI64Max);
+            CHECK(r4.candidate_id == "thumbs_up" && std::isfinite(r4.hold_progress));
+
+            // Start pending at INT64_MIN, hold completes at INT64_MAX -> fires without UB
+            ReactionTrigger st2(scfg);
+            st2.update({pc1}, 1280, 720, kI64Min);
+            auto r5 = st2.update({pc1}, 1280, 720, kI64Max);
+            CHECK(r5.active && r5.trigger_id == 1);
+            // Release tracking across INT64_MIN -> INT64_MAX without UB
+            st2.update({}, 1280, 720, kI64Min);
+            auto r6 = st2.update({}, 1280, 720, kI64Max);
+            CHECK(std::isfinite(r6.hold_progress));
+        }
+    }
+
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";
     return 0;
 }

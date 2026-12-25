@@ -143,7 +143,7 @@ bool NeutralCalibrator::feed_sample(const EmotionPrediction& pred, int64_t now_m
         sum_[i] += static_cast<double>(pred.logits[i]);
     }
     ++samples_;
-    if (now_ms - start_ms_ >= duration_ms_ && samples_ >= 5) {
+    if (saturating_sub_i64(now_ms, start_ms_) >= duration_ms_ && samples_ >= 5) {
         for (int i = 0; i < kNumEmotions; ++i) {
             baseline_[i] = static_cast<float>(sum_[i] / static_cast<double>(samples_));
         }

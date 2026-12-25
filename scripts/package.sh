@@ -2,9 +2,20 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build}"
-DIST_DIR="${DIST_DIR:-${ROOT_DIR}/dist}"
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="${BUILD_DIR-${ROOT_DIR}/build}"
+DIST_DIR="${DIST_DIR-${ROOT_DIR}/dist}"
+
+validate_dir_var() {
+    local var_name="$1"
+    local var_value="$2"
+    if [[ -z "${var_value}" || "${var_value}" == *$'\n'* ]]; then
+        echo "ERROR: ${var_name} must be non-empty and contain no newlines" >&2
+        exit 1
+    fi
+}
+validate_dir_var "BUILD_DIR" "${BUILD_DIR}"
+validate_dir_var "DIST_DIR" "${DIST_DIR}"
 
 detect_arch() {
     local machine
@@ -25,7 +36,14 @@ else
     ARCH="$(detect_arch)"
 fi
 case "${ARCH}" in
-    amd64|arm64) ;;
+    amd64)
+        EXPECTED_ELF_MACHINE="Advanced Micro Devices X86-64"
+        EXPECTED_DYNAMIC_LOADER="ld-linux-x86-64.so.2"
+        ;;
+    arm64)
+        EXPECTED_ELF_MACHINE="AArch64"
+        EXPECTED_DYNAMIC_LOADER="ld-linux-aarch64.so.1"
+        ;;
     *)
         echo "ERROR: Unsupported architecture '${ARCH}' (expected amd64 or arm64)" >&2
         exit 1
@@ -61,9 +79,12 @@ cleanup() {
         DEB_ROOT=""
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-cd "${ROOT_DIR}"
+cd -- "${ROOT_DIR}"
 
 echo "==> Building obs-smartcam v${VERSION} (${ARCH}, self-contained)"
 cmake -S . -B "${BUILD_DIR}" -G Ninja \
@@ -85,9 +106,18 @@ cp -- "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
 strip --strip-unneeded -- "${STANDALONE_BIN}"
 chmod 0755 -- "${STANDALONE_BIN}"
 
-# 2. Strict DT_NEEDED audit: only core glibc libraries are allowed
+# 2. Strict ELF architecture & DT_NEEDED audit: only core glibc libraries are allowed
+echo "==> Auditing ELF Machine header (${STANDALONE_BIN})"
+READELF_HEADER="$(LC_ALL=C readelf -h -- "${STANDALONE_BIN}")"
+ELF_MACHINE="$(awk '/^[[:space:]]*Machine:/ { sub(/^[[:space:]]*Machine:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' <<< "${READELF_HEADER}")"
+echo "${ELF_MACHINE}"
+if [[ "${ELF_MACHINE}" != "${EXPECTED_ELF_MACHINE}" ]]; then
+    echo "ERROR: Expected ELF Machine '${EXPECTED_ELF_MACHINE}' for ARCH=${ARCH}, got '${ELF_MACHINE}'" >&2
+    exit 1
+fi
+
 echo "==> Auditing ELF DT_NEEDED dependencies (${STANDALONE_BIN})"
-READELF_DYNAMIC="$(LC_ALL=C readelf -d "${STANDALONE_BIN}")"
+READELF_DYNAMIC="$(LC_ALL=C readelf -d -- "${STANDALONE_BIN}")"
 NEEDED="$(awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $NF); print $NF }' <<< "${READELF_DYNAMIC}")"
 if [[ -z "${NEEDED}" ]]; then
     echo "ERROR: Failed to parse any DT_NEEDED entries from ${STANDALONE_BIN}" >&2
@@ -98,7 +128,7 @@ BAD_DEPS=()
 while IFS= read -r lib; do
     [[ -z "${lib}" ]] && continue
     case "${lib}" in
-        libc.so.6|libm.so.6|libmvec.so.1|libdl.so.2|libpthread.so.0|librt.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1)
+        libc.so.6|libm.so.6|libmvec.so.1|libdl.so.2|libpthread.so.0|librt.so.1|"${EXPECTED_DYNAMIC_LOADER}")
             ;;
         *)
             BAD_DEPS+=("${lib}")
@@ -114,7 +144,7 @@ fi
 echo "==> Dependency audit passed: 100% self-contained (glibc base only)"
 
 echo "==> Auditing GNU_STACK flags (${STANDALONE_BIN})"
-READELF_SEGMENTS="$(LC_ALL=C readelf -W -l "${STANDALONE_BIN}")"
+READELF_SEGMENTS="$(LC_ALL=C readelf -W -l -- "${STANDALONE_BIN}")"
 STACK_FLAGS="$(awk '$1 == "GNU_STACK" { print $7 }' <<< "${READELF_SEGMENTS}")"
 if [[ "${STACK_FLAGS}" != "RW" ]]; then
     echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'" >&2
@@ -132,9 +162,12 @@ fi
 # 3. Portable tarball (contains the single binary + docs + license)
 STAGE_DIR="$(mktemp -d -- "${DIST_DIR}/${PKG_BASE}-stage.XXXXXX")"
 mkdir -p -- "${STAGE_DIR}/${PKG_BASE}"
+chmod 0755 -- "${STAGE_DIR}/${PKG_BASE}"
 cp -- "${STANDALONE_BIN}" "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
+chmod 0755 -- "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
 if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
     cp -- "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/${PKG_BASE}/LICENSE"
+    chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/LICENSE"
 fi
 
 cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
@@ -169,6 +202,7 @@ Quick Start:
   Docs & Interactive Demo:
        https://worxbend.github.io/obs-smartcam/
 EOF
+chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/README.txt"
 
 tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" -- "${PKG_BASE}"
 rm -rf -- "${STAGE_DIR}"
@@ -177,19 +211,26 @@ STAGE_DIR=""
 # 4. Debian / Ubuntu .deb package (when dpkg-deb is available)
 if command -v dpkg-deb >/dev/null 2>&1; then
     DEB_ROOT="$(mktemp -d -- "${DIST_DIR}/deb-stage-${ARCH}.XXXXXX")"
-    mkdir -p -- "${DEB_ROOT}/DEBIAN" \
-                "${DEB_ROOT}/usr/bin" \
-                "${DEB_ROOT}/usr/share/doc/obs-smartcam"
+    DEB_PKG_ROOT="${DEB_ROOT}/pkg"
+    install -d -m 0755 -- \
+        "${DEB_PKG_ROOT}" \
+        "${DEB_PKG_ROOT}/DEBIAN" \
+        "${DEB_PKG_ROOT}/usr" \
+        "${DEB_PKG_ROOT}/usr/bin" \
+        "${DEB_PKG_ROOT}/usr/share" \
+        "${DEB_PKG_ROOT}/usr/share/doc" \
+        "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam"
 
-    cp -- "${STANDALONE_BIN}" "${DEB_ROOT}/usr/bin/obs-smartcam"
-    chmod 0755 -- "${DEB_ROOT}/usr/bin/obs-smartcam"
+    cp -- "${STANDALONE_BIN}" "${DEB_PKG_ROOT}/usr/bin/obs-smartcam"
+    chmod 0755 -- "${DEB_PKG_ROOT}/usr/bin/obs-smartcam"
     if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
-        cp -- "${ROOT_DIR}/LICENSE" "${DEB_ROOT}/usr/share/doc/obs-smartcam/copyright"
+        cp -- "${ROOT_DIR}/LICENSE" "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam/copyright"
+        chmod 0644 -- "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam/copyright"
     fi
 
-    DU_OUT="$(du -sk "${DEB_ROOT}/usr")"
+    DU_OUT="$(du -sk -- "${DEB_PKG_ROOT}/usr")"
     INSTALLED_KB="$(awk '{ print $1 }' <<< "${DU_OUT}")"
-    READELF_VERINFO="$(LC_ALL=C readelf --version-info "${STANDALONE_BIN}")"
+    READELF_VERINFO="$(LC_ALL=C readelf --version-info -- "${STANDALONE_BIN}")"
     GLIBC_VERSIONS="$(awk '
         {
             line = $0
@@ -201,7 +242,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     ' <<< "${READELF_VERINFO}")"
     MIN_GLIBC="$(printf '2.35\n%s\n' "${GLIBC_VERSIONS}" | awk '/^[0-9]+(\.[0-9]+)+$/' | sort -V | tail -n 1)"
 
-    cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+    cat > "${DEB_PKG_ROOT}/DEBIAN/control" <<EOF
 Package: obs-smartcam
 Version: ${VERSION}
 Section: video
@@ -217,15 +258,16 @@ Description: Headless Linux AI webcam studio for OBS Studio
  and fluid organic masks over local OBS Browser Sources with Vulkan GPU and
  automatic CPU fallback.
 EOF
+    chmod 0644 -- "${DEB_PKG_ROOT}/DEBIAN/control"
 
-    dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PKG}"
+    dpkg-deb --build --root-owner-group "${DEB_PKG_ROOT}" "${DEB_PKG}"
     rm -rf -- "${DEB_ROOT}"
     DEB_ROOT=""
 fi
 
 # 5. Per-architecture SHA-256 checksums
 (
-    cd "${DIST_DIR}"
+    cd -- "${DIST_DIR}"
     FILES=("${PKG_BASE}" "${PKG_BASE}.tar.gz")
     DEB_BASENAME="$(basename -- "${DEB_PKG}")"
     if [[ -f "${DEB_BASENAME}" ]]; then
@@ -235,5 +277,5 @@ fi
 )
 
 echo "==> Built release artifacts in ${DIST_DIR}:"
-ls -lh "${DIST_DIR}"
-cat "${DIST_DIR}/SHA256SUMS-${ARCH}.txt"
+ls -lh -- "${DIST_DIR}"
+cat -- "${DIST_DIR}/SHA256SUMS-${ARCH}.txt"

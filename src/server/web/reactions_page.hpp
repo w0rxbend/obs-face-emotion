@@ -2082,7 +2082,8 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         debugTxt.textContent =
           `REACTIONS | hands=${st.hands ?? 0}${posesTxt} | candidate=${st.candidate || "none"} | last=${st.reaction || "none"}\n` +
           `keys 1-8 preview: 1👍 2👎 3🎈 4🎉 5🎆 6🌧️ 7❤️ 8🤘`;
-        holdBar.style.width = `${Math.round((st.progress || 0) * 100)}%`;
+        const progress = Number.isFinite(st.progress) ? clamp(st.progress, 0, 1) : 0;
+        holdBar.style.width = `${Math.round(progress * 100)}%`;
       }
     }
     if (st.enabled === false) return;
@@ -2134,6 +2135,12 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
     };
   }
 
+  window.addEventListener("online", () => {
+    if (destroyed || document.hidden) return;
+    retryDelayMs = 500;
+    if (!es) connect();
+  });
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopLoop();
@@ -2142,6 +2149,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
       ctx.clearRect(0, 0, W, H);
       disconnect();
     } else {
+      retryDelayMs = 500;
       connect();
       startLoop();
     }

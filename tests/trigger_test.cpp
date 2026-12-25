@@ -565,6 +565,95 @@ int main() {
         CHECK(ej.find("\"emoji\":\"😄\\r\"") != std::string::npos);
     }
 
+    // 13. NeutralCalibrator live recalibration, constructor clamps, and wide int64 UBSan timestamp spans
+    {
+        constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+        // Live recalibration: preserves prior calibrated baseline until new calibration completes, then replaces it
+        NeutralCalibrator live_cal(300, 2.5f);
+        EmotionPrediction base_a{};
+        base_a.logits = {3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        live_cal.start(1000);
+        for (int k = 0; k < 4; ++k) {
+            CHECK(!live_cal.feed_sample(base_a, 1000 + k * 50));
+        }
+        CHECK(live_cal.feed_sample(base_a, 1350));
+        CHECK(live_cal.is_calibrated() && !live_cal.is_calibrating());
+        CHECK(std::abs(live_cal.baseline()[0] - 3.0f) < 1e-4f);
+
+        // Start a second live calibration with baseline B (Sadness biased instead of Anger)
+        EmotionPrediction base_b{};
+        base_b.logits = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4.0f, 0.0f};
+        live_cal.start(2000);
+        CHECK(live_cal.is_calibrating() && live_cal.is_calibrated() && live_cal.sample_count() == 0);
+        // Mid-recalibration apply() still uses baseline A
+        auto mid_apply = live_cal.apply(base_a);
+        CHECK(mid_apply.top_index == 5);
+        for (int k = 0; k < 4; ++k) {
+            CHECK(!live_cal.feed_sample(base_b, 2000 + k * 50));
+        }
+        CHECK(live_cal.feed_sample(base_b, 2350));
+        CHECK(!live_cal.is_calibrating() && live_cal.is_calibrated());
+        CHECK(std::abs(live_cal.baseline()[0]) < 1e-4f);
+        CHECK(std::abs(live_cal.baseline()[6] - 4.0f) < 1e-4f);
+        auto post_recal = live_cal.apply(base_b);
+        CHECK(post_recal.top_index == 5 && post_recal.probs[5] > 0.55f);
+
+        // Constructor clamps: duration_ms clamped >= 200; neutral_bias clamped to [0.0, 6.0] (NaN -> 2.5)
+        NeutralCalibrator cal_min_dur(0, -5.0f); // duration -> 200, bias -> 0.0
+        cal_min_dur.start(1000);
+        EmotionPrediction zero_logits{};
+        for (int k = 0; k < 4; ++k) {
+            CHECK(!cal_min_dur.feed_sample(zero_logits, 1000 + k * 40));
+        }
+        CHECK(!cal_min_dur.feed_sample(zero_logits, 1199)); // 199ms < 200ms clamp
+        CHECK(cal_min_dur.feed_sample(zero_logits, 1200));  // 200ms completes
+        auto uniform_out = cal_min_dur.apply(zero_logits);
+        // With neutral_bias clamped to 0.0, all 8 classes have equal probability 1/8 = 0.125
+        CHECK(std::abs(uniform_out.probs[5] - 0.125f) < 1e-4f);
+
+        NeutralCalibrator cal_max_bias(200, 100.0f); // bias clamped to 6.0
+        cal_max_bias.start(1000);
+        for (int k = 0; k < 4; ++k) {
+            CHECK(!cal_max_bias.feed_sample(zero_logits, 1000 + k * 40));
+        }
+        CHECK(cal_max_bias.feed_sample(zero_logits, 1250));
+        auto max_bias_out = cal_max_bias.apply(zero_logits);
+        const float expected_max_p = std::exp(6.0f) / (std::exp(6.0f) + 7.0f);
+        CHECK(std::abs(max_bias_out.probs[5] - expected_max_p) < 1e-4f);
+
+        // Wide signed int64 timestamp spans (no signed subtraction UB under UBSan)
+        NeutralCalibrator cal_span(200, 2.5f);
+        cal_span.start(kI64Min);
+        for (int k = 0; k < 4; ++k) {
+            CHECK(!cal_span.feed_sample(zero_logits, kI64Min + k * 10));
+        }
+        CHECK(cal_span.feed_sample(zero_logits, kI64Max));
+        CHECK(cal_span.is_calibrated());
+
+        // Backwards full-span timestamp (start at INT64_MAX, sample at INT64_MIN) does not overflow or finish
+        NeutralCalibrator cal_back(200, 2.5f);
+        cal_back.start(kI64Max);
+        for (int k = 0; k < 6; ++k) {
+            CHECK(!cal_back.feed_sample(zero_logits, kI64Min + k));
+        }
+        CHECK(cal_back.is_calibrating() && !cal_back.is_calibrated());
+
+        // EmotionTrigger wide int64 spans
+        TriggerConfig span_cfg;
+        span_cfg.threshold = 0.70f;
+        span_cfg.hold_ms = 500;
+        span_cfg.smooth_alpha = 0.0f;
+        EmotionTrigger span_trig(span_cfg);
+        auto st_min = span_trig.update(happy, box, kI64Min);
+        CHECK(st_min.visible);
+        auto st_max = span_trig.update(neutral, box, kI64Max);
+        CHECK(!st_max.visible);
+        auto st_nf = span_trig.update_no_face(kI64Min);
+        CHECK(!st_nf.visible);
+    }
+
     std::cout << "All trigger & calibration tests passed!\n";
     return 0;
 }

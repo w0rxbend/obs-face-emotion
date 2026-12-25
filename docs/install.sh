@@ -27,7 +27,7 @@ need_cmd() {
 validate_version() {
   ver="$1"
   label="$2"
-  ok="$(printf '%s\n' "${ver}" | awk 'NR == 1 && /^[vV]?[0-9A-Za-z][0-9A-Za-z._-]*$/ && $0 !~ /\.\./ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
+  ok="$(printf '%s\n' "${ver}" | LC_ALL=C awk 'NR == 1 && /^[vV]?[0-9][0-9A-Za-z._-]*$/ && $0 !~ /\.\./ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
   if [ "${ok}" -ne 1 ]; then
     err "Invalid ${label}: ${ver}"
   fi
@@ -36,7 +36,7 @@ validate_version() {
 validate_sha256() {
   sum="$1"
   label="$2"
-  ok="$(printf '%s\n' "${sum}" | awk 'NR == 1 && length($0) == 64 && /^[0-9a-f]+$/ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
+  ok="$(printf '%s\n' "${sum}" | LC_ALL=C awk 'NR == 1 && length($0) == 64 && /^[0-9a-f]+$/ { r = 1 } NR > 1 { r = 0 } END { print r + 0 }')"
   if [ "${ok}" -ne 1 ]; then
     err "Invalid ${label}: ${sum}"
   fi
@@ -91,6 +91,7 @@ NL='
 '
 case "${TARGET_DIR}" in
   *"${NL}"*) err "INSTALL_DIR must not contain newlines" ;;
+  *) ;;
 esac
 while [ "${TARGET_DIR}" != "/" ]; do
   case "${TARGET_DIR}" in
@@ -100,8 +101,10 @@ while [ "${TARGET_DIR}" != "/" ]; do
 done
 case "${TARGET_DIR}" in
   -*) TARGET_DIR="./${TARGET_DIR}" ;;
+  *) ;;
 esac
 TARGET_PREFIX="${TARGET_DIR%/}"
+[ ! -d "${TARGET_PREFIX}/${BIN_NAME}" ] || err "Installation target is an existing directory: ${TARGET_PREFIX}/${BIN_NAME}"
 
 TMP_DIR=""
 TMP_TARGET=""
@@ -146,7 +149,7 @@ curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -f
 
 log "Verifying SHA-256 checksum..."
 if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
-  EXPECTED="$(awk -v f="${ASSET}" '
+  EXPECTED="$(LC_ALL=C awk -v f="${ASSET}" '
     {
       sub(/\r$/, "")
       if (NF == 2 && ($2 == f || $2 == ("*" f))) {
@@ -161,7 +164,7 @@ if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3
         print "DUPLICATE"
       }
     }
-  ' "${TMP_DIR}/SHA256SUMS.txt")"
+  ' < "${TMP_DIR}/SHA256SUMS.txt")"
   if [ "${EXPECTED}" = "DUPLICATE" ]; then
     err "Duplicate ${ASSET} entries found in SHA256SUMS.txt"
   fi
@@ -174,7 +177,7 @@ if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3
   else
     HASH_LINE="$(shasum -a 256 -- "${TMP_DIR}/${ASSET}")"
   fi
-  ACTUAL="$(printf '%s\n' "${HASH_LINE}" | awk '{ sub(/\r$/, ""); print tolower($1); exit }')"
+  ACTUAL="$(printf '%s\n' "${HASH_LINE}" | LC_ALL=C awk '{ sub(/\r$/, ""); print tolower($1); exit }')"
   validate_sha256 "${ACTUAL}" "computed SHA-256 checksum"
   if [ "${EXPECTED}" != "${ACTUAL}" ]; then
     err "SHA-256 checksum mismatch! expected=${EXPECTED} actual=${ACTUAL}"

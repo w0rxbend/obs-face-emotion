@@ -7,8 +7,10 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
   let H = 540;
   let DPR = 1;
   let paused = false;
+  let destroyed = false;
 
   function resize() {
+    if (destroyed) return;
     const rect = canvas.getBoundingClientRect();
     const nextW = Math.round(rect.width || canvas.clientWidth || 0);
     const nextH = Math.round(rect.height || canvas.clientHeight || 0);
@@ -1435,7 +1437,6 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
 
   let rafId = null;
   let lastTs = performance.now();
-  let destroyed = false;
 
   function draw(now) {
     const dt = Math.min(0.05, Math.max(0, (now - lastTs) * 0.001));
@@ -1492,6 +1493,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
       startLoop();
     },
     trigger(kind, anchor) {
+      if (destroyed) return;
       resize();
       if (kind === "hearts") spawnHearts();
       else if (kind === "balloons") spawnBalloons();

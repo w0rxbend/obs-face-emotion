@@ -199,7 +199,12 @@ function(smartcam_add_test name)
     add_test(NAME ${name} COMMAND ${name} ${ARG_ARGS})
     if(SMARTCAM_SANITIZERS)
         set_tests_properties(${name} PROPERTIES
+            TIMEOUT 180
             ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+        )
+    else()
+        set_tests_properties(${name} PROPERTIES
+            TIMEOUT 90
         )
     endif()
 endfunction()

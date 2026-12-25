@@ -478,7 +478,7 @@ int main() {
         CHECK(std::abs(s_dup.vx - s2.vx) < 1e-4f);
 
         // Static frame clears has_centroid immediately so a jump to far left does not spike negative vx
-        auto s_static = meter.update(f3.data(), 128, 72, 1100);
+        auto s_static = meter.update(f2.data(), 128, 72, 1100);
         auto f_far_left = make_blob(128, 72, 4, 20, 24, 32);
         auto s_jump = meter.update(f_far_left.data(), 128, 72, 1133);
         CHECK(s_jump.vx >= 0.0f); // decayed previous vx, no sudden negative jump velocity
@@ -1015,6 +1015,267 @@ int main() {
             CHECK(std::isfinite(st_nan.motion_energy) && st_nan.motion_energy >= 0.0f && st_nan.motion_energy <= 1.0f);
             CHECK(std::isfinite(st_nan.motion_vx) && st_nan.motion_vx >= -1.0f && st_nan.motion_vx <= 1.0f);
             CHECK(std::isfinite(st_nan.motion_vy) && st_nan.motion_vy >= -1.0f && st_nan.motion_vy <= 1.0f);
+        }
+    }
+
+    // 22. Batch B2-core boundary & UBSan tests: lost_hold_ms==0, extreme source auto-aspect,
+    //     portrait 4K / 4096x3072 output dims, deadzone==0 zoom tracking, backwards timestamps,
+    //     OneEuroFilter sanitization/overflow, FrameMotionMeter dup-ts/high-FPS/int64 spans
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+        // (a) lost_hold_ms == 0 preserves 1-Euro smoothing & ±18% outlier clamp during continuous tracking,
+        //     and still resets filters cleanly after face disappears and enters post-hold zoom-out
+        {
+            AutoFrameConfig zcfg;
+            zcfg.face_fill = 0.35f;
+            zcfg.min_zoom = 1.0f;
+            zcfg.max_zoom = 3.0f;
+            zcfg.smooth_tau_sec = 0.05f;
+            zcfg.deadzone = 0.0f;
+            zcfg.lost_hold_ms = 0;
+            AutoFramer zf(zcfg);
+
+            FaceBox base_f{590.0f, 290.0f, 690.0f, 410.0f, 0.98f, false, {}}; // 100x120
+            auto z0 = zf.update({base_f}, 1280, 720, 1000);
+            auto z1 = zf.update({base_f}, 1280, 720, 1033);
+            // Single-frame 2.5x scale spike while continuously tracking -> damped by ±18% clamp + 1-Euro
+            FaceBox spike_f{515.0f, 200.0f, 765.0f, 500.0f, 0.98f, false, {}}; // 250x300
+            auto z_spike = zf.update({spike_f}, 1280, 720, 1066);
+            CHECK(z_spike.crop_px.h - z1.crop_px.h < 40.0f);
+
+            // Disappear for 1 frame -> enters post-hold zoom-out immediately (lost_hold_ms == 0)
+            auto z_lost = zf.update({}, 1280, 720, 1100);
+            CHECK(!z_lost.state.tracking && !z_lost.state.holding);
+
+            // Reappear with large face -> face_lost_expired_ resets filters cleanly (no stale scale clamp)
+            auto z_re = zf.update({spike_f}, 1280, 720, 1133);
+            for (int k = 1; k <= 25; ++k) {
+                z_re = zf.update({spike_f}, 1280, 720, 1133 + k * 33);
+            }
+            CHECK(z_re.crop_px.h > 680.0f);
+            (void)z0;
+        }
+
+        // (b) Extreme source auto-aspect (100x1000 and 1280x100) preserves full source dimensions
+        {
+            struct ExtremeCase {
+                int w;
+                int h;
+            };
+            for (const auto& ec : {ExtremeCase{100, 1000}, ExtremeCase{1280, 100}}) {
+                for (bool en : {false, true}) {
+                    AutoFrameConfig ecfg;
+                    ecfg.enabled = en;
+                    ecfg.target_aspect = 0.0f; // auto
+                    ecfg.min_zoom = 1.0f;
+                    ecfg.max_zoom = 2.4f;
+                    AutoFramer ef(ecfg);
+
+                    auto r_full = ef.update({}, ec.w, ec.h, 1000);
+                    CHECK(std::abs(r_full.crop_px.w - static_cast<float>(ec.w)) < 1e-2f);
+                    CHECK(std::abs(r_full.crop_px.h - static_cast<float>(ec.h)) < 1e-2f);
+                    CHECK(std::abs(r_full.state.zoom - 1.0f) < 1e-3f);
+
+                    FaceBox fb{ec.w * 0.3f, ec.h * 0.3f, ec.w * 0.7f, ec.h * 0.7f, 0.95f, false, {}};
+                    auto r_tr = ef.update({fb}, ec.w, ec.h, 1033);
+                    CHECK(std::isfinite(r_tr.crop_px.x) && std::isfinite(r_tr.crop_px.y));
+                    CHECK(std::isfinite(r_tr.crop_px.w) && std::isfinite(r_tr.crop_px.h));
+                    CHECK(r_tr.crop_px.x >= 0.0f && r_tr.crop_px.y >= 0.0f);
+                    CHECK(r_tr.crop_px.x + r_tr.crop_px.w <= static_cast<float>(ec.w) + 1e-2f);
+                    CHECK(r_tr.crop_px.y + r_tr.crop_px.h <= static_cast<float>(ec.h) + 1e-2f);
+                }
+            }
+        }
+
+        // (c) compute_output_dimensions() uniform scaling for portrait 4K & >4K sources
+        {
+            int w = 0, h = 0;
+            // Portrait 4K (2160x3840) scales uniformly to 1214x2160 preserving 9:16
+            compute_output_dimensions(2160, 3840, 0.0f, 0, 0, w, h);
+            CHECK(w == 1214 && h == 2160);
+            CHECK(std::abs((static_cast<float>(w) / static_cast<float>(h)) - (2160.0f / 3840.0f)) < 0.01f);
+
+            // 4096x3072 (4:3) scales uniformly to 2880x2160 preserving exact 4:3
+            compute_output_dimensions(4096, 3072, 0.0f, 0, 0, w, h);
+            CHECK(w == 2880 && h == 2160);
+
+            // DCI 4K (4096x2160) scales uniformly to 3840x2024
+            compute_output_dimensions(4096, 2160, 0.0f, 0, 0, w, h);
+            CHECK(w == 3840 && h == 2024);
+
+            // 8K 16:9 scales to 3840x2160
+            compute_output_dimensions(7680, 4320, 16.0f / 9.0f, 0, 0, w, h);
+            CHECK(w == 3840 && h == 2160);
+        }
+
+        // (d) --frame-deadzone 0 disables BOTH pan and zoom deadzones (tracks <6% zoom changes)
+        {
+            AutoFrameConfig dz0_cfg;
+            dz0_cfg.face_fill = 0.35f;
+            dz0_cfg.min_zoom = 1.0f;
+            dz0_cfg.max_zoom = 2.5f;
+            dz0_cfg.smooth_tau_sec = 0.12f;
+            dz0_cfg.deadzone = 0.0f;
+
+            AutoFrameConfig dz_def_cfg = dz0_cfg;
+            dz_def_cfg.deadzone = 0.045f;
+
+            AutoFramer f_dz0(dz0_cfg);
+            AutoFramer f_def(dz_def_cfg);
+
+            // Initial face 100x140 -> crop_h ~ 400px
+            FaceBox f_init{590.0f, 250.0f, 690.0f, 390.0f, 0.98f, false, {}};
+            auto r0_dz0 = f_dz0.update({f_init}, 1280, 720, 1000);
+            auto r0_def = f_def.update({f_init}, 1280, 720, 1000);
+
+            // Grow face by 3.5% (well below the old hardcoded 6% zoom deadzone)
+            FaceBox f_grow{588.25f, 247.55f, 691.75f, 392.45f, 0.98f, false, {}};
+            FramingResult r_dz0 = r0_dz0;
+            FramingResult r_def = r0_def;
+            for (int k = 1; k <= 40; ++k) {
+                r_dz0 = f_dz0.update({f_grow}, 1280, 720, 1000 + k * 33);
+                r_def = f_def.update({f_grow}, 1280, 720, 1000 + k * 33);
+            }
+            CHECK(r_dz0.crop_px.h > r0_dz0.crop_px.h + 8.0f);
+            CHECK(std::abs(r_def.crop_px.h - r0_def.crop_px.h) < 1e-3f);
+        }
+
+        // (e) OneEuroFilter parameter sanitization and derivative/cutoff overflow safety
+        {
+            for (const auto& params : std::vector<std::array<float, 3>>{
+                     {kNaN, kNaN, kNaN},
+                     {kInf, kInf, kInf},
+                     {-1.0f, -2.0f, -1.0f},
+                     {0.0f, 0.0f, 0.0f},
+                 }) {
+                OneEuroFilter sf(params[0], params[1], params[2]);
+                const float y0 = sf.filter(0.2f, 0.033f);
+                const float y1 = sf.filter(0.8f, 0.033f);
+                CHECK(std::isfinite(y0) && std::abs(y0 - 0.2f) < 1e-6f);
+                CHECK(std::isfinite(y1) && y1 > 0.2f && y1 <= 0.8f);
+            }
+
+            // Extreme jump overflowing (x - x_hat_) / dt to +Inf must stay finite & recover cleanly
+            OneEuroFilter ovf(0.55f, 2.5f, 1.0f);
+            CHECK(std::isfinite(ovf.filter(-1e38f, 0.033f)));
+            const float v_jump = ovf.filter(1e38f, 0.001f);
+            CHECK(std::isfinite(v_jump));
+            const float v_rec = ovf.filter(0.5f, 0.033f);
+            CHECK(std::isfinite(v_rec) && std::abs(v_rec - 0.5f) < 1e-3f);
+            const float v_next = ovf.filter(0.6f, 0.033f);
+            CHECK(std::isfinite(v_next) && v_next > 0.5f && v_next <= 0.6f);
+
+            // Finite dx with large beta overflowing cutoff = min_cutoff + beta * |dx_hat| to +Inf
+            OneEuroFilter ovf_beta(0.55f, 1e4f, 1.0f);
+            CHECK(std::isfinite(ovf_beta.filter(0.0f, 0.033f)));
+            CHECK(std::isfinite(ovf_beta.filter(1e36f, 0.033f)));
+            CHECK(std::isfinite(ovf_beta.filter(1.0f, 0.033f)));
+        }
+
+        // (f) AutoFramer backwards timestamps never rewind last_ms_, last_face_ms_, or motion_*_ms_/motion_prev_*
+        {
+            AutoFrameConfig bcfg;
+            bcfg.deadzone = 0.0f;
+            bcfg.smooth_tau_sec = 0.15f;
+            AutoFramer bf(bcfg);
+
+            auto mk = [](float cx) {
+                return FaceBox{cx - 60.0f, 260.0f, cx + 60.0f, 400.0f, 0.96f, false, {}};
+            };
+            bf.update({mk(400.0f)}, 1280, 720, 1000);
+            FramingResult r_fwd{};
+            for (int i = 1; i <= 5; ++i) {
+                r_fwd = bf.update({mk(400.0f + i * 35.0f)}, 1280, 720, 1000 + i * 33);
+            }
+            CHECK(r_fwd.state.motion_vx > 0.20f);
+            const float saved_x = r_fwd.crop_px.x;
+            const float saved_vx = r_fwd.state.motion_vx;
+
+            // Inject out-of-order backwards timestamp with face on far left:
+            // must NOT rewind timestamps, shift crop, or clobber motion_prev_*
+            auto r_back = bf.update({mk(100.0f)}, 1280, 720, 900);
+            CHECK(std::abs(r_back.crop_px.x - saved_x) < 1e-4f);
+            CHECK(std::abs(r_back.state.motion_vx - saved_vx) < 1e-4f);
+
+            // Also test backwards timestamp with empty face list
+            auto r_back_empty = bf.update({}, 1280, 720, 950);
+            CHECK(std::abs(r_back_empty.crop_px.x - saved_x) < 1e-4f);
+            CHECK(r_back_empty.state.holding);
+
+            // Next forward frame continues moving right cleanly with positive velocity
+            auto r_next = bf.update({mk(610.0f)}, 1280, 720, 1198);
+            CHECK(r_next.state.motion_vx > 0.20f);
+            CHECK(r_next.crop_px.x >= saved_x);
+        }
+
+        // (g) FrameMotionMeter: duplicate-ts preserves prev_, high-FPS (>250 FPS) computes velocity,
+        //     and wide signed int64 spans are UBSan-clean
+        {
+            auto make_blob = [](int w, int h, int bx, int by, int bw, int bh) {
+                std::vector<uint8_t> img(static_cast<size_t>(w) * static_cast<size_t>(h) * 3, 20);
+                for (int y = by; y < std::min(h, by + bh); ++y) {
+                    for (int x = bx; x < std::min(w, bx + bw); ++x) {
+                        uint8_t* p = &img[(static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3];
+                        p[0] = 240;
+                        p[1] = 240;
+                        p[2] = 240;
+                    }
+                }
+                return img;
+            };
+
+            // Duplicate timestamp must NOT overwrite prev_
+            FrameMotionMeter meter;
+            std::vector<uint8_t> dark(128 * 72 * 3, 20);
+            std::vector<uint8_t> bright(128 * 72 * 3, 240);
+            (void)meter.update(dark.data(), 128, 72, 1000);
+            auto d1 = meter.update(dark.data(), 128, 72, 1033);
+            CHECK(d1.energy == 0.0f);
+            auto d_dup = meter.update(bright.data(), 128, 72, 1033);
+            CHECK(d_dup.energy == 0.0f);
+            auto d_after = meter.update(dark.data(), 128, 72, 1066);
+            CHECK(d_after.energy == 0.0f); // prev_ stayed dark, never clobbered by bright duplicate frame
+
+            // High-FPS (500 FPS, 2ms intervals) must NOT starve velocity
+            meter.reset();
+            FrameMotionSample hi{};
+            for (int step = 0; step <= 20; ++step) {
+                auto frame = make_blob(128, 72, 8 + step * 4, 20, 24, 32);
+                hi = meter.update(frame.data(), 128, 72, 2000 + step * 2);
+            }
+            CHECK(hi.energy > 0.1f);
+            CHECK(hi.vx > 0.15f);
+
+            // Wide signed int64 timestamp spans (INT64_MIN -> INT64_MAX -> INT64_MIN)
+            meter.reset();
+            auto w0 = meter.update(dark.data(), 128, 72, kI64Min);
+            auto w1 = meter.update(bright.data(), 128, 72, kI64Max);
+            auto w2 = meter.update(dark.data(), 128, 72, kI64Min);
+            auto w3 = meter.update(bright.data(), 128, 72, kI64Max);
+            for (const auto& ws : {w0, w1, w2, w3}) {
+                CHECK(std::isfinite(ws.energy) && std::isfinite(ws.vx) && std::isfinite(ws.vy));
+            }
+        }
+
+        // (h) AutoFramer wide signed int64 timestamp spans (enabled & disabled, face & empty)
+        {
+            for (bool en : {true, false}) {
+                AutoFrameConfig wcfg;
+                wcfg.enabled = en;
+                AutoFramer wf(wcfg);
+                auto r1 = wf.update({center_face}, 1280, 720, kI64Min);
+                auto r2 = wf.update({center_face}, 1280, 720, kI64Max);
+                auto r3 = wf.update({}, 1280, 720, kI64Min);
+                auto r4 = wf.update({}, 1280, 720, kI64Max);
+                for (const auto& r : {r1, r2, r3, r4}) {
+                    CHECK(std::isfinite(r.crop_px.x) && std::isfinite(r.crop_px.w));
+                    CHECK(std::isfinite(r.state.motion_vx) && std::isfinite(r.state.motion_energy));
+                }
+            }
         }
     }
 

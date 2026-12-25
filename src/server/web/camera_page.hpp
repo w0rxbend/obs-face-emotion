@@ -295,7 +295,6 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     cam.onload = null;
     cam.onerror = null;
     cam.onabort = null;
-    cam.onstalled = null;
     cam.src = "";
     cam.removeAttribute("src");
   }
@@ -303,15 +302,14 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   function scheduleStreamRetry(myGen) {
     if (destroyed || document.hidden || myGen !== streamGen || cam.getAttribute("src") !== expectedSrc) return;
     streamActive = false;
+    if (streamTimer !== null) return;
     const delay = streamDelayMs;
     streamDelayMs = Math.min(3000, streamDelayMs * 2);
-    if (streamTimer === null) {
-      streamTimer = setTimeout(() => {
-        streamTimer = null;
-        if (myGen !== streamGen || destroyed || document.hidden) return;
-        startStream();
-      }, delay);
-    }
+    streamTimer = setTimeout(() => {
+      streamTimer = null;
+      if (myGen !== streamGen || destroyed || document.hidden) return;
+      startStream();
+    }, delay);
   }
 
   function startStream(forceRestart = false) {
@@ -335,7 +333,6 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     const onStreamFail = () => scheduleStreamRetry(myGen);
     cam.onerror = onStreamFail;
     cam.onabort = onStreamFail;
-    cam.onstalled = onStreamFail;
     cam.src = nextSrc;
   }
 
@@ -343,7 +340,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     if (destroyed || document.hidden) return;
     streamDelayMs = 500;
     startStream(true);
-    if (needsFramingSse() && !es) {
+    if (!es) {
       sseDelayMs = 500;
       connectSse();
     }
@@ -362,6 +359,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     rawVx: 0, rawVy: 0, rawEnergy: 0,
     vx: 0, vy: 0, energy: 0, surge: 0,
     sloshX: 0, sloshY: 0, sloshVx: 0, sloshVy: 0,
+    lastMotionTs: 0,
     prevFaceValid: false, prevFaceX: 0.5, prevFaceY: 0.5, prevFaceTs: 0
   };
 
@@ -566,6 +564,22 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     const dt = Math.min(0.05, Math.max(0.001, (now - fxLastTs) * 0.001));
     fxLastTs = now;
 
+    // Decay stale SSE motion samples when framing updates pause
+    if (phys.lastMotionTs > 0 && now - phys.lastMotionTs > 450) {
+      const dec = Math.exp(-dt * 6.5);
+      phys.rawVx *= dec;
+      phys.rawVy *= dec;
+      phys.rawEnergy *= dec;
+      if (phys.rawEnergy < 0.001 && Math.abs(phys.rawVx) < 0.001 && Math.abs(phys.rawVy) < 0.001) {
+        phys.rawVx = 0;
+        phys.rawVy = 0;
+        phys.rawEnergy = 0;
+      }
+      if (now - phys.lastMotionTs > 1000) {
+        phys.prevFaceValid = false;
+      }
+    }
+
     // Smooth movement physics
     const prevE = phys.energy;
     const aVel = 1.0 - Math.exp(-dt / 0.075);
@@ -635,31 +649,42 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       frontCtx.clearRect(0, 0, cw, ch);
       frontCtx.save();
       frontCtx.globalCompositeOperation = "lighter";
+      frontCtx.shadowBlur = 0;
       frontCtx.lineJoin = "round";
       frontCtx.lineCap = "round";
 
       traceContour(frontCtx, canvasPts);
-      frontCtx.shadowColor = rgba(pal.glow, 0.9);
-      frontCtx.shadowBlur = (16 + 18 * act) * dpr;
-      frontCtx.strokeStyle = rgba(pal.mid, shape === "fluid" ? 0.65 : 0.82);
-      frontCtx.lineWidth = (shape === "fluid" ? 6 : 9) * dpr * fxIntensity;
+      const isFluid = shape === "fluid";
+      const auraScale = (1.0 + 0.45 * act) * dpr * fxIntensity;
+      frontCtx.strokeStyle = rgba(pal.glow, isFluid ? 0.14 : 0.20);
+      frontCtx.lineWidth = (isFluid ? 22 : 28) * auraScale;
       frontCtx.stroke();
 
-      frontCtx.shadowBlur = (7 + 8 * act) * dpr;
-      frontCtx.strokeStyle = rgba(pal.inner, 0.88);
-      frontCtx.lineWidth = (shape === "fluid" ? 3 : 4.5) * dpr * fxIntensity;
+      frontCtx.strokeStyle = rgba(pal.glow, isFluid ? 0.24 : 0.34);
+      frontCtx.lineWidth = (isFluid ? 13 : 17) * auraScale;
       frontCtx.stroke();
 
-      frontCtx.shadowBlur = 3 * dpr;
+      frontCtx.strokeStyle = rgba(pal.mid, isFluid ? 0.56 : 0.72);
+      frontCtx.lineWidth = (isFluid ? 6.5 : 9.5) * dpr * fxIntensity;
+      frontCtx.stroke();
+
+      frontCtx.strokeStyle = rgba(pal.inner, 0.86);
+      frontCtx.lineWidth = (isFluid ? 3.2 : 4.6) * dpr * fxIntensity;
+      frontCtx.stroke();
+
       frontCtx.strokeStyle = rgba(pal.core, 0.92);
-      frontCtx.lineWidth = (shape === "fluid" ? 1.5 : 2.0) * dpr;
+      frontCtx.lineWidth = (isFluid ? 1.5 : 2.0) * dpr;
       frontCtx.stroke();
 
       if (shape === "fireball" && speed > 0.14) {
-        frontCtx.strokeStyle = rgba(pal.core, Math.min(0.8, speed * 0.8));
-        frontCtx.lineWidth = (3.5 + speed * 4) * dpr;
+        frontCtx.strokeStyle = rgba(pal.glow, Math.min(0.32, speed * 0.35));
+        frontCtx.lineWidth = (10 + speed * 8) * dpr;
         frontCtx.beginPath();
         frontCtx.arc(cx, cy, r0 * 0.98, moveAngle - 0.68, moveAngle + 0.68);
+        frontCtx.stroke();
+
+        frontCtx.strokeStyle = rgba(pal.core, Math.min(0.8, speed * 0.8));
+        frontCtx.lineWidth = (3.5 + speed * 4) * dpr;
         frontCtx.stroke();
       }
       frontCtx.restore();
@@ -686,14 +711,14 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     }
   }
 
-  // Framing SSE channel (drives debug HUD and movement-reactive fluid/flame/fireball masks)
+  // Framing SSE channel (keeps /video recovery active across server restarts; data gated by needsFramingData)
   let es = null;
   let connGen = 0;
   let sseRetryTimer = null;
   let sseDelayMs = 500;
   let sseHadError = false;
 
-  function needsFramingSse() {
+  function needsFramingData() {
     return debugMode || (isDynamicShape(shape) && motionEnabled);
   }
 
@@ -731,6 +756,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     phys.rawVx = 0;
     phys.rawVy = 0;
     phys.rawEnergy = 0;
+    phys.lastMotionTs = 0;
     phys.prevFaceValid = false;
   }
 
@@ -738,13 +764,17 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     if (!st || typeof st !== "object") return;
 
     if (motionEnabled) {
-      if (st.motion && typeof st.motion.energy === "number") {
+      if (st.motion && typeof st.motion.energy === "number" && Number.isFinite(st.motion.energy)) {
         const signX = mirrorMode ? -1 : 1;
-        phys.rawVx = clamp((st.motion.vx || 0) * signX * motionGain, -1.5, 1.5);
-        phys.rawVy = clamp((st.motion.vy || 0) * motionGain, -1.5, 1.5);
-        phys.rawEnergy = clamp((st.motion.energy || 0) * motionGain, 0.0, 1.2);
-      } else if (st.face && st.face.valid) {
-        const now = st.ts || performance.now();
+        const mvx = typeof st.motion.vx === "number" && Number.isFinite(st.motion.vx) ? st.motion.vx : 0;
+        const mvy = typeof st.motion.vy === "number" && Number.isFinite(st.motion.vy) ? st.motion.vy : 0;
+        phys.rawVx = clamp(mvx * signX * motionGain, -1.5, 1.5);
+        phys.rawVy = clamp(mvy * motionGain, -1.5, 1.5);
+        phys.rawEnergy = clamp(st.motion.energy * motionGain, 0.0, 1.2);
+        phys.lastMotionTs = performance.now();
+        phys.prevFaceValid = false;
+      } else if (st.face && st.face.valid && Number.isFinite(st.face.x) && Number.isFinite(st.face.y)) {
+        const now = performance.now();
         if (phys.prevFaceValid && now > phys.prevFaceTs) {
           const dt = Math.max(0.01, (now - phys.prevFaceTs) * 0.001);
           const signX = mirrorMode ? -1 : 1;
@@ -758,6 +788,9 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
         phys.prevFaceX = st.face.x;
         phys.prevFaceY = st.face.y;
         phys.prevFaceTs = now;
+        phys.lastMotionTs = now;
+      } else {
+        resetMotionInput();
       }
     }
 
@@ -790,7 +823,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   }
 
   function connectSse() {
-    if (!needsFramingSse() || destroyed || document.hidden) return;
+    if (destroyed || document.hidden) return;
     disconnectSse();
     const myGen = connGen;
 
@@ -807,6 +840,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     };
     src.onmessage = (ev) => {
       if (myGen !== connGen || destroyed || es !== src) return;
+      if (!needsFramingData()) return;
       try { applyFraming(JSON.parse(ev.data)); } catch {}
     };
     src.onerror = () => {
@@ -851,6 +885,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     } else if (e.key === "m" || e.key === "M") {
       mirrorMode = !mirrorMode;
       cam.classList.toggle("mirror", mirrorMode);
+      phys.rawVx = -phys.rawVx;
     } else if (e.key === "s" || e.key === "S") {
       shape = SHAPES[(SHAPES.indexOf(shape) + 1) % SHAPES.length];
       particles.length = 0;
@@ -860,7 +895,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
         if (!es && sseRetryTimer === null) connectSse();
       } else {
         stopDynamicMask();
-        if (!needsFramingSse()) disconnectSse();
+        resetMotionInput();
       }
     } else if (e.key === "p" || e.key === "P") {
       paletteKey = PALETTE_KEYS[(PALETTE_KEYS.indexOf(paletteKey) + 1) % PALETTE_KEYS.length];

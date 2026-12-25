@@ -31,6 +31,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate microsite scripts
+        run: |
+          sh -n docs/install.sh
+          shellcheck docs/install.sh
+          node --check docs/app.js
+          node --check docs/vfx.js
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
