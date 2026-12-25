@@ -2353,6 +2353,148 @@ void test_b02_motion_reset_invariants() {
         CHECK(n_fwd.state.timestamp_ms == -4934);
     }
 
+    // (a3) Enabled AutoFramer negative starting timestamps (R10-04):
+    //      initial acquisition, forward pan/motion tracking, backwards & duplicate timestamp rejection,
+    //      lost-hold transition & post-hold recentering, and post-reset recovery
+    {
+        AutoFrameConfig cfg;
+        cfg.enabled = true;
+        cfg.face_fill = 0.35f;
+        cfg.headroom = 0.40f;
+        cfg.min_zoom = 1.0f;
+        cfg.max_zoom = 2.5f;
+        cfg.smooth_tau_sec = 0.20f;
+        cfg.deadzone = 0.04f;
+        cfg.lost_hold_ms = 600;
+        AutoFramer ef(cfg);
+
+        // Initial acquisition at negative timestamp (-5000 ms)
+        int64_t t = -5000;
+        const auto r0 = ef.update({mk_face(300.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        CHECK(r0.tracked_face_index == 0);
+        CHECK(r0.state.auto_frame);
+        CHECK(r0.state.tracking && !r0.state.holding);
+        CHECK(r0.state.timestamp_ms == -5000);
+        CHECK(r0.state.zoom > 1.3f);
+        CHECK(r0.state.motion_vx == 0.0f && r0.state.motion_vy == 0.0f && r0.state.motion_energy == 0.0f);
+        CHECK(r0.crop_px.x >= 0.0f && r0.crop_px.x + r0.crop_px.w <= 1280.01f);
+
+        // Forward pan & motion tracking across negative timestamps
+        FramingResult moving = r0;
+        for (int i = 1; i <= 10; ++i) {
+            t += 33;
+            moving = ef.update({mk_face(300.0f + i * 50.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        }
+        CHECK(moving.tracked_face_index == 0);
+        CHECK(moving.state.tracking && !moving.state.holding);
+        CHECK(moving.state.timestamp_ms == t && t < 0);
+        CHECK(moving.crop_px.x > r0.crop_px.x + 20.0f);
+        CHECK(moving.state.motion_vx > 0.25f);
+        CHECK(moving.state.motion_energy > 0.30f);
+
+        // Backwards and duplicate negative timestamps preserve watermark, crop, and motion state
+        const CropRect saved_crop = moving.crop_px;
+        const float saved_vx = moving.state.motion_vx;
+        const float saved_energy = moving.state.motion_energy;
+
+        const auto r_back_face = ef.update({mk_face(120.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t - 100);
+        CHECK(r_back_face.state.timestamp_ms == t);
+        CHECK(std::abs(r_back_face.crop_px.x - saved_crop.x) < 1e-4f);
+        CHECK(std::abs(r_back_face.crop_px.y - saved_crop.y) < 1e-4f);
+        CHECK(std::abs(r_back_face.crop_px.w - saved_crop.w) < 1e-4f);
+        CHECK(std::abs(r_back_face.state.motion_vx - saved_vx) < 1e-6f);
+        CHECK(std::abs(r_back_face.state.motion_energy - saved_energy) < 1e-6f);
+
+        const auto r_back_empty = ef.update({}, 1280, 720, t - 200);
+        CHECK(r_back_empty.state.timestamp_ms == t);
+        CHECK(!r_back_empty.state.tracking && r_back_empty.state.holding);
+        CHECK(std::abs(r_back_empty.crop_px.x - saved_crop.x) < 1e-4f);
+        CHECK(std::abs(r_back_empty.state.motion_vx - saved_vx) < 1e-6f);
+
+        const auto r_dup = ef.update({mk_face(120.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        CHECK(r_dup.state.timestamp_ms == t);
+        CHECK(std::abs(r_dup.crop_px.x - saved_crop.x) < 1e-4f);
+        CHECK(std::abs(r_dup.crop_px.w - saved_crop.w) < 1e-4f);
+        CHECK(std::abs(r_dup.state.motion_vx - saved_vx) < 1e-6f);
+        CHECK(std::abs(r_dup.state.motion_energy - saved_energy) < 1e-6f);
+
+        // Next forward negative timestamp advances cleanly
+        t += 33;
+        const auto r_fwd = ef.update({mk_face(850.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t);
+        CHECK(r_fwd.state.timestamp_ms == t && t < 0);
+        CHECK(r_fwd.state.tracking);
+        CHECK(r_fwd.crop_px.x > saved_crop.x);
+
+        // Lost-hold transition within lost_hold_ms (mid-hold and exact boundary)
+        const int64_t t_hold_mid = t + cfg.lost_hold_ms / 2;
+        const auto r_hold_mid = ef.update({}, 1280, 720, t_hold_mid);
+        CHECK(r_hold_mid.tracked_face_index == -1);
+        CHECK(!r_hold_mid.state.tracking && r_hold_mid.state.holding);
+        CHECK(r_hold_mid.state.timestamp_ms == t_hold_mid && t_hold_mid < 0);
+        CHECK(r_hold_mid.state.zoom > 1.2f);
+
+        const int64_t t_hold_edge = t + cfg.lost_hold_ms;
+        const auto r_hold_edge = ef.update({}, 1280, 720, t_hold_edge);
+        CHECK(!r_hold_edge.state.tracking && r_hold_edge.state.holding);
+        CHECK(r_hold_edge.state.timestamp_ms == t_hold_edge && t_hold_edge < 0);
+        CHECK(r_hold_edge.state.zoom > 1.2f);
+
+        // Post-hold recentering smoothly zooms all the way back out to full frame (still negative timestamps)
+        int64_t t_post = t_hold_edge + 33;
+        const auto r_post_start = ef.update({}, 1280, 720, t_post);
+        CHECK(!r_post_start.state.tracking && !r_post_start.state.holding);
+        CHECK(r_post_start.state.timestamp_ms == t_post && t_post < 0);
+
+        FramingResult r_recentered = r_post_start;
+        for (int step = 1; step <= 100; ++step) {
+            t_post += 33;
+            r_recentered = ef.update({}, 1280, 720, t_post);
+        }
+        CHECK(!r_recentered.state.tracking && !r_recentered.state.holding);
+        CHECK(r_recentered.state.timestamp_ms == t_post && t_post < 0);
+        CHECK(r_recentered.state.zoom < 1.01f);
+        CHECK(r_recentered.crop_px.w > 1270.0f && r_recentered.crop_px.h > 715.0f);
+        CHECK(r_recentered.crop_px.x < 5.0f && r_recentered.crop_px.y < 5.0f);
+        CHECK(r_recentered.state.motion_energy == 0.0f && r_recentered.state.motion_vx == 0.0f);
+
+        // Re-acquire off-center right face with motion, then verify post-reset recovery at negative timestamps
+        t_post += 33;
+        FramingResult pre_reset = ef.update({mk_face(960.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t_post);
+        for (int i = 1; i <= 5; ++i) {
+            t_post += 33;
+            pre_reset = ef.update({mk_face(960.0f + i * 24.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t_post);
+        }
+        CHECK(pre_reset.state.tracking && pre_reset.state.motion_vx > 0.15f);
+        CHECK(pre_reset.state.timestamp_ms == t_post && t_post < 0);
+
+        ef.reset();
+
+        // Backwards negative timestamp right after reset preserves watermark and zeroed motion
+        const auto r_reset_back = ef.update({mk_face(420.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t_post - 20);
+        CHECK(r_reset_back.state.timestamp_ms == t_post);
+        CHECK(r_reset_back.state.motion_vx == 0.0f && r_reset_back.state.motion_energy == 0.0f);
+
+        // Forward negative timestamp after reset re-acquires cleanly and resumes pan/motion tracking
+        t_post += 33;
+        const auto r_reset_acq = ef.update({mk_face(420.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t_post);
+        CHECK(r_reset_acq.tracked_face_index == 0);
+        CHECK(r_reset_acq.state.tracking && !r_reset_acq.state.holding);
+        CHECK(r_reset_acq.state.timestamp_ms == t_post && t_post < 0);
+        CHECK(r_reset_acq.state.motion_vx == 0.0f && r_reset_acq.state.motion_energy == 0.0f);
+
+        FramingResult r_reset_track = r_reset_acq;
+        for (int i = 1; i <= 8; ++i) {
+            t_post += 33;
+            r_reset_track = ef.update({mk_face(420.0f - i * 30.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, t_post);
+        }
+        CHECK(r_reset_track.tracked_face_index == 0);
+        CHECK(r_reset_track.state.tracking && !r_reset_track.state.holding);
+        CHECK(r_reset_track.state.timestamp_ms == t_post && t_post < 0);
+        CHECK(r_reset_track.crop_px.x < r_reset_acq.crop_px.x - 20.0f);
+        CHECK(r_reset_track.state.motion_vx < -0.20f);
+        CHECK(r_reset_track.state.motion_energy > 0.20f);
+    }
+
     // (b) FrameMotionMeter resets cleanly on null or undersized frames so the next valid frame
     //     re-seeds instead of diffing against stale prev_ state (R04-04)
     {
@@ -2407,6 +2549,66 @@ void test_b02_motion_reset_invariants() {
         CHECK(after_neg.energy == 0.0f && after_neg.vx == 0.0f && after_neg.vy == 0.0f);
         const auto reseed_neg = meter.update(b0.data(), 128, 72, 766);
         CHECK(reseed_neg.energy == 0.0f && reseed_neg.vx == 0.0f && reseed_neg.vy == 0.0f);
+    }
+
+    // (b2) FrameMotionMeter negative starting timestamps (R10-04):
+    //      initial zero-energy seed, forward centroid velocity, backwards/duplicate timestamp guard,
+    //      >350 ms stall decay, and reset recovery
+    {
+        FrameMotionMeter meter;
+        const auto f0 = make_blob(128, 72, 16, 20, 24, 32);
+        const auto f1 = make_blob(128, 72, 32, 20, 24, 32);
+        const auto f2 = make_blob(128, 72, 48, 20, 24, 32);
+        const auto f3 = make_blob(128, 72, 64, 20, 24, 32);
+        const auto f4 = make_blob(128, 72, 80, 20, 24, 32);
+        const auto f5 = make_blob(128, 72, 96, 20, 24, 32);
+        const auto f_far_left = make_blob(128, 72, 4, 20, 24, 32);
+
+        // Initial zero-energy seed at -5000 ms
+        const auto s0 = meter.update(f0.data(), 128, 72, -5000);
+        CHECK(s0.energy == 0.0f && s0.vx == 0.0f && s0.vy == 0.0f);
+
+        // Forward centroid velocity across negative timestamps
+        const auto s1 = meter.update(f1.data(), 128, 72, -4967);
+        CHECK(s1.energy > 0.10f);
+        const auto s2 = meter.update(f2.data(), 128, 72, -4934);
+        CHECK(s2.energy > 0.20f && s2.vx > 0.15f);
+        const auto s3 = meter.update(f3.data(), 128, 72, -4901);
+        CHECK(s3.energy > 0.20f && s3.vx > 0.20f);
+
+        // Backwards and duplicate negative timestamp guard preserves state without mutating prev_ or last_ms_
+        const auto s_back = meter.update(f_far_left.data(), 128, 72, -4950);
+        CHECK(std::abs(s_back.energy - s3.energy) < 1e-6f);
+        CHECK(std::abs(s_back.vx - s3.vx) < 1e-6f);
+        CHECK(std::abs(s_back.vy - s3.vy) < 1e-6f);
+
+        const auto s_dup = meter.update(f_far_left.data(), 128, 72, -4901);
+        CHECK(std::abs(s_dup.energy - s3.energy) < 1e-6f);
+        CHECK(std::abs(s_dup.vx - s3.vx) < 1e-6f);
+        CHECK(std::abs(s_dup.vy - s3.vy) < 1e-6f);
+
+        // Forward recovery after guard: centroid re-seeds cleanly on first frame, tracks velocity on second
+        const auto s_fwd1 = meter.update(f4.data(), 128, 72, -4868);
+        CHECK(s_fwd1.energy > 0.15f && std::abs(s_fwd1.vx - s3.vx) < 1e-6f);
+        const auto s_fwd2 = meter.update(f5.data(), 128, 72, -4835);
+        CHECK(s_fwd2.energy > 0.20f && s_fwd2.vx > 0.20f);
+
+        // >350 ms stall (+500 ms) at negative timestamp decays energy & velocity and clears centroid
+        const auto s_stall = meter.update(f0.data(), 128, 72, -4335);
+        CHECK(s_stall.energy < s_fwd2.energy);
+        CHECK(s_stall.vx < s_fwd2.vx && s_stall.vx >= 0.0f);
+        // Immediate jump to far left after stall does not spike negative vx (centroid was cleared)
+        const auto s_after_stall = meter.update(f_far_left.data(), 128, 72, -4302);
+        CHECK(s_after_stall.vx >= 0.0f);
+
+        // Reset recovery at an earlier negative timestamp (-4500 ms < -4302 ms) re-seeds cleanly
+        meter.reset();
+        const auto r0 = meter.update(f0.data(), 128, 72, -4500);
+        CHECK(r0.energy == 0.0f && r0.vx == 0.0f && r0.vy == 0.0f);
+        const auto r1 = meter.update(f1.data(), 128, 72, -4467);
+        CHECK(r1.energy > 0.10f);
+        const auto r2 = meter.update(f2.data(), 128, 72, -4434);
+        CHECK(r2.energy > 0.20f && r2.vx > 0.15f);
     }
 }
 

@@ -360,11 +360,16 @@ void ReactionTrigger::handle_no_candidate(int64_t now_ms) {
             wait_release_ = false;
             release_tracking_ = false;
             pending_ = ReactionKind::None;
+            pending_dropped_ = false;
             release_start_ms_ = 0;
         }
-    } else if (pending_ != ReactionKind::None &&
-               saturating_sub_i64(now_ms, pending_last_seen_ms_) > cfg_.flicker_ms) {
-        pending_ = ReactionKind::None;
+    } else if (pending_ != ReactionKind::None) {
+        if (saturating_sub_i64(now_ms, pending_last_seen_ms_) > cfg_.flicker_ms) {
+            pending_ = ReactionKind::None;
+            pending_dropped_ = false;
+        } else {
+            pending_dropped_ = true;
+        }
     }
     state_.candidate_id = reaction_id_str(pending_);
     const bool in_cooldown = (state_.trigger_id > 0) && (now_ms < cooldown_until_ms_);
@@ -389,6 +394,7 @@ void ReactionTrigger::fire_pending_reaction(int64_t now_ms) {
     release_tracking_ = false;
     release_start_ms_ = 0;
     pending_ = ReactionKind::None;
+    pending_dropped_ = false;
     state_.hold_progress = 1.0f;
 }
 
@@ -446,18 +452,27 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
 
     if (state_.trigger_id > 0 && now_ms < cooldown_until_ms_) {
         pending_ = ReactionKind::None;
+        pending_dropped_ = false;
         state_.candidate_id = reaction_id_str(cand);
         state_.hold_progress = 0.0f;
         return state_;
     }
 
+    if (pending_ != ReactionKind::None && pending_dropped_ &&
+        saturating_sub_i64(now_ms, pending_last_seen_ms_) > cfg_.flicker_ms) {
+        pending_ = ReactionKind::None;
+        pending_dropped_ = false;
+    }
+
     bool confirmed_this_frame = true;
     if (cand == pending_) {
         pending_last_seen_ms_ = std::max(pending_last_seen_ms_, now_ms);
+        pending_dropped_ = false;
     } else if (is_two_hand_promotion(pending_, cand)) {
         // Seamlessly upgrade 1-hand hold to 2-hand reaction without firing the 1-hand version
         pending_ = cand;
         pending_last_seen_ms_ = std::max(pending_last_seen_ms_, now_ms);
+        pending_dropped_ = false;
     } else if (is_two_hand_demotion(pending_, cand) &&
                saturating_sub_i64(now_ms, pending_last_seen_ms_) <= cfg_.flicker_ms) {
         // Ignore brief 1-hand flicker while holding a 2-hand gesture,
@@ -467,6 +482,7 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
         pending_ = cand;
         pending_start_ms_ = now_ms;
         pending_last_seen_ms_ = now_ms;
+        pending_dropped_ = false;
     }
 
     state_.candidate_id = reaction_id_str(pending_);
@@ -488,10 +504,12 @@ ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms)
         has_last_ms_ = true;
         last_ms_ = now_ms;
     }
+    const int64_t effective_ms = last_ms_;
     state_.enabled = true;
-    state_.timestamp_ms = last_ms_;
+    state_.timestamp_ms = effective_ms;
     ++state_.seq;
     pending_ = ReactionKind::None;
+    pending_dropped_ = false;
     state_.candidate_id = "none";
     state_.hold_progress = 0.0f;
     if (kind == ReactionKind::None) {
@@ -509,8 +527,8 @@ ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms)
     state_.label = reaction_label_str(kind);
     state_.emoji = reaction_emoji_str(kind);
     ++state_.trigger_id;
-    active_until_ms_ = saturating_add_i64(now_ms, cfg_.duration_ms);
-    const int64_t next_cd = saturating_add_i64(now_ms, cfg_.cooldown_ms / 2);
+    active_until_ms_ = saturating_add_i64(effective_ms, cfg_.duration_ms);
+    const int64_t next_cd = saturating_add_i64(effective_ms, cfg_.cooldown_ms / 2);
     cooldown_until_ms_ = had_prev ? std::max(cooldown_until_ms_, next_cd) : next_cd;
     return state_;
 }

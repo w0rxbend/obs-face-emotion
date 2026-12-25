@@ -1,5 +1,7 @@
 #pragma once
 
+#include "server/socket_io.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -45,7 +47,7 @@ public:
 
 private:
     struct Client {
-        int fd = -1;
+        ScopedFd fd;
         int wake_fd = -1;
         std::string origin;
         std::atomic<bool> done{false};

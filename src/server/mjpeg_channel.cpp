@@ -2,10 +2,12 @@
 #include "server/http_protocol.hpp"
 #include "server/socket_io.hpp"
 
+#include <array>
+#include <cstdio>
 #include <exception>
+#include <new>
 #include <sys/socket.h>
 #include <sys/uio.h>
-#include <unistd.h>
 #include <utility>
 
 namespace ofe {
@@ -87,17 +89,17 @@ MjpegChannel::AttachResult MjpegChannel::attach_stream(int client_fd,
 
     try {
         auto client = std::make_unique<Client>();
-        client->fd = client_fd;
         client->wake_fd = wake_fd;
         client->origin = std::string(cors_origin);
         Client* raw = client.get();
         clients_.push_back(std::move(client));
+        raw->fd = ScopedFd(client_fd);
         active_clients_.fetch_add(1);
         try {
             raw->worker = std::thread(&MjpegChannel::client_loop, this, raw);
         } catch (const std::exception&) {
             active_clients_.fetch_sub(1);
-            raw->fd = -1;
+            raw->fd.release();
             clients_.pop_back();
             clear_idle_frame_locked(false);
             return AttachResult::Failed;
@@ -151,13 +153,14 @@ std::shared_ptr<const std::vector<uint8_t>> MjpegChannel::wait_snapshot(
 }
 
 void MjpegChannel::reap_finished() {
-    std::vector<std::unique_ptr<Client>> finished;
+    std::array<std::unique_ptr<Client>, kMaxMjpegClients> finished{};
+    size_t finished_count = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = clients_.begin();
-        while (it != clients_.end()) {
+        while (it != clients_.end() && finished_count < finished.size()) {
             if ((*it)->done.load(std::memory_order_acquire)) {
-                finished.push_back(std::move(*it));
+                finished[finished_count++] = std::move(*it);
                 it = clients_.erase(it);
             } else {
                 ++it;
@@ -165,13 +168,9 @@ void MjpegChannel::reap_finished() {
         }
         clear_idle_frame_locked(true);
     }
-    for (auto& c : finished) {
-        if (c->worker.joinable()) {
-            c->worker.join();
-        }
-        if (c->fd >= 0) {
-            ::close(c->fd);
-            c->fd = -1;
+    for (size_t i = 0; i < finished_count; ++i) {
+        if (finished[i] && finished[i]->worker.joinable()) {
+            finished[i]->worker.join();
         }
     }
 }
@@ -182,8 +181,8 @@ void MjpegChannel::close_all() {
         std::lock_guard<std::mutex> lk(mu_);
         open_.store(false, std::memory_order_release);
         for (auto& c : clients_) {
-            if (c && c->fd >= 0) {
-                ::shutdown(c->fd, SHUT_RDWR);
+            if (c && c->fd.valid()) {
+                ::shutdown(c->fd.get(), SHUT_RDWR);
             }
         }
         to_join.swap(clients_);
@@ -197,22 +196,18 @@ void MjpegChannel::close_all() {
         if (c && c->worker.joinable()) {
             c->worker.join();
         }
-        if (c && c->fd >= 0) {
-            ::close(c->fd);
-            c->fd = -1;
-        }
     }
 }
 
 void MjpegChannel::client_loop(Client* client) {
-    // Single-owner FD close: only shut down here; close() happens exclusively after worker.join()
-    // in reap_finished() or close_all().
+    // Single-owner FD close: only shut down here; close() happens exclusively via ~ScopedFd()
+    // after worker.join() in reap_finished() or close_all().
     struct ScopeExit {
         MjpegChannel* ch;
         Client* cli;
         ~ScopeExit() {
-            if (cli->fd >= 0) {
-                ::shutdown(cli->fd, SHUT_RDWR);
+            if (cli->fd.valid()) {
+                ::shutdown(cli->fd.get(), SHUT_RDWR);
             }
             ch->active_clients_.fetch_sub(1);
             {
@@ -223,58 +218,62 @@ void MjpegChannel::client_loop(Client* client) {
         }
     } guard{this, client};
 
-    std::string mjpeg_hdr;
-    mjpeg_hdr.reserve(384);
-    mjpeg_hdr += "HTTP/1.1 200 OK\r\n"
-                 "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
-                 "Cache-Control: no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0\r\n"
-                 "Pragma: no-cache\r\n";
-    mjpeg_hdr += kNoSniffHeader;
-    mjpeg_hdr += kCorpSameSite;
-    mjpeg_hdr += kVaryOriginHeader;
-    append_loopback_cors_header(mjpeg_hdr, client->origin);
-    mjpeg_hdr += "Connection: close\r\n\r\n";
+    try {
+        std::string mjpeg_hdr;
+        mjpeg_hdr.reserve(384);
+        mjpeg_hdr += "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                     "Cache-Control: no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0\r\n"
+                     "Pragma: no-cache\r\n";
+        mjpeg_hdr += kNoSniffHeader;
+        mjpeg_hdr += kCorpSameSite;
+        mjpeg_hdr += kVaryOriginHeader;
+        append_loopback_cors_header(mjpeg_hdr, client->origin);
+        mjpeg_hdr += "Connection: close\r\n\r\n";
 
-    if (!send_all_cancellable(client->fd, mjpeg_hdr, client->wake_fd, open_)) {
-        return;
-    }
-
-    uint64_t last_seq = 0;
-    std::string part_hdr;
-    part_hdr.reserve(128);
-
-    while (open_.load(std::memory_order_acquire)) {
-        std::shared_ptr<const std::vector<uint8_t>> jpg;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(200), [&] {
-                return !open_.load(std::memory_order_acquire) ||
-                       (jpeg_seq_ != last_seq && latest_jpeg_ && !latest_jpeg_->empty());
-            });
-            if (!open_.load(std::memory_order_acquire)) break;
-            if (jpeg_seq_ == last_seq || !latest_jpeg_ || latest_jpeg_->empty()) {
-                lk.unlock();
-                if (peer_disconnected(client->fd)) break;
-                continue;
-            }
-            last_seq = jpeg_seq_;
-            jpg = latest_jpeg_;
+        if (!send_all_cancellable(client->fd.get(), mjpeg_hdr, client->wake_fd, open_)) {
+            return;
         }
 
-        part_hdr.clear();
-        part_hdr += "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ";
-        part_hdr += std::to_string(jpg->size());
-        part_hdr += "\r\n\r\n";
+        uint64_t last_seq = 0;
+        while (open_.load(std::memory_order_acquire)) {
+            std::shared_ptr<const std::vector<uint8_t>> jpg;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait_for(lk, std::chrono::milliseconds(200), [&] {
+                    return !open_.load(std::memory_order_acquire) ||
+                           (jpeg_seq_ != last_seq && latest_jpeg_ && !latest_jpeg_->empty());
+                });
+                if (!open_.load(std::memory_order_acquire)) break;
+                if (jpeg_seq_ == last_seq || !latest_jpeg_ || latest_jpeg_->empty()) {
+                    lk.unlock();
+                    if (peer_disconnected(client->fd.get())) break;
+                    continue;
+                }
+                last_seq = jpeg_seq_;
+                jpg = latest_jpeg_;
+            }
 
-        static constexpr std::string_view kPartTrailer = "\r\n";
-        const SendContext frame_ctx{client->wake_fd, open_,
-                                    std::chrono::steady_clock::now() + kSocketSendTimeout};
-        iovec iov[3]{
-            {const_cast<char*>(part_hdr.data()), part_hdr.size()},
-            {const_cast<uint8_t*>(jpg->data()), jpg->size()},
-            {const_cast<char*>(kPartTrailer.data()), kPartTrailer.size()},
-        };
-        if (!send_iov_all_until(client->fd, iov, 3, frame_ctx)) break;
+            char part_hdr[128];
+            const int hdr_len = std::snprintf(
+                part_hdr, sizeof(part_hdr),
+                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",
+                jpg->size());
+            if (hdr_len <= 0 || static_cast<size_t>(hdr_len) >= sizeof(part_hdr)) {
+                break;
+            }
+
+            static constexpr std::string_view kPartTrailer = "\r\n";
+            const SendContext frame_ctx{client->wake_fd, open_,
+                                        std::chrono::steady_clock::now() + kSocketSendTimeout};
+            iovec iov[3]{
+                {part_hdr, static_cast<size_t>(hdr_len)},
+                {const_cast<uint8_t*>(jpg->data()), jpg->size()},
+                {const_cast<char*>(kPartTrailer.data()), kPartTrailer.size()},
+            };
+            if (!send_iov_all_until(client->fd.get(), iov, 3, frame_ctx)) break;
+        }
+    } catch (const std::bad_alloc&) {
     }
 }
 

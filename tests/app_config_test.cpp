@@ -524,6 +524,22 @@ int main() {
         CHECK(parse_args({"--host", "192.168.1.50"}, ok_lan, err));
         CHECK(ok_lan.host == "192.168.1.50");
 
+        // Programmatic AppConfig::host with embedded NUL byte must be rejected by validate_app_config()
+        {
+            const std::string nul_hosts[] = {
+                std::string("127.0.0.1\0trailing", 18),
+                std::string("127.0.0.1\0", 10),
+                std::string("\0127.0.0.1", 10),
+            };
+            for (const std::string& bad_host : nul_hosts) {
+                AppConfig c_nul{};
+                c_nul.host = bad_host;
+                err.clear();
+                CHECK(!validate_app_config(c_nul, err));
+                CHECK(err.find("Invalid --host") != std::string::npos);
+            }
+        }
+
         // --out-svg directory path rejection
         expect_fail({"--out-svg", "/"});
         expect_fail({"--out-svg", "/tmp/"});

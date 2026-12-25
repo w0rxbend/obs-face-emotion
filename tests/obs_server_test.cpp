@@ -64,6 +64,12 @@ void test_start_validation() {
     bad_host.host = "not.an.ipv4";
     bad_host.port = 19500;
     CHECK(!srv.start(bad_host, err) && !err.empty());
+
+    ServerConfig nul_host{};
+    nul_host.host = std::string("127.0.0.1\0extra", 15);
+    nul_host.port = 19500;
+    err.clear();
+    CHECK(!srv.start(nul_host, err) && !err.empty());
 }
 
 void test_http_framing_methods_security_and_snapshot() {

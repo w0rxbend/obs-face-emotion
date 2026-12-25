@@ -5,6 +5,7 @@
 #include "features/gesture_reactions.hpp"
 #include "server/http_protocol.hpp"
 #include "server/mjpeg_channel.hpp"
+#include "server/socket_io.hpp"
 #include "server/sse_channel.hpp"
 #include "server/svg_file_writer.hpp"
 
@@ -20,8 +21,6 @@
 #include <vector>
 
 namespace ofe {
-
-class ScopedFd;
 
 struct ServerConfig {
     std::string host = "127.0.0.1";
@@ -104,7 +103,7 @@ private:
     void accept_loop();
     void http_worker_loop();
     HttpReadStatus read_http_request(int client_fd, std::string& out) const;
-    void handle_client(int client_fd);
+    void handle_client(ScopedFd fd);
     void send_http_response(int fd, const HttpResponseSpec& resp) const;
     void send_options_response(int fd, std::string_view origin) const;
     void send_method_not_allowed(int fd, std::string_view allow_header,
@@ -137,7 +136,7 @@ private:
     // Bounded worker pool for short HTTP requests (prevents accept_loop HOL blocking)
     std::mutex http_queue_mu_;
     std::condition_variable http_queue_cv_;
-    std::deque<int> http_client_queue_;
+    std::deque<ScopedFd> http_client_queue_;
     bool http_stopping_ = false;
     std::vector<std::thread> http_workers_;
 

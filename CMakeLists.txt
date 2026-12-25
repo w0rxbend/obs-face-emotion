@@ -175,7 +175,7 @@ add_library(obs_smartcam_capture STATIC
     src/capture/jpeg_encoder.cpp
 )
 target_include_directories(obs_smartcam_capture PUBLIC src)
-target_link_libraries(obs_smartcam_capture PRIVATE ${SMARTCAM_TURBOJPEG_TARGET})
+target_link_libraries(obs_smartcam_capture PUBLIC Threads::Threads PRIVATE ${SMARTCAM_TURBOJPEG_TARGET})
 target_compile_options(obs_smartcam_capture PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
 add_library(obs_smartcam_vision STATIC

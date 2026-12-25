@@ -694,7 +694,9 @@ void test_embedded_web_overlay_and_svg_contracts() {
     CHECK(emo_html.find("src\\s*\\(") != std::string_view::npos);
     CHECK(emo_html.find("if (el.namespaceURI !== SVG_NS) return null;") != std::string_view::npos);
     CHECK(emo_html.find("attrLocal.startsWith(\"on\")") != std::string_view::npos);
-    CHECK(emo_html.find("/[\\\\]|url\\s*\\(|image-set\\s*\\(/i.test(attrVal)") != std::string_view::npos);
+    CHECK(emo_html.find("/\\/\\*/.test(clean)") != std::string_view::npos);
+    CHECK(emo_html.find("if (!isSafeCssValue(attrVal)) return null;") != std::string_view::npos);
+    CHECK(emo_html.find("/[\\\\]|url\\s*\\(|image-set\\s*\\(/i.test(attrVal)") == std::string_view::npos);
     CHECK(emo_html.find("if (destroyed || document.hidden || !badge.classList.contains(\"visible\")) return;\n          positionRafId = requestAnimationFrame") !=
           std::string_view::npos);
     CHECK(emo_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string_view::npos);
@@ -1950,6 +1952,8 @@ void test_sse_channel_unit() {
 }
 
 void test_mjpeg_channel_unit() {
+    const size_t fds_before = count_open_fds();
+
     // (a) Scatter-gather framing, loopback ACAO vs empty origin, and idle-frame reclamation on disconnect
     {
         MjpegChannel ch;
@@ -2134,6 +2138,192 @@ void test_mjpeg_channel_unit() {
         CHECK(ch.client_count() == 0);
         for (int pfd : peer_fds) ::close(pfd);
     }
+
+    // (d) publish({}) no-op: does not wake a blocked snapshot waiter or emit a 0-byte frame part
+    {
+        MjpegChannel ch;
+        ch.reset();
+
+        int sp[2]{-1, -1};
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ScopedFd peer_fd(sp[1]);
+        timeval tv{1, 0};
+        ::setsockopt(peer_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        CHECK(ch.attach_stream(sp[0], "") == MjpegChannel::AttachResult::Attached);
+        std::string stream_data;
+        char buf[2048];
+        while (stream_data.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(peer_fd.get(), buf, sizeof(buf), 0);
+            CHECK(n > 0);
+            stream_data.append(buf, static_cast<size_t>(n));
+        }
+
+        std::shared_ptr<const std::vector<uint8_t>> snap;
+        std::atomic<bool> waiter_entered{false};
+        long long waiter_ms = 0;
+        std::thread t_snap([&]() {
+            waiter_entered.store(true, std::memory_order_release);
+            const auto t0 = std::chrono::steady_clock::now();
+            snap = ch.wait_snapshot(std::chrono::milliseconds(120));
+            waiter_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        });
+        for (int i = 0; i < 40 && !waiter_entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        ch.publish({});
+        t_snap.join();
+        CHECK(snap == nullptr);
+        CHECK(waiter_ms >= 90);
+
+        pollfd pfd{};
+        pfd.fd = peer_fd.get();
+        pfd.events = POLLIN;
+        CHECK(::poll(&pfd, 1, 30) == 0);
+
+        const std::vector<uint8_t> valid_jpg = {0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9};
+        const std::string exp_valid =
+            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\n" +
+            std::string(reinterpret_cast<const char*>(valid_jpg.data()), valid_jpg.size()) + "\r\n";
+        ch.publish(valid_jpg);
+        for (int i = 0; i < 32 && stream_data.find(exp_valid) == std::string::npos; ++i) {
+            const ssize_t n = ::recv(peer_fd.get(), buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            stream_data.append(buf, static_cast<size_t>(n));
+        }
+        const size_t hdr_end = stream_data.find("\r\n\r\n");
+        CHECK(hdr_end != std::string::npos);
+        CHECK(stream_data.find("Content-Length: 0") == std::string::npos);
+        CHECK(stream_data.substr(hdr_end + 4) == exp_valid);
+
+        ch.close_all();
+        CHECK(ch.client_count() == 0);
+    }
+
+    // (e) attach_stream() with pre-closed peer: immediate worker exit, clean reap_finished(), zero FD leaks
+    {
+        const size_t fds_sub = count_open_fds();
+        MjpegChannel ch;
+        ch.reset();
+
+        int sp[2]{-1, -1};
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ::close(sp[1]);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(ch.attach_stream(sp[0], "") == MjpegChannel::AttachResult::Attached);
+        for (int i = 0; i < 50 && ch.client_count() > 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const auto exit_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+        CHECK(ch.client_count() == 0);
+        CHECK(exit_ms < 500);
+
+        for (int i = 0; i < 20 && count_open_fds() != fds_sub; ++i) {
+            ch.reap_finished();
+            if (count_open_fds() != fds_sub) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(count_open_fds() == fds_sub);
+        CHECK(!ch.wants_frame());
+        ch.close_all();
+    }
+
+    // (f) Non-loopback origin omits Access-Control-Allow-Origin while preserving CORP/Vary/nosniff
+    {
+        MjpegChannel ch;
+        ch.reset();
+
+        int sp[2]{-1, -1};
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        ScopedFd peer_fd(sp[1]);
+        timeval tv{1, 0};
+        ::setsockopt(peer_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        CHECK(ch.attach_stream(sp[0], "https://evil.example") == MjpegChannel::AttachResult::Attached);
+        std::string hdrs;
+        char buf[2048];
+        while (hdrs.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(peer_fd.get(), buf, sizeof(buf), 0);
+            CHECK(n > 0);
+            hdrs.append(buf, static_cast<size_t>(n));
+        }
+        CHECK(hdrs.find("200 OK") != std::string::npos);
+        CHECK(hdrs.find("Access-Control-Allow-Origin:") == std::string::npos);
+        CHECK(hdrs.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+        CHECK(hdrs.find("Vary: Origin\r\n") != std::string::npos);
+        CHECK(hdrs.find("X-Content-Type-Options: nosniff\r\n") != std::string::npos);
+
+        ch.close_all();
+        CHECK(ch.client_count() == 0);
+    }
+
+    // (g) Simultaneously disconnecting all 12 (kMaxMjpegClients) clients and reaping in one call
+    {
+        const size_t fds_sub = count_open_fds();
+        MjpegChannel ch;
+        ch.reset();
+
+        std::vector<int> peer_fds;
+        peer_fds.reserve(12);
+        timeval tv{1, 0};
+        for (int i = 0; i < 12; ++i) {
+            int sp[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            ::setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            CHECK(ch.attach_stream(sp[0], "") == MjpegChannel::AttachResult::Attached);
+            peer_fds.push_back(sp[1]);
+        }
+        CHECK(ch.client_count() == 12);
+
+        char buf[2048];
+        for (int pfd : peer_fds) {
+            std::string hdrs;
+            while (hdrs.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::recv(pfd, buf, sizeof(buf), 0);
+                CHECK(n > 0);
+                hdrs.append(buf, static_cast<size_t>(n));
+            }
+        }
+
+        for (int pfd : peer_fds) {
+            ::close(pfd);
+        }
+        peer_fds.clear();
+
+        for (int i = 0; i < 100 && ch.client_count() > 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(ch.client_count() == 0);
+        // Allow all 12 workers to complete ScopeExit::done.store(true) before the single reap call.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        ch.reap_finished();
+        CHECK(count_open_fds() == fds_sub);
+        CHECK(!ch.wants_frame());
+
+        for (int i = 0; i < 12; ++i) {
+            int sp[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            CHECK(ch.attach_stream(sp[0], "") == MjpegChannel::AttachResult::Attached);
+            peer_fds.push_back(sp[1]);
+        }
+        CHECK(ch.client_count() == 12);
+
+        ch.close_all();
+        CHECK(ch.client_count() == 0);
+        for (int pfd : peer_fds) ::close(pfd);
+        CHECK(count_open_fds() == fds_sub);
+    }
+
+    CHECK(count_open_fds() == fds_before);
 }
 
 } // namespace

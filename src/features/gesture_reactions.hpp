@@ -103,6 +103,7 @@ private:
     ReactionKind pending_ = ReactionKind::None;
     int64_t pending_start_ms_ = 0;
     int64_t pending_last_seen_ms_ = 0;
+    bool pending_dropped_ = false;
     int64_t active_until_ms_ = 0;
     int64_t cooldown_until_ms_ = 0;
     int64_t release_start_ms_ = 0;

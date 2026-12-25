@@ -48,7 +48,8 @@ bool validate_out_svg_path(const std::string& out_svg, std::string& err) {
 
 bool validate_server_and_runtime(const AppConfig& cfg, std::string& err) {
     in_addr host_addr{};
-    if (::inet_pton(AF_INET, cfg.host.c_str(), &host_addr) != 1) {
+    if (cfg.host.find('\0') != std::string::npos ||
+        ::inet_pton(AF_INET, cfg.host.c_str(), &host_addr) != 1) {
         err = "Invalid --host (expected IPv4 address, e.g. 127.0.0.1): '" + cfg.host + "'";
         return false;
     }

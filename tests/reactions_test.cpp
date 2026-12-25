@@ -386,7 +386,7 @@ void test_cooldown_duration_flicker_and_json_output() {
 
     auto f0 = trig.update({pc1}, 1280, 720, 1000);
     CHECK(!f0.active && f0.candidate_id == "balloons");
-    auto f1 = trig.update({pc1}, 1280, 720, 1150);
+    auto f1 = trig.update({pc1}, 1280, 720, 1200);
     CHECK(!f1.active && f1.hold_progress > 0.3f);
     auto f_drop = trig.update({}, 1280, 720, 1350);
     CHECK(!f_drop.active && f_drop.candidate_id == "balloons" && f_drop.hold_progress > 0.8f);
@@ -993,10 +993,10 @@ void test_monotonic_backwards_timestamp_guard() {
     ReactionTrigger mt(mcfg);
 
     CHECK(mt.update({tu1}, 1280, 720, 1000).candidate_id == "thumbs_up");
-    auto mh = mt.update({tu1}, 1280, 720, 1400);
+    auto mh = mt.update({tu1}, 1280, 720, 1420);
     CHECK(mh.candidate_id == "thumbs_up" && mh.hold_progress > 0.6f);
     CHECK(mh.hands_detected == 1 && mh.hand_poses.size() == 1 && mh.hand_poses[0] == "thumbs_up");
-    CHECK(mh.timestamp_ms == 1400);
+    CHECK(mh.timestamp_ms == 1420);
 
     auto check_backwards_preserved = [](const ReactionState& actual, const ReactionState& expected) {
         CHECK(actual.candidate_id == expected.candidate_id);
@@ -1099,9 +1099,11 @@ void test_expire_active_lifecycle() {
     CHECK(bm.active && bm.timestamp_ms == 5000);
     const uint64_t bm_seq = bm.seq;
     CHECK(!bt.expire_active(2500));
+    CHECK(!bt.expire_active(5000));
+    CHECK(!bt.expire_active(5999));
     CHECK(bt.state().active && bt.state().seq == bm_seq && bt.state().timestamp_ms == 5000);
-    CHECK(bt.expire_active(5000));
-    CHECK(!bt.state().active && bt.state().seq == bm_seq + 1 && bt.state().timestamp_ms == 5000);
+    CHECK(bt.expire_active(6000));
+    CHECK(!bt.state().active && bt.state().seq == bm_seq + 1 && bt.state().timestamp_ms == 6000);
 
     ReactionTrigger neg_et(ecfg);
     const auto nm = neg_et.trigger_manual(ReactionKind::Rain, -5000);
@@ -1197,7 +1199,7 @@ void test_mid_hold_switching_lasers_hearts_and_metadata_parity() {
         ReactionTrigger t_hearts(cfg);
         auto h0 = t_hearts.update({hl, hr}, 1280, 720, 1000);
         CHECK(!h0.active && h0.candidate_id == "hearts" && h0.hold_progress == 0.0f);
-        auto h1 = t_hearts.update({hl, hr}, 1280, 720, 1350);
+        auto h1 = t_hearts.update({hl, hr}, 1280, 720, 1400);
         CHECK(!h1.active && h1.candidate_id == "hearts" && h1.hold_progress > 0.5f);
         auto h_flick = t_hearts.update({hl}, 1280, 720, 1550);
         CHECK(!h_flick.active && h_flick.candidate_id == "hearts" && h_flick.trigger_id == 0);
@@ -1350,11 +1352,14 @@ void test_trigger_manual_normalization_and_watermark() {
         CHECK(m2.active && m2.reaction == ReactionKind::Fireworks && m2.trigger_id == 2);
         CHECK(m2.timestamp_ms == 5000 && m2.seq == seq1 + 1);
         CHECK(!trig.expire_active(4999));
-        CHECK(trig.expire_active(5000));
-        CHECK(!trig.state().active && trig.state().timestamp_ms == 5000);
+        CHECK(!trig.expire_active(5000));
+        CHECK(!trig.expire_active(5999));
+        CHECK(trig.state().active && trig.state().timestamp_ms == 5000);
+        CHECK(trig.expire_active(6000));
+        CHECK(!trig.state().active && trig.state().timestamp_ms == 6000);
 
         const auto m3 = trig.trigger_manual(ReactionKind::None, 2000);
-        CHECK(!m3.active && m3.reaction == ReactionKind::None && m3.timestamp_ms == 5000);
+        CHECK(!m3.active && m3.reaction == ReactionKind::None && m3.timestamp_ms == 6000);
 
         ReactionTrigger neg_trig(cfg);
         const auto n1 = neg_trig.trigger_manual(ReactionKind::Rain, -5000);
@@ -1539,6 +1544,115 @@ void test_thumb_geometric_gates_and_mixed_rock_on_fallback() {
     }
 }
 
+void test_monotonic_manual_cooldown_and_post_dropout_recovery() {
+    const auto tu1 = make_thumbs_up(350.0f, 360.0f);
+    const auto tu2 = make_thumbs_up(850.0f, 360.0f);
+    const auto pc1 = make_peace(350.0f, 360.0f);
+    const auto pc2 = make_peace(850.0f, 360.0f);
+
+    // (a) !had_prev backwards trigger_manual() enforces half-cooldown from monotonic effective_ms
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 300;
+        cfg.cooldown_ms = 2000;
+        cfg.duration_ms = 1000;
+        cfg.flicker_ms = 250;
+        cfg.release_ms = 200;
+        ReactionTrigger trig(cfg);
+
+        trig.update({}, 1280, 720, 5000);
+        const auto m = trig.trigger_manual(ReactionKind::Hearts, 1000);
+        CHECK(m.active && m.reaction == ReactionKind::Hearts && m.trigger_id == 1 && m.timestamp_ms == 5000);
+
+        // Cooldown lasts until 5000 + 2000/2 = 6000; gestures before 6000 stay blocked.
+        const auto blocked_mid = trig.update({tu1}, 1280, 720, 5500);
+        CHECK(blocked_mid.active && blocked_mid.hold_progress == 0.0f && blocked_mid.trigger_id == 1);
+        const auto blocked_edge = trig.update({tu1}, 1280, 720, 5999);
+        CHECK(blocked_edge.active && blocked_edge.hold_progress == 0.0f && blocked_edge.trigger_id == 1);
+
+        // At 6000 both active window and half-cooldown end; fresh hold starts and fires at 6300.
+        const auto start = trig.update({tu1}, 1280, 720, 6000);
+        CHECK(!start.active && start.candidate_id == "thumbs_up" &&
+              start.hold_progress == 0.0f && start.trigger_id == 1);
+        CHECK(!trig.update({tu1}, 1280, 720, 6299).active);
+        const auto fired = trig.update({tu1}, 1280, 720, 6300);
+        CHECK(fired.active && fired.reaction == ReactionKind::ThumbsUp && fired.trigger_id == 2);
+    }
+
+    // (b) Expired post-dropout recovery restarts a fresh hold timer instead of firing immediately
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 400;
+        cfg.cooldown_ms = 2000;
+        cfg.duration_ms = 1000;
+        cfg.flicker_ms = 250;
+        cfg.release_ms = 200;
+        ReactionTrigger trig(cfg);
+
+        CHECK(trig.update({pc1}, 1280, 720, 1000).candidate_id == "balloons");
+        CHECK(trig.update({pc1}, 1280, 720, 1150).hold_progress > 0.3f);
+        const auto drop = trig.update({}, 1280, 720, 1350);
+        CHECK(!drop.active && drop.candidate_id == "balloons");
+
+        // Returning at 1401 is 251 ms (> flicker_ms) after last-seen 1150 -> must restart hold timer.
+        const auto restart = trig.update({pc1}, 1280, 720, 1401);
+        CHECK(!restart.active && restart.trigger_id == 0 &&
+              restart.candidate_id == "balloons" && restart.hold_progress == 0.0f);
+        CHECK(!trig.update({pc1}, 1280, 720, 1800).active);
+        const auto fired = trig.update({pc1}, 1280, 720, 1801);
+        CHECK(fired.active && fired.reaction == ReactionKind::Balloons && fired.trigger_id == 1);
+    }
+
+    // (c) Expired post-dropout 2-hand promotion does not fire instantaneously
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 400;
+        cfg.cooldown_ms = 2000;
+        cfg.duration_ms = 1000;
+        cfg.flicker_ms = 250;
+        cfg.release_ms = 200;
+        ReactionTrigger trig(cfg);
+
+        CHECK(trig.update({tu1}, 1280, 720, 1000).candidate_id == "thumbs_up");
+        CHECK(trig.update({tu1}, 1280, 720, 1150).hold_progress > 0.3f);
+        const auto drop = trig.update({}, 1280, 720, 1350);
+        CHECK(!drop.active && drop.candidate_id == "thumbs_up");
+
+        // 2-hand promotion arriving at 1420 (> flicker_ms after 1150) starts a fresh hold timer.
+        const auto prom = trig.update({tu1, tu2}, 1280, 720, 1420);
+        CHECK(!prom.active && prom.trigger_id == 0 &&
+              prom.candidate_id == "fireworks" && prom.hold_progress == 0.0f);
+        CHECK(!trig.update({tu1, tu2}, 1280, 720, 1819).active);
+        const auto fired = trig.update({tu1, tu2}, 1280, 720, 1820);
+        CHECK(fired.active && fired.reaction == ReactionKind::Fireworks && fired.trigger_id == 1);
+    }
+
+    // (d) Steady hold across intervals > flicker_ms with no intermediate None dropout still fires
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 750;
+        cfg.cooldown_ms = 2000;
+        cfg.duration_ms = 1000;
+        cfg.flicker_ms = 200;
+        cfg.release_ms = 200;
+        ReactionTrigger trig(cfg);
+
+        CHECK(trig.update({tu1}, 1280, 720, 1000).candidate_id == "thumbs_up");
+        const auto mid = trig.update({tu1}, 1280, 720, 1400);
+        CHECK(!mid.active && mid.candidate_id == "thumbs_up" && mid.hold_progress > 0.5f);
+        const auto fired = trig.update({tu1}, 1280, 720, 1750);
+        CHECK(fired.active && fired.reaction == ReactionKind::ThumbsUp && fired.trigger_id == 1);
+
+        // Also preserve seamless 1-hand -> 2-hand promotion across coarse intervals without None.
+        ReactionTrigger prom_trig(cfg);
+        CHECK(prom_trig.update({pc1}, 1280, 720, 1000).candidate_id == "balloons");
+        const auto p_mid = prom_trig.update({pc1, pc2}, 1280, 720, 1400);
+        CHECK(!p_mid.active && p_mid.candidate_id == "confetti" && p_mid.hold_progress > 0.5f);
+        const auto p_fired = prom_trig.update({pc1, pc2}, 1280, 720, 1750);
+        CHECK(p_fired.active && p_fired.reaction == ReactionKind::Confetti && p_fired.trigger_id == 1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1556,6 +1670,7 @@ int main() {
     test_mid_hold_switching_lasers_hearts_and_metadata_parity();
     test_trigger_manual_normalization_and_watermark();
     test_thumb_geometric_gates_and_mixed_rock_on_fallback();
+    test_monotonic_manual_cooldown_and_post_dropout_recovery();
 
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";
     return 0;

@@ -76,7 +76,8 @@ bool ObsServer::open_listen_socket(const ServerConfig& cfg, ScopedFd& out_sock, 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
-    if (::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
+    if (cfg.host.find('\0') != std::string::npos ||
+        ::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
         err = "Invalid bind IPv4 address: " + cfg.host;
         return false;
     }
@@ -233,13 +234,7 @@ void ObsServer::stop() {
 
     {
         std::lock_guard<std::mutex> lk(http_queue_mu_);
-        while (!http_client_queue_.empty()) {
-            const int qfd = http_client_queue_.front();
-            http_client_queue_.pop_front();
-            if (qfd >= 0) {
-                ::close(qfd);
-            }
-        }
+        http_client_queue_.clear();
     }
 
     if (listen_fd_ >= 0) {
@@ -335,7 +330,10 @@ void ObsServer::accept_loop() {
         }
     };
     auto run_maintenance = [&]() {
-        mjpeg_.reap_finished();
+        try {
+            mjpeg_.reap_finished();
+        } catch (const std::bad_alloc&) {
+        }
         prune_sse(emotion_sse_);
         prune_sse(framing_sse_);
         prune_sse(reaction_sse_);
@@ -405,8 +403,7 @@ void ObsServer::accept_loop() {
         try {
             std::lock_guard<std::mutex> lk(http_queue_mu_);
             if (!http_stopping_ && http_client_queue_.size() < kMaxPendingHttpClients) {
-                http_client_queue_.push_back(accepted_fd.get());
-                accepted_fd.release();
+                http_client_queue_.push_back(std::move(accepted_fd));
                 queued = true;
             }
         } catch (const std::bad_alloc&) {
@@ -419,7 +416,7 @@ void ObsServer::accept_loop() {
 
 void ObsServer::http_worker_loop() {
     while (true) {
-        int cfd = -1;
+        ScopedFd client_fd;
         {
             std::unique_lock<std::mutex> lk(http_queue_mu_);
             http_queue_cv_.wait(lk, [&] {
@@ -428,15 +425,15 @@ void ObsServer::http_worker_loop() {
             if (http_stopping_) {
                 break;
             }
-            cfd = http_client_queue_.front();
+            client_fd = std::move(http_client_queue_.front());
             http_client_queue_.pop_front();
         }
 
         int nodelay = 1;
-        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        ::setsockopt(client_fd.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         try {
-            handle_client(cfd);
+            handle_client(std::move(client_fd));
         } catch (const std::bad_alloc&) {
         }
     }
@@ -858,9 +855,7 @@ ObsServer::RouteOutcome ObsServer::handle_emoji_route(int fd, const HttpRequestC
     return RouteOutcome::Responded;
 }
 
-void ObsServer::handle_client(int client_fd) {
-    ScopedFd fd(client_fd);
-
+void ObsServer::handle_client(ScopedFd fd) {
     std::string raw_req;
     const HttpReadStatus read_status = read_http_request(fd.get(), raw_req);
     if (read_status == HttpReadStatus::ClosedOrTimeout) {

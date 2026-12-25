@@ -643,6 +643,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     if (!cssText) return true;
     const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
     if (
+      /\/\*/.test(clean) ||
       /\\/.test(clean) ||
       /@import\b/i.test(clean) ||
       /@font-face\b/i.test(clean) ||
@@ -687,9 +688,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
           return null;
         }
         const attrVal = attrs[j].value || "";
-        if (attrName === "style" || /[\\]|url\s*\(|image-set\s*\(/i.test(attrVal)) {
-          if (!isSafeCssValue(attrVal)) return null;
-        }
+        if (!isSafeCssValue(attrVal)) return null;
       }
     }
     return root;
