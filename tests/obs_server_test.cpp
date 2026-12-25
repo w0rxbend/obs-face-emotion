@@ -325,6 +325,17 @@ void test_http_framing_methods_security_and_snapshot() {
             CHECK(p.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
             CHECK(p.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
         }
+        // /all runs no script and may only embed this server's own pages
+        const std::string all_page = http_request(port, "GET", "/all");
+        CHECK(all_page.find("200 OK") != std::string::npos);
+        CHECK(all_page.find("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+                            "frame-src 'self'; base-uri 'none'; form-action 'none'; "
+                            "frame-ancestors 'self'\r\n") != std::string::npos);
+        CHECK(all_page.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
+        CHECK(all_page.find("<script") == std::string::npos);
+        for (const char* embedded : {"\"/camera?", "\"/emotion?", "\"/reactions?"}) {
+            CHECK(all_page.find(embedded) != std::string::npos);
+        }
         for (const char* state_path : {"/api/framing/state", "/api/reactions/state",
                                        "/api/emotion/state", "/api/state"}) {
             const std::string st_resp = http_request(port, "GET", state_path);

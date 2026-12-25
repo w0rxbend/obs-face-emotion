@@ -16,6 +16,12 @@ inline constexpr std::string_view kPageSecurityHeaders =
     "frame-ancestors 'self'\r\n"
     "X-Frame-Options: SAMEORIGIN\r\n"
     "Referrer-Policy: no-referrer\r\n";
+// For /all, which only embeds this server's own pages.
+inline constexpr std::string_view kFramingPageSecurityHeaders =
+    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n"
+    "X-Frame-Options: SAMEORIGIN\r\n"
+    "Referrer-Policy: no-referrer\r\n";
 inline constexpr std::string_view kSvgSecurityHeaders =
     "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n"

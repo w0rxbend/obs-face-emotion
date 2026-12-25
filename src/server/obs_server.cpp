@@ -3,6 +3,7 @@
 #include "server/web/camera_page.hpp"
 #include "server/web/emoji_svgs.hpp"
 #include "server/web/emotion_page.hpp"
+#include "server/web/all_page.hpp"
 #include "server/web/mask_page.hpp"
 #include "server/web/reactions_page.hpp"
 
@@ -565,6 +566,7 @@ void ObsServer::send_cross_origin_forbidden(int fd,
 ObsServer::RouteOutcome ObsServer::handle_page_route(int fd, const HttpRequestContext& req) const {
     const std::string_view target = req.line.target;
     std::string_view html;
+    std::string_view security = kPageSecurityHeaders;
     if (target == "/emotion" || target == "/emotion.html" || target == "/" || target == "/index.html") {
         html = kEmotionPageHtml;
     } else if (target == "/camera" || target == "/frame" || target == "/cam" || target == "/camera.html") {
@@ -573,6 +575,9 @@ ObsServer::RouteOutcome ObsServer::handle_page_route(int fd, const HttpRequestCo
         html = kReactionsPageHtml;
     } else if (target == "/mask" || target == "/mask.html") {
         html = kMaskPageHtml;
+    } else if (target == "/all") {
+        html = kAllPageHtml;
+        security = kFramingPageSecurityHeaders;
     } else {
         return RouteOutcome::NotMatched;
     }
@@ -585,7 +590,7 @@ ObsServer::RouteOutcome ObsServer::handle_page_route(int fd, const HttpRequestCo
                             .content_type = "text/html; charset=utf-8",
                             .body = html,
                             .origin = req.cors_origin,
-                            .extra_headers = kPageSecurityHeaders,
+                            .extra_headers = security,
                             .head_only = req.is_head});
     return RouteOutcome::Responded;
 }

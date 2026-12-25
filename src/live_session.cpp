@@ -132,6 +132,7 @@ void print_startup_banner(const ofe::AppConfig& cfg,
         std::cout << "  Reactions fx    : " << server.base_url() << "reactions?mirror=1\n"
                   << "    (options: ?debug=1 -> keys 1-8 preview | POST /api/reactions/trigger?name=fireworks)\n";
     }
+    std::cout << "  All in one      : " << server.base_url() << "all  (preview in a normal browser tab)\n";
     std::cout << "  Fluid mask      : " << server.base_url() << "mask\n";
     if (cfg.enable_emotion && !cfg.out_svg.empty()) {
         std::cout << "OBS Image SVG : " << cfg.out_svg << "\n";

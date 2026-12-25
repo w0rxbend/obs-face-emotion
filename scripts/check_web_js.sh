@@ -7,6 +7,10 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "${TMP_DIR}"' EXIT
 
 for page in src/server/web/*_page.hpp; do
+    if ! grep -q '<script' "${page}"; then
+        echo "ok ${page} (no script)"
+        continue
+    fi
     js="${TMP_DIR}/$(basename -- "${page}" .hpp).js"
     # Drop the raw-string seams that split long pages, then keep only <script> bodies. Line numbers
     # are preserved so errors point at the right line of the header.
