@@ -14,6 +14,7 @@ struct GrabFailureDecision {
     GrabFailureAction action = GrabFailureAction::Retry;
     int64_t backoff_ms = 0;
     bool should_log = false;
+    bool should_settle = false;
 };
 
 enum class ReopenAction {
@@ -32,6 +33,7 @@ public:
     static constexpr int kMaxReopenAttempts = 15;
     static constexpr int64_t kMaxFatalWindowMs = 30000;
     static constexpr int64_t kFastFailThresholdMs = 5;
+    static constexpr int64_t kGrabStallSettleMs = 350;
     static constexpr int kReopenErrorThreshold = 10;
     static constexpr int kLogErrorThreshold = 4;
     static constexpr int64_t kLogRateLimitMs = 5000;
@@ -73,8 +75,12 @@ public:
             consecutive_errors_ >= kReopenErrorThreshold) {
             needs_reopen_ = true;
             decision.action = GrabFailureAction::Reopen;
+            decision.should_settle = true;
             return decision;
         }
+
+        decision.should_settle =
+            (elapsed_ms >= kGrabStallSettleMs || consecutive_errors_ >= kLogErrorThreshold);
 
         if (fast_fail) {
             decision.backoff_ms = std::min<int64_t>(

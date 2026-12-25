@@ -18,7 +18,7 @@ permissions: {}
 jobs:
   validate:
     name: Validate docs/ microsite
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -38,8 +38,8 @@ jobs:
   deploy:
     name: Deploy docs/ to GitHub Pages
     needs: validate
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
       group: pages

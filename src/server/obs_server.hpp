@@ -21,6 +21,8 @@
 
 namespace ofe {
 
+class ScopedFd;
+
 struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8787;
@@ -98,6 +100,7 @@ private:
         OwnershipTransferred,
     };
 
+    bool open_listen_socket(const ServerConfig& cfg, ScopedFd& out_sock, std::string& err);
     void accept_loop();
     void http_worker_loop();
     HttpReadStatus read_http_request(int client_fd, std::string& out) const;
@@ -114,6 +117,7 @@ private:
     RouteOutcome handle_video_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_snapshot_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_api_route(int fd, const HttpRequestContext& req);
+    RouteOutcome handle_control_api_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_sse_route(int fd, const HttpRequestContext& req, SseChannel& channel);
     RouteOutcome handle_emoji_route(int fd, const HttpRequestContext& req) const;
     std::string status_json() const;

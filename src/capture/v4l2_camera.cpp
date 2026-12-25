@@ -712,16 +712,7 @@ bool V4L2Camera::decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) cons
     return decode_yuyv_frame(src, len, width_, height_, bytesperline_, out);
 }
 
-bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
-    if (fd_ < 0 || !streaming_) {
-        err = "Camera not open";
-        return false;
-    }
-    if (disconnected_) {
-        err = "Camera disconnected; reopen required";
-        return false;
-    }
-
+bool V4L2Camera::wait_for_frame(int timeout_ms, std::string& err) {
     pollfd pfd{};
     pfd.fd = fd_;
     pfd.events = POLLIN;
@@ -744,10 +735,34 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         err = "Camera poll returned without POLLIN";
         return false;
     }
+    return true;
+}
+
+bool V4L2Camera::drain_latest_buffer(v4l2_buffer& out_latest, std::string& err) {
+    // RAII rollback guard for the currently held valid buffer during draining (mirrors OpenCleanupGuard).
+    struct RequeueGuard {
+        V4L2Camera* cam = nullptr;
+        uint32_t index = 0;
+        bool armed = false;
+        ~RequeueGuard() {
+            if (cam && armed) {
+                if (!cam->requeue_buffer(index)) {
+                    cam->disconnected_ = true;
+                }
+            }
+        }
+        void hold(uint32_t idx) {
+            index = idx;
+            armed = true;
+        }
+        void release() {
+            armed = false;
+        }
+    };
 
     // Drain up to buffers_.size() queued buffers to grab the freshest valid frame without livelocking.
     v4l2_buffer latest{};
-    bool got = false;
+    RequeueGuard latest_guard{this, 0, false};
     std::string last_bad_reason;
     const size_t max_drain = buffers_.size();
     for (size_t drained = 0; drained < max_drain; ++drained) {
@@ -760,25 +775,16 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
             if (is_disconnect_errno(dq_err)) {
                 disconnected_ = true;
             }
-            if (got) {
-                if (!requeue_buffer(latest.index)) {
-                    disconnected_ = true;
-                }
-            }
             err = "VIDIOC_DQBUF failed: " + format_errno(dq_err);
             return false;
         }
         if (buf.index >= buffers_.size()) {
             disconnected_ = true;
-            if (got) {
-                (void)requeue_buffer(latest.index);
-            }
             err = "V4L2 returned out-of-range buffer index";
             return false;
         }
-        if (got && buf.index == latest.index) {
+        if (latest_guard.armed && buf.index == latest.index) {
             disconnected_ = true;
-            (void)requeue_buffer(latest.index);
             err = "V4L2 returned duplicate dequeued buffer index";
             return false;
         }
@@ -788,29 +794,52 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
             int q_err = 0;
             if (!requeue_buffer(buf.index, &q_err)) {
                 disconnected_ = true;
-                if (got) {
-                    (void)requeue_buffer(latest.index);
-                }
                 err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
                 return false;
             }
             continue;
         }
-        if (got) {
+        if (latest_guard.armed) {
             int q_err = 0;
-            if (!requeue_buffer(latest.index, &q_err)) {
+            const uint32_t prev_index = latest.index;
+            latest_guard.hold(buf.index);
+            if (!requeue_buffer(prev_index, &q_err)) {
                 disconnected_ = true;
-                (void)requeue_buffer(buf.index);
                 err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
                 return false;
             }
+        } else {
+            latest_guard.hold(buf.index);
         }
         latest = buf;
-        got = true;
     }
 
-    if (!got) {
+    if (!latest_guard.armed) {
         err = last_bad_reason.empty() ? "No frame ready" : last_bad_reason;
+        return false;
+    }
+
+    out_latest = latest;
+    latest_guard.release();
+    return true;
+}
+
+bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
+    if (fd_ < 0 || !streaming_) {
+        err = "Camera not open";
+        return false;
+    }
+    if (disconnected_) {
+        err = "Camera disconnected; reopen required";
+        return false;
+    }
+
+    if (!wait_for_frame(timeout_ms, err)) {
+        return false;
+    }
+
+    v4l2_buffer latest{};
+    if (!drain_latest_buffer(latest, err)) {
         return false;
     }
 

@@ -141,7 +141,7 @@ jobs:
             -DSMARTCAM_STATIC_TURBOJPEG=ON
           JOBS="$(nproc)"
           cmake --build build-asan -j"${JOBS}"
-          ctest --test-dir build-asan --output-on-failure
+          ctest --test-dir build-asan --output-on-failure --no-tests=error
 
       - name: Run TSan unit tests (tsan_safe)
         env:
@@ -155,7 +155,7 @@ jobs:
             -DSMARTCAM_STATIC_TURBOJPEG=ON
           JOBS="$(nproc)"
           cmake --build build-tsan -j"${JOBS}" --target tsan_safe_tests
-          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure --no-tests=error
 
       - name: Verify standalone binary from empty directory (zero external files)
         env:

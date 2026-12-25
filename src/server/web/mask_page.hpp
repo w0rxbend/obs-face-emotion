@@ -259,6 +259,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   }
 
   function clearPointer() {
+    if (!phys.pointerActive) return;
     phys.pointerActive = false;
     resetMotionInput();
   }
@@ -489,7 +490,6 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   // Draw volumetric outer flame/solar tongues attached along contour points
   function drawFireTongues(targetCtx, pts, r0, t, act, speed, pal) {
     const count = style === "fireball" ? 32 : 24;
-    const step = Math.max(1, Math.floor(pts.length / count));
 
     const windX = -phys.vx * 0.95;
     const windY = style === "flame" ? (-1.05 - phys.vy * 0.45) : (-0.38 - phys.vy * 0.95);
@@ -497,7 +497,8 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     targetCtx.save();
     targetCtx.globalCompositeOperation = "lighter";
 
-    for (let i = 0; i < pts.length; i += step) {
+    for (let k = 0; k < count; k++) {
+      const i = Math.floor((k * pts.length) / count);
       const p = pts[i];
       const theta = p.theta;
       const nx = Math.cos(theta);
@@ -939,16 +940,25 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     if (!emoEs) connectEmoSse();
   });
 
+  function clearCanvases() {
+    ctx.clearRect(0, 0, w, h);
+    if (fxCanvas.width > 0 && fxCanvas.height > 0) {
+      fxCtx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+    }
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopLoop();
       particles.length = 0;
+      clearCanvases();
       clearPointer();
       resetPhysicsState();
       disconnectSse();
     } else {
       frameDelayMs = 500;
       emoDelayMs = 500;
+      resize();
       connectSse();
       startLoop();
     }
@@ -958,6 +968,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     if (!ev || !ev.persisted) destroyed = true;
     stopLoop();
     particles.length = 0;
+    clearCanvases();
     clearPointer();
     resetPhysicsState();
     disconnectSse();

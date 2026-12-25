@@ -3,6 +3,7 @@
 #include "server/socket_io.hpp"
 #include "server/sse_channel.hpp"
 #include "server/svg_file_writer.hpp"
+#include "server/web/emoji_svgs.hpp"
 #include "test_http_helpers.hpp"
 
 #include <algorithm>
@@ -41,6 +42,100 @@ std::string recv_until_double_lf(int fd) {
     }
     return out;
 }
+
+bool has_svg_staging_files(const std::string& dir) {
+    DIR* dp = ::opendir(dir.c_str());
+    CHECK(dp != nullptr);
+    bool found = false;
+    while (dirent* ent = ::readdir(dp)) {
+        const std::string name(ent->d_name);
+        if (name.rfind(".obs_smartcam_svg_", 0) == 0) {
+            found = true;
+            break;
+        }
+    }
+    ::closedir(dp);
+    return found;
+}
+
+size_t count_open_fds() {
+    DIR* dp = ::opendir("/proc/self/fd");
+    CHECK(dp != nullptr);
+    size_t count = 0;
+    while (dirent* ent = ::readdir(dp)) {
+        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0) {
+            ++count;
+        }
+    }
+    ::closedir(dp);
+    return count;
+}
+
+size_t count_substring_occurrences(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return 0;
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+// Single-threaded RAII stderr pipe capture for verifying throttled diagnostics deterministically.
+class ScopedStderrCapture {
+public:
+    ScopedStderrCapture() {
+        std::fflush(stderr);
+        CHECK(::pipe(pipe_fds_) == 0);
+        saved_fd_ = ::dup(STDERR_FILENO);
+        CHECK(saved_fd_ >= 0);
+        CHECK(::dup2(pipe_fds_[1], STDERR_FILENO) == STDERR_FILENO);
+    }
+
+    ~ScopedStderrCapture() {
+        restore();
+        if (pipe_fds_[0] >= 0) ::close(pipe_fds_[0]);
+    }
+
+    std::string finish() {
+        restore();
+        std::string captured;
+        char buf[1024];
+        while (true) {
+            const ssize_t n = ::read(pipe_fds_[0], buf, sizeof(buf));
+            if (n > 0) {
+                captured.append(buf, static_cast<size_t>(n));
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        if (pipe_fds_[0] >= 0) {
+            ::close(pipe_fds_[0]);
+            pipe_fds_[0] = -1;
+        }
+        return captured;
+    }
+
+private:
+    void restore() {
+        if (saved_fd_ >= 0) {
+            std::fflush(stderr);
+            ::dup2(saved_fd_, STDERR_FILENO);
+            ::close(saved_fd_);
+            saved_fd_ = -1;
+        }
+        if (pipe_fds_[1] >= 0) {
+            ::close(pipe_fds_[1]);
+            pipe_fds_[1] = -1;
+        }
+    }
+
+    int pipe_fds_[2] = {-1, -1};
+    int saved_fd_ = -1;
+};
 
 } // namespace
 
@@ -1155,7 +1250,20 @@ int main() {
         CHECK(react_html.find("if (e.ctrlKey || e.metaKey || e.altKey) return;") != std::string::npos);
         CHECK(react_html.find("Number.isFinite(st.progress) ? clamp(st.progress, 0, 1) : 0") != std::string::npos);
         CHECK(react_html.find("window.addEventListener(\"online\"") != std::string::npos);
-        CHECK(react_html.find("} else {\n      retryDelayMs = 500;\n      connect();") != std::string::npos);
+        CHECK(react_html.find("} else {\n      retryDelayMs = 500;\n      resize();\n      connect();\n      startLoop();") !=
+              std::string::npos);
+        CHECK(react_html.find("if (!Number.isFinite(dtFromStart) || dtFromStart < 0 || dtFromStart >= 0.34) return 0;") !=
+              std::string::npos);
+        CHECK(react_html.find("Math.pow(Math.max(0, 1 - (dtFromStart - 0.145) / 0.195), 2.2) * 0.96") !=
+              std::string::npos);
+        CHECK(react_html.find("if (Number.isFinite(fl) && fl > lightningGlow) lightningGlow = fl;") !=
+              std::string::npos);
+        {
+            const std::string fl_guard = "if (!Number.isFinite(fl) || fl <= 0.02) continue;";
+            const size_t first_fl = react_html.find(fl_guard);
+            CHECK(first_fl != std::string::npos);
+            CHECK(react_html.find(fl_guard, first_fl + fl_guard.size()) != std::string::npos);
+        }
         CHECK(react_html.find("Math.max(0, r - ctx.lineWidth * 0.35)") != std::string::npos);
         CHECK(react_html.find("if (r <= 0.5) return;") != std::string::npos);
         CHECK(react_html.find("function draw(now) {\n    rafId = null;") != std::string::npos);
@@ -1218,6 +1326,19 @@ int main() {
         CHECK(mask_html.find("(params.get(\"palette\") || \"\").trim().toLowerCase()") != std::string::npos);
         CHECK(mask_html.find("if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = defaultPalette;") !=
               std::string::npos);
+        CHECK(mask_html.find("function clearPointer() {\n    if (!phys.pointerActive) return;") !=
+              std::string::npos);
+        CHECK(mask_html.find("function clearCanvases() {\n    ctx.clearRect(0, 0, w, h);\n    if (fxCanvas.width > 0 && fxCanvas.height > 0) {") !=
+              std::string::npos);
+        CHECK(mask_html.find("particles.length = 0;\n      clearCanvases();\n      clearPointer();") !=
+              std::string::npos);
+        CHECK(mask_html.find("particles.length = 0;\n    clearCanvases();\n    clearPointer();") !=
+              std::string::npos);
+        CHECK(mask_html.find("} else {\n      frameDelayMs = 500;\n      emoDelayMs = 500;\n      resize();\n      connectSse();\n      startLoop();") !=
+              std::string::npos);
+        CHECK(mask_html.find("for (let k = 0; k < count; k++) {\n      const i = Math.floor((k * pts.length) / count);\n      const p = pts[i];") !=
+              std::string::npos);
+        CHECK(mask_html.find("i += step") == std::string::npos);
 
         for (const char* cam_path : {"/camera", "/frame", "/cam"}) {
             const std::string cam_html = http_request(port, "GET", cam_path);
@@ -1272,6 +1393,17 @@ int main() {
             CHECK(cam_html.find("Number.isFinite(st.face.h)") != std::string::npos);
             CHECK(cam_html.find("Number.isFinite(st.crop.x)") != std::string::npos);
             CHECK(cam_html.find("Number.isFinite(st.crop.h)") != std::string::npos);
+            CHECK(cam_html.find("function clearFxCanvases() {\n    if (cw > 0 && ch > 0) {\n      backCtx.clearRect(0, 0, cw, ch);\n      frontCtx.clearRect(0, 0, cw, ch);") !=
+                  std::string::npos);
+            CHECK(cam_html.find("particles.length = 0;\n      clearFxCanvases();\n      resetPhysicsState();") !=
+                  std::string::npos);
+            CHECK(cam_html.find("particles.length = 0;\n    clearFxCanvases();\n    resetPhysicsState();") !=
+                  std::string::npos);
+            CHECK(cam_html.find("} else {\n      streamDelayMs = 500;\n      sseDelayMs = 500;\n      resizeFx();\n      startStream();\n      startDynamicMask();") !=
+                  std::string::npos);
+            CHECK(cam_html.find("for (let k = 0; k < count; k++) {\n      const i = Math.floor((k * pts.length) / count);\n      const p = pts[i];") !=
+                  std::string::npos);
+            CHECK(cam_html.find("i += step") == std::string::npos);
         }
 
         const std::string emo_html = http_request(port, "GET", "/emotion");
@@ -1719,17 +1851,17 @@ int main() {
             CHECK(std::filesystem::exists(retry1_svg));
             CHECK(read_file_all(retry1_svg).find("<svg") != std::string::npos);
 
-            // 2-failure backoff: 2 consecutive failures on same key suppress writes for 1s, then recover
+            // 2-failure backoff: 2 consecutive failures on same key suppress writes for 1s, then recover (injected clock)
             const std::string bo_dir = base_dir + "/backoff";
             const std::string bo_svg = bo_dir + "/e.svg";
+            const auto bo_t0 = std::chrono::steady_clock::time_point(std::chrono::seconds(500));
             writer.reset(bo_svg);
-            writer.write(happy); // failure #1 (fail_streak_ = 1)
-            writer.write(happy); // failure #2 (fail_streak_ = 2, activates 1s backoff)
+            writer.write(happy, bo_t0);                                    // failure #1 (fail_streak_ = 1)
+            writer.write(happy, bo_t0 + std::chrono::milliseconds(10));    // failure #2 (fail_streak_ = 2, activates 1s backoff)
             CHECK(std::filesystem::create_directory(bo_dir, ec));
-            writer.write(happy); // suppressed during <1s backoff window
+            writer.write(happy, bo_t0 + std::chrono::milliseconds(500));   // suppressed during <1s backoff window
             CHECK(!std::filesystem::exists(bo_svg));
-            std::this_thread::sleep_for(std::chrono::milliseconds(1050));
-            writer.write(happy); // backoff elapsed -> recovers and writes cleanly
+            writer.write(happy, bo_t0 + std::chrono::milliseconds(1010));  // backoff elapsed -> recovers and writes cleanly
             CHECK(::lstat(bo_svg.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
             CHECK(read_file_all(bo_svg).find("<svg") != std::string::npos);
 
@@ -3168,11 +3300,19 @@ int main() {
                 // Concurrent sibling waiters race on a single publish
                 std::shared_ptr<const std::vector<uint8_t>> w1;
                 std::shared_ptr<const std::vector<uint8_t>> w2;
-                std::thread t1([&]() { w1 = ch.wait_snapshot(std::chrono::milliseconds(500)); });
-                std::thread t2([&]() { w2 = ch.wait_snapshot(std::chrono::milliseconds(500)); });
-                for (int i = 0; i < 40 && !ch.wants_frame(); ++i) {
+                std::atomic<int> entered{0};
+                std::thread t1([&]() {
+                    entered.fetch_add(1, std::memory_order_release);
+                    w1 = ch.wait_snapshot(std::chrono::milliseconds(500));
+                });
+                std::thread t2([&]() {
+                    entered.fetch_add(1, std::memory_order_release);
+                    w2 = ch.wait_snapshot(std::chrono::milliseconds(500));
+                });
+                for (int i = 0; i < 40 && (entered.load(std::memory_order_acquire) < 2 || !ch.wants_frame()); ++i) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 CHECK(ch.wants_frame());
                 const std::vector<uint8_t> f_race = {0xFF, 0xD8, 0x77, 0x88, 0xFF, 0xD9};
                 ch.publish(f_race);
@@ -3715,6 +3855,603 @@ int main() {
             CHECK(srv.take_manual_reaction_request() == ReactionKind::None);
 
             srv.stop();
+        }
+
+        // (g) Shared wait_fd_until() POLLHUP/POLLIN/POLLOUT, cancellation, and deadline semantics
+        {
+            std::atomic<bool> running{true};
+            const auto far_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+
+            // Invalid fd -> ClosedOrError
+            CHECK(wait_fd_until(-1, POLLIN, SendContext{-1, running, far_deadline}) ==
+                  PollWaitStatus::ClosedOrError);
+
+            // running == false -> CancelledOrTimeout
+            std::atomic<bool> stopped{false};
+            int sp[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            CHECK(wait_fd_until(sp[0], POLLIN, SendContext{-1, stopped, far_deadline}) ==
+                  PollWaitStatus::CancelledOrTimeout);
+
+            // Already-expired deadline -> CancelledOrTimeout
+            const auto past = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+            CHECK(wait_fd_until(sp[0], POLLIN, SendContext{-1, running, past}) ==
+                  PollWaitStatus::CancelledOrTimeout);
+
+            // Short timeout on idle fd -> CancelledOrTimeout (tolerating Retry on timer slack/EINTR)
+            const auto short_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+            PollWaitStatus timeout_status = PollWaitStatus::Retry;
+            for (int tries = 0; tries < 5 && timeout_status == PollWaitStatus::Retry; ++tries) {
+                timeout_status = wait_fd_until(sp[0], POLLIN, SendContext{-1, running, short_deadline});
+            }
+            CHECK(timeout_status == PollWaitStatus::CancelledOrTimeout);
+
+            // wake_fd cancellation -> CancelledOrTimeout
+            ScopedFd wake(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+            CHECK(wake.valid());
+            const uint64_t one = 1;
+            CHECK(::write(wake.get(), &one, sizeof(one)) == static_cast<ssize_t>(sizeof(one)));
+            CHECK(wait_fd_until(sp[0], POLLIN, SendContext{wake.get(), running, far_deadline}) ==
+                  PollWaitStatus::CancelledOrTimeout);
+
+            // Open writable socket reports POLLOUT Ready; peer write reports POLLIN Ready
+            CHECK(wait_fd_until(sp[0], POLLOUT, SendContext{-1, running, far_deadline}) ==
+                  PollWaitStatus::Ready);
+            const char ping = 'x';
+            CHECK(::send(sp[1], &ping, 1, MSG_NOSIGNAL) == 1);
+            CHECK(wait_fd_until(sp[0], POLLIN, SendContext{-1, running, far_deadline}) ==
+                  PollWaitStatus::Ready);
+            char pong = 0;
+            CHECK(::recv(sp[0], &pong, 1, MSG_DONTWAIT) == 1 && pong == 'x');
+
+            // POLLHUP semantics: write buffered bytes then close peer;
+            // POLLIN must return Ready so recv() drains buffered bytes before EOF,
+            // while POLLOUT must treat POLLHUP as ClosedOrError.
+            const char msg[] = "buffered";
+            CHECK(::send(sp[1], msg, sizeof(msg) - 1, MSG_NOSIGNAL) ==
+                  static_cast<ssize_t>(sizeof(msg) - 1));
+            ::close(sp[1]);
+            sp[1] = -1;
+
+            CHECK(wait_fd_until(sp[0], POLLOUT, SendContext{-1, running, far_deadline}) ==
+                  PollWaitStatus::ClosedOrError);
+            CHECK(wait_fd_until(sp[0], POLLIN, SendContext{-1, running, far_deadline}) ==
+                  PollWaitStatus::Ready);
+
+            char drain[32]{};
+            const ssize_t n = ::recv(sp[0], drain, sizeof(drain), MSG_DONTWAIT);
+            CHECK(n == static_cast<ssize_t>(sizeof(msg) - 1));
+            CHECK(std::string_view(drain, static_cast<size_t>(n)) == "buffered");
+            // After draining, POLLIN on closed peer still returns Ready so recv() sees EOF (0)
+            CHECK(wait_fd_until(sp[0], POLLIN, SendContext{-1, running, far_deadline}) ==
+                  PollWaitStatus::Ready);
+            CHECK(::recv(sp[0], drain, sizeof(drain), MSG_DONTWAIT) == 0);
+            ::close(sp[0]);
+        }
+
+        // (h) Centralized CORS/CORP header helpers in http_protocol.hpp
+        {
+            CHECK(kNoSniffHeader == "X-Content-Type-Options: nosniff\r\n");
+            CHECK(kCorpSameSite == "Cross-Origin-Resource-Policy: same-site\r\n");
+            CHECK(kVaryOriginHeader == "Vary: Origin\r\n");
+
+            std::string hdr = "Vary: Origin\r\n";
+            append_loopback_cors_header(hdr, "http://127.0.0.1:8787");
+            CHECK(hdr == "Vary: Origin\r\nAccess-Control-Allow-Origin: http://127.0.0.1:8787\r\n");
+
+            hdr.clear();
+            append_loopback_cors_header(hdr, "http://localhost:8787");
+            CHECK(hdr == "Access-Control-Allow-Origin: http://localhost:8787\r\n");
+
+            hdr.clear();
+            append_loopback_cors_header(hdr, "HTTP://LOCALHOST:8787");
+            CHECK(hdr == "Access-Control-Allow-Origin: HTTP://LOCALHOST:8787\r\n");
+
+            hdr.clear();
+            append_loopback_cors_header(hdr, "http://[::1]:9000");
+            CHECK(hdr == "Access-Control-Allow-Origin: http://[::1]:9000\r\n");
+
+            hdr.clear();
+            append_loopback_cors_header(hdr, "http://evil.example");
+            append_loopback_cors_header(hdr, "https://localhost:8787");
+            append_loopback_cors_header(hdr, "http://localhost:8787\r\nX-Inject: 1");
+            append_loopback_cors_header(hdr, "http://192.168.1.10:8787");
+            append_loopback_cors_header(hdr, "");
+            CHECK(hdr.empty());
+        }
+
+        // (i) SvgFileWriter::write() injectable steady_clock seam for deterministic retry-backoff
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_svg_clock_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            const std::string sub_dir = base_dir + "/deferred";
+            const std::string out_svg = sub_dir + "/emotion.svg";
+
+            SvgFileWriter writer;
+            writer.reset(out_svg);
+
+            EmotionState happy{};
+            happy.enabled = true;
+            happy.visible = true;
+            happy.emotion = "Happiness";
+
+            const auto t0 = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+            // 1st failure (fail_streak = 1)
+            writer.write(happy, t0);
+            CHECK(!std::filesystem::exists(out_svg));
+            // 2nd failure (fail_streak = 2 -> enters 1s retry backoff)
+            writer.write(happy, t0 + std::chrono::milliseconds(100));
+            CHECK(!std::filesystem::exists(out_svg));
+
+            // Make destination directory valid now, but stay inside the 1s backoff window
+            std::error_code ec;
+            CHECK(std::filesystem::create_directories(sub_dir, ec));
+            writer.write(happy, t0 + std::chrono::milliseconds(500));
+            CHECK(!std::filesystem::exists(out_svg));
+
+            // Advance synthetic clock past 1s backoff -> atomic write succeeds deterministically
+            writer.write(happy, t0 + std::chrono::milliseconds(1100));
+            CHECK(std::filesystem::exists(out_svg));
+            CHECK(read_file_all(out_svg).find("<svg") != std::string::npos);
+
+            std::filesystem::remove_all(base_dir, ec);
+        }
+
+        // (j) Aligned SSE publisher lifecycle & feature guards (emotion/reactions/framing)
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_pub_guard_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            const std::string out_svg = base_dir + "/disabled.svg";
+
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.camera_enabled = false;
+            scfg.emotion_enabled = false;
+            scfg.reactions_enabled = false;
+            scfg.out_svg_path = out_svg;
+            const int port = start_test_server(srv, scfg, 20260);
+
+            // Disabled emotion publisher must return early (neither SSE state nor SVG written)
+            EmotionState emo{};
+            emo.enabled = true;
+            emo.visible = true;
+            emo.emotion = "Happiness";
+            emo.confidence = 0.99f;
+            srv.publish_emotion(emo);
+            CHECK(!std::filesystem::exists(out_svg));
+            for (const char* emo_route : {"/api/emotion/state", "/api/state"}) {
+                const std::string emo_state = http_request(port, "GET", emo_route);
+                CHECK(emo_state.find("\"enabled\":false") != std::string::npos);
+                CHECK(emo_state.find("\"Happiness\"") == std::string::npos);
+            }
+
+            // Disabled reactions publisher must return early
+            ReactionState react{};
+            react.enabled = true;
+            react.active = true;
+            react.reaction = ReactionKind::Fireworks;
+            react.reaction_id = "fireworks";
+            react.trigger_id = 42;
+            srv.publish_reaction(react);
+            const std::string react_state = http_request(port, "GET", "/api/reactions/state");
+            CHECK(react_state.find("\"enabled\":false") != std::string::npos);
+            CHECK(react_state.find("\"fireworks\"") == std::string::npos);
+
+            // Framing publisher must STILL work under --no-camera (preserves /mask motion telemetry)
+            FramingState frm{};
+            frm.camera_enabled = false;
+            frm.auto_frame = false;
+            frm.motion_energy = 0.625f;
+            srv.publish_framing(frm);
+            const std::string frm_state = http_request(port, "GET", "/api/framing/state");
+            CHECK(frm_state.find("0.625") != std::string::npos);
+
+            // After stop(), all publishers must return early without crashing or writing SVG
+            srv.stop();
+            CHECK(!srv.wants_video_frame());
+            srv.publish_emotion(emo);
+            srv.publish_framing(frm);
+            srv.publish_reaction(react);
+            srv.publish_video({0xFF, 0xD8, 0xFF, 0xD9});
+            CHECK(!std::filesystem::exists(out_svg));
+
+            std::error_code ec;
+            std::filesystem::remove_all(base_dir, ec);
+        }
+    }
+
+    // 15. Batch B07 (R10-02, R05-01, R10-03, R10-04):
+    //     (a) Fast (<1ms), deterministic, TSan-safe direct SvgFileWriter unit tests
+    //     (b) Deterministic >40-connection burst saturation: overflow drop, recovery, stop() drain, zero FD leaks
+    {
+        // (a) Direct SvgFileWriter unit tests using injected steady_clock timestamps
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_svg_unit_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            std::error_code ec;
+
+            EmotionState happy{};
+            happy.enabled = true;
+            happy.visible = true;
+            happy.emotion = "Happiness";
+
+            EmotionState surprise{};
+            surprise.enabled = true;
+            surprise.visible = true;
+            surprise.emotion = "Surprise";
+
+            const auto t0 = std::chrono::steady_clock::time_point(std::chrono::seconds(1000));
+
+            // (a1) 2-failure retry backoff suppression + exact 1s post-backoff recovery
+            {
+                const std::string sub = base_dir + "/recover";
+                const std::string out_svg = sub + "/emotion.svg";
+                SvgFileWriter writer;
+                writer.reset(out_svg);
+
+                writer.write(happy, t0);                                // fail #1 (streak=1)
+                writer.write(happy, t0 + std::chrono::milliseconds(50)); // fail #2 (streak=2, backoff until +1050ms)
+                CHECK(!std::filesystem::exists(out_svg));
+
+                CHECK(std::filesystem::create_directories(sub, ec));
+                writer.write(happy, t0 + std::chrono::milliseconds(500));  // suppressed
+                writer.write(happy, t0 + std::chrono::milliseconds(1049)); // 999ms < 1000ms -> still suppressed
+                CHECK(!std::filesystem::exists(out_svg));
+
+                writer.write(happy, t0 + std::chrono::milliseconds(1050)); // exact 1000ms boundary -> recovers!
+                CHECK(std::filesystem::exists(out_svg));
+                CHECK(read_file_all(out_svg) == emotion_svg("Happiness"));
+                struct stat st{};
+                CHECK(::lstat(out_svg.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
+                CHECK(!has_svg_staging_files(sub));
+            }
+
+            // (a2) Emotion-key change bypasses 2-failure retry backoff immediately
+            {
+                const std::string sub = base_dir + "/bypass";
+                const std::string out_svg = sub + "/emotion.svg";
+                SvgFileWriter writer;
+                writer.reset(out_svg);
+
+                writer.write(happy, t0);                                 // fail #1
+                writer.write(happy, t0 + std::chrono::milliseconds(100)); // fail #2 -> backoff active until +1100ms
+                CHECK(std::filesystem::create_directories(sub, ec));
+
+                writer.write(happy, t0 + std::chrono::milliseconds(300)); // same key suppressed
+                CHECK(!std::filesystem::exists(out_svg));
+
+                writer.write(surprise, t0 + std::chrono::milliseconds(350)); // different key bypasses backoff!
+                CHECK(std::filesystem::exists(out_svg));
+                CHECK(read_file_all(out_svg) == emotion_svg("Surprise"));
+                CHECK(!has_svg_staging_files(sub));
+            }
+
+            // (a3) 5s warning-interval throttle and post-recovery warning reset
+            {
+                const std::string sub = base_dir + "/warn_throttle";
+                const std::string out_svg = sub + "/emotion.svg";
+                SvgFileWriter writer;
+                writer.reset(out_svg);
+
+                std::string captured_err;
+                {
+                    ScopedStderrCapture cap;
+                    writer.write(happy, t0);                                    // warn #1 (warn_active=true, last_warn=t0)
+                    writer.write(happy, t0 + std::chrono::milliseconds(100));   // throttled (< 5s)
+                    writer.write(surprise, t0 + std::chrono::milliseconds(4999)); // key change bypasses backoff, but 4999ms < 5s -> throttled
+                    writer.write(happy, t0 + std::chrono::milliseconds(5000));  // exact 5s boundary -> warn #2
+                    writer.write(surprise, t0 + std::chrono::milliseconds(9999)); // 4999ms since warn #2 -> throttled
+
+                    // Recover via valid directory -> resets warn_active_, then trigger a new failure only 50ms later
+                    CHECK(std::filesystem::create_directories(sub, ec));
+                    writer.write(happy, t0 + std::chrono::milliseconds(10050)); // succeeds, resets warn_active_
+                    CHECK(read_file_all(out_svg) == emotion_svg("Happiness"));
+
+                    // Replace target with a directory so next key fails immediately -> warn #3 even though < 5s since warn #2
+                    CHECK(std::filesystem::remove(out_svg, ec));
+                    CHECK(std::filesystem::create_directory(out_svg, ec));
+                    writer.write(surprise, t0 + std::chrono::milliseconds(10100)); // warn #3!
+                    captured_err = cap.finish();
+                }
+                CHECK(count_substring_occurrences(
+                          captured_err, "[obs-smartcam] Warning: failed to write --out-svg") == 3);
+                CHECK(!has_svg_staging_files(sub));
+            }
+
+            // (a4) FIFO and /dev/null rejection without blocking or modifying targets
+            {
+                const std::string fifo_path = base_dir + "/named_pipe.svg";
+                CHECK(::mkfifo(fifo_path.c_str(), 0644) == 0);
+
+                SvgFileWriter writer;
+                std::string captured_err;
+                {
+                    ScopedStderrCapture cap;
+                    writer.reset(fifo_path);
+                    writer.write(happy, t0);
+                    writer.reset("/dev/null");
+                    writer.write(happy, t0 + std::chrono::seconds(10));
+                    captured_err = cap.finish();
+                }
+                CHECK(count_substring_occurrences(
+                          captured_err, "[obs-smartcam] Warning: failed to write --out-svg") == 2);
+
+                struct stat fifo_st{};
+                CHECK(::lstat(fifo_path.c_str(), &fifo_st) == 0 && S_ISFIFO(fifo_st.st_mode));
+                struct stat null_st{};
+                CHECK(::lstat("/dev/null", &null_st) == 0 && S_ISCHR(null_st.st_mode));
+                CHECK(!has_svg_staging_files(base_dir));
+            }
+
+            // (a5) ENOTDIR and ELOOP rejection leaving zero staging temp files
+            {
+                const std::string not_a_dir = base_dir + "/plain_file";
+                {
+                    std::ofstream ofs(not_a_dir, std::ios::binary | std::ios::trunc);
+                    ofs << "NOT_A_DIR";
+                }
+                const std::string enotdir_target = not_a_dir + "/emotion.svg";
+
+                const std::string loop_a = base_dir + "/loop_a";
+                const std::string loop_b = base_dir + "/loop_b";
+                CHECK(::symlink(loop_b.c_str(), loop_a.c_str()) == 0);
+                CHECK(::symlink(loop_a.c_str(), loop_b.c_str()) == 0);
+                const std::string eloop_target = loop_a + "/emotion.svg";
+
+                SvgFileWriter writer;
+                writer.reset(enotdir_target);
+                writer.write(happy, t0);
+                CHECK(read_file_all(not_a_dir) == "NOT_A_DIR");
+
+                writer.reset(eloop_target);
+                writer.write(happy, t0 + std::chrono::seconds(10));
+                struct stat la_st{};
+                struct stat lb_st{};
+                CHECK(::lstat(loop_a.c_str(), &la_st) == 0 && S_ISLNK(la_st.st_mode));
+                CHECK(::lstat(loop_b.c_str(), &lb_st) == 0 && S_ISLNK(lb_st.st_mode));
+                CHECK(!has_svg_staging_files(base_dir));
+            }
+
+            // (a6) enabled=false && visible=true writes empty SVG output (emotion_svg(""))
+            {
+                const std::string out_svg = base_dir + "/disabled_visible.svg";
+                SvgFileWriter writer;
+                writer.reset(out_svg);
+
+                EmotionState dis_vis{};
+                dis_vis.enabled = false;
+                dis_vis.visible = true;
+                dis_vis.emotion = "Happiness";
+
+                writer.write(dis_vis, t0);
+                CHECK(std::filesystem::exists(out_svg));
+                const std::string empty_svg = read_file_all(out_svg);
+                CHECK(empty_svg == emotion_svg(""));
+                CHECK(empty_svg != emotion_svg("Happiness"));
+
+                // Transition Happiness -> (enabled=false && visible=true) overwrites with empty SVG
+                writer.write(happy, t0 + std::chrono::milliseconds(10));
+                CHECK(read_file_all(out_svg) == emotion_svg("Happiness"));
+                writer.write(dis_vis, t0 + std::chrono::milliseconds(20));
+                CHECK(read_file_all(out_svg) == emotion_svg(""));
+                CHECK(!has_svg_staging_files(base_dir));
+            }
+
+            // (a7) Concurrent write() / reset() stress (TSan-safe, zero staging temp files)
+            {
+                const std::string conc_dir = base_dir + "/concurrent";
+                CHECK(std::filesystem::create_directories(conc_dir, ec));
+                const std::string path_a = conc_dir + "/a.svg";
+                const std::string path_b = conc_dir + "/b.svg";
+
+                SvgFileWriter writer;
+                writer.reset(path_a);
+
+                std::vector<std::thread> threads;
+                threads.reserve(6);
+                for (int w = 0; w < 4; ++w) {
+                    threads.emplace_back([&, w]() {
+                        for (int i = 0; i < 40; ++i) {
+                            EmotionState st{};
+                            st.enabled = ((i + w) % 5 != 0);
+                            st.visible = ((i + w) % 3 != 0);
+                            st.emotion = kEmotionNames[static_cast<size_t>((i + w) % kNumEmotions)];
+                            writer.write(st, t0 + std::chrono::milliseconds(i * 10 + w));
+                        }
+                    });
+                }
+                for (int r = 0; r < 2; ++r) {
+                    threads.emplace_back([&, r]() {
+                        for (int i = 0; i < 30; ++i) {
+                            if ((i + r) % 3 == 0) {
+                                writer.reset(path_a);
+                            } else if ((i + r) % 3 == 1) {
+                                writer.reset(path_b);
+                            } else {
+                                writer.reset("");
+                            }
+                        }
+                    });
+                }
+                for (auto& th : threads) {
+                    th.join();
+                }
+
+                writer.reset(path_a);
+                writer.write(happy, t0 + std::chrono::seconds(20));
+                CHECK(read_file_all(path_a) == emotion_svg("Happiness"));
+                CHECK(!has_svg_staging_files(conc_dir));
+            }
+
+            std::filesystem::remove_all(base_dir, ec);
+        }
+
+        // (b) Deterministic >40-connection burst saturation: worker-queue overflow drop,
+        //     post-burst recovery, and stop() queue drain with zero FD/ASan leaks
+        {
+            const size_t fds_before = count_open_fds();
+
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 20300);
+
+            constexpr size_t kPinWorkers = 8;
+            constexpr size_t kBurstClients = 48; // 8 pinned + 48 burst = 56 > 40 (8 workers + 32 queue)
+            const std::string partial_req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+            const std::string full_req =
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+            // Pin all 8 HTTP worker threads in read_http_request() (2000ms total-header deadline)
+            std::vector<int> blockers;
+            blockers.reserve(kPinWorkers);
+            for (size_t i = 0; i < kPinWorkers; ++i) {
+                const int fd = connect_local(port, 3);
+                CHECK(fd >= 0);
+                CHECK(::send(fd, partial_req.data(), partial_req.size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(partial_req.size()));
+                blockers.push_back(fd);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+            // Launch 48 burst connections while all 8 workers are pinned (>32 queue capacity -> overflow drop)
+            std::vector<int> burst_fds;
+            burst_fds.reserve(kBurstClients);
+            for (size_t i = 0; i < kBurstClients; ++i) {
+                const int fd = connect_local(port, 3);
+                CHECK(fd >= 0);
+                // Ignore EPIPE/ECONNRESET here because overflow drops close the peer immediately
+                (void)::send(fd, full_req.data(), full_req.size(), MSG_NOSIGNAL);
+                burst_fds.push_back(fd);
+            }
+
+            // Wait deterministically for accept_loop to accept and close overflow sockets while workers stay pinned
+            size_t dropped_early = 0;
+            for (int iter = 0; iter < 50 && dropped_early < 12; ++iter) {
+                std::vector<pollfd> pfds(burst_fds.size());
+                for (size_t i = 0; i < burst_fds.size(); ++i) {
+                    pfds[i] = {burst_fds[i], POLLIN, 0};
+                }
+                (void)::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 10);
+                dropped_early = 0;
+                for (const auto& p : pfds) {
+                    if ((p.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                        ++dropped_early;
+                    }
+                }
+            }
+            CHECK(dropped_early >= 8);
+
+            // Release the 8 pinned workers -> all 8 blockers complete with 200 OK
+            for (int fd : blockers) {
+                const char end_hdr[] = "\r\n";
+                CHECK(::send(fd, end_hdr, 2, MSG_NOSIGNAL) == 2);
+            }
+            for (int fd : blockers) {
+                std::string resp;
+                char buf[1024];
+                while (true) {
+                    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        resp.append(buf, static_cast<size_t>(n));
+                    } else if (n < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                ::close(fd);
+                CHECK(resp.find("200 OK") != std::string::npos);
+            }
+            blockers.clear();
+
+            // Drain all 48 burst connections: queued ones got 200 OK, overflow ones closed cleanly with 0 bytes
+            size_t burst_ok = 0;
+            size_t burst_dropped = 0;
+            for (int fd : burst_fds) {
+                std::string resp;
+                char buf[1024];
+                while (true) {
+                    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        resp.append(buf, static_cast<size_t>(n));
+                    } else if (n < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                ::close(fd);
+                if (resp.empty()) {
+                    ++burst_dropped;
+                } else {
+                    CHECK(resp.find("200 OK") != std::string::npos);
+                    ++burst_ok;
+                }
+            }
+            burst_fds.clear();
+            CHECK(burst_ok + burst_dropped == kBurstClients);
+            CHECK(burst_dropped >= 8);
+            CHECK(burst_ok >= 24);
+
+            // Server recovers cleanly after saturation burst
+            for (int i = 0; i < 4; ++i) {
+                CHECK(http_request(port, "GET", "/health").find("200 OK") != std::string::npos);
+            }
+
+            // stop() queue drain: pin 8 workers, enqueue 24 pending clients, then stop() immediately
+            for (size_t i = 0; i < kPinWorkers; ++i) {
+                const int fd = connect_local(port, 3);
+                CHECK(fd >= 0);
+                CHECK(::send(fd, partial_req.data(), partial_req.size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(partial_req.size()));
+                blockers.push_back(fd);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+            constexpr size_t kDrainClients = 24;
+            std::vector<int> drain_fds;
+            drain_fds.reserve(kDrainClients);
+            for (size_t i = 0; i < kDrainClients; ++i) {
+                const int fd = connect_local(port, 3);
+                CHECK(fd >= 0);
+                (void)::send(fd, full_req.data(), full_req.size(), MSG_NOSIGNAL);
+                drain_fds.push_back(fd);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+            const auto s0 = std::chrono::steady_clock::now();
+            srv.stop();
+            const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - s0)
+                                     .count();
+            CHECK(stop_ms < 1000);
+
+            auto close_after_eof = [](const std::vector<int>& fds) {
+                char buf[256];
+                for (int fd : fds) {
+                    while (true) {
+                        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                        if (n > 0) continue;
+                        if (n < 0 && errno == EINTR) continue;
+                        break;
+                    }
+                    ::close(fd);
+                }
+            };
+            close_after_eof(blockers);
+            close_after_eof(drain_fds);
+
+            CHECK(count_open_fds() == fds_before);
         }
     }
 

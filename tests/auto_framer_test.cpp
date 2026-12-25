@@ -1326,14 +1326,17 @@ void test_numeric_and_ubsan_hardening() {
             const auto r_back = bf.update({mk(100.0f)}, 1280, 720, 900);
             CHECK(std::abs(r_back.crop_px.x - saved_x) < 1e-4f);
             CHECK(std::abs(r_back.state.motion_vx - saved_vx) < 1e-4f);
+            CHECK(r_back.state.timestamp_ms == r_fwd.state.timestamp_ms);
 
             const auto r_back_empty = bf.update({}, 1280, 720, 950);
             CHECK(std::abs(r_back_empty.crop_px.x - saved_x) < 1e-4f);
             CHECK(r_back_empty.state.holding);
+            CHECK(r_back_empty.state.timestamp_ms == r_fwd.state.timestamp_ms);
 
             const auto r_next = bf.update({mk(610.0f)}, 1280, 720, 1198);
             CHECK(r_next.state.motion_vx > 0.20f);
             CHECK(r_next.crop_px.x >= saved_x);
+            CHECK(r_next.state.timestamp_ms == 1198);
         }
 
         // FrameMotionMeter: duplicate-ts preserves prev_, high-FPS (>250 FPS), wide int64 spans
@@ -1375,6 +1378,10 @@ void test_numeric_and_ubsan_hardening() {
                 const auto r2 = wf.update({center_face}, 1280, 720, kI64Max);
                 const auto r3 = wf.update({}, 1280, 720, kI64Min);
                 const auto r4 = wf.update({}, 1280, 720, kI64Max);
+                CHECK(r1.state.timestamp_ms == kI64Min);
+                CHECK(r2.state.timestamp_ms == kI64Max);
+                CHECK(r3.state.timestamp_ms == kI64Max);
+                CHECK(r4.state.timestamp_ms == kI64Max);
                 for (const auto& r : {r1, r2, r3, r4}) {
                     CHECK(std::isfinite(r.crop_px.x) && std::isfinite(r.crop_px.w));
                     CHECK(std::isfinite(r.state.motion_vx) && std::isfinite(r.state.motion_energy));
@@ -1411,8 +1418,10 @@ void test_numeric_and_ubsan_hardening() {
             r_back_framer.reset();
             const auto r_stale = r_back_framer.update({mk(1000.0f)}, 1280, 720, 990);
             CHECK(r_stale.state.motion_vx == 0.0f && r_stale.state.motion_energy == 0.0f);
+            CHECK(r_stale.state.timestamp_ms == 1000);
             const auto r_fresh = r_back_framer.update({mk(1000.0f)}, 1280, 720, 1033);
             CHECK(r_fresh.state.motion_vx == 0.0f && r_fresh.state.motion_energy == 0.0f);
+            CHECK(r_fresh.state.timestamp_ms == 1033);
         }
     }
 }
@@ -1769,6 +1778,9 @@ void test_b02_numerical_stability_and_overflow_safety() {
 }
 
 void test_capture_health_state_machine() {
+    static_assert(CaptureHealth::kGrabStallSettleMs == 350);
+    static_assert(CaptureHealth::kLogErrorThreshold == 4);
+
     // (a) Slow-timeout escalation: no log for errors 1..3, log at #4, 5s log rate limit, reopen at #10
     {
         CaptureHealth h;
@@ -1778,21 +1790,40 @@ void test_capture_health_state_machine() {
             CHECK(d.action == GrabFailureAction::Retry);
             CHECK(d.backoff_ms == 0);
             CHECK(!d.should_log);
+            CHECK(!d.should_settle);
             CHECK(!h.needs_reopen());
             CHECK(h.consecutive_errors() == i);
             CHECK(h.consecutive_fast_errors() == 0);
         }
         const auto d4 = h.classify_grab_failure(0, CaptureHealth::kFastFailThresholdMs, false);
-        CHECK(d4.action == GrabFailureAction::Retry && d4.backoff_ms == 0 && d4.should_log);
+        CHECK(d4.action == GrabFailureAction::Retry && d4.backoff_ms == 0 && d4.should_log && d4.should_settle);
         CHECK(!h.classify_grab_failure(4999, 50, false).should_log);
         CHECK(h.classify_grab_failure(5000, 50, false).should_log);
         for (int i = 7; i <= 9; ++i) {
             const auto d = h.classify_grab_failure(5100 + i, 20, false);
-            CHECK(d.action == GrabFailureAction::Retry && d.backoff_ms == 0 && !h.needs_reopen());
+            CHECK(d.action == GrabFailureAction::Retry && d.backoff_ms == 0 && d.should_settle && !h.needs_reopen());
         }
         const auto d10 = h.classify_grab_failure(10000, 20, false);
-        CHECK(d10.action == GrabFailureAction::Reopen && d10.backoff_ms == 0 && d10.should_log);
+        CHECK(d10.action == GrabFailureAction::Reopen && d10.backoff_ms == 0 && d10.should_log && d10.should_settle);
         CHECK(h.needs_reopen());
+
+        // Explicit GrabFailureDecision::should_settle boundaries on fresh instances:
+        // elapsed_ms 349 vs 350 on error #1, consecutive_errors 3 vs 4 with short elapsed_ms, and Reopen
+        CaptureHealth stall_349;
+        const auto d349 = stall_349.classify_grab_failure(100, 349, false);
+        CHECK(d349.action == GrabFailureAction::Retry && !d349.should_settle && stall_349.consecutive_errors() == 1);
+
+        CaptureHealth stall_350;
+        const auto d350 = stall_350.classify_grab_failure(100, 350, false);
+        CHECK(d350.action == GrabFailureAction::Retry && d350.should_settle && stall_350.consecutive_errors() == 1);
+
+        CaptureHealth err_count;
+        for (int i = 1; i <= 3; ++i) {
+            const auto de = err_count.classify_grab_failure(100 + i * 20, 20, false);
+            CHECK(de.action == GrabFailureAction::Retry && !de.should_settle && err_count.consecutive_errors() == i);
+        }
+        const auto de4 = err_count.classify_grab_failure(200, 20, false);
+        CHECK(de4.action == GrabFailureAction::Retry && de4.should_settle && err_count.consecutive_errors() == 4);
     }
 
     // (b) Fast-fail backoff (< 5ms): 25ms..225ms ramp, reset fast streak on slow error, reopen at #10
@@ -1803,26 +1834,28 @@ void test_capture_health_state_machine() {
             CHECK(d.action == GrabFailureAction::Retry);
             CHECK(d.backoff_ms == 25 * i);
             CHECK(d.should_log == (i == 1));
+            CHECK(!d.should_settle);
             CHECK(fast.consecutive_fast_errors() == i);
         }
         const auto slow_break = fast.classify_grab_failure(1100, 5, false);
-        CHECK(slow_break.action == GrabFailureAction::Retry && slow_break.backoff_ms == 0);
+        CHECK(slow_break.action == GrabFailureAction::Retry && slow_break.backoff_ms == 0 && slow_break.should_settle);
         CHECK(fast.consecutive_errors() == 4 && fast.consecutive_fast_errors() == 0);
         for (int i = 5; i <= 9; ++i) {
             const auto d = fast.classify_grab_failure(1200 + i, 0, false);
             CHECK(d.action == GrabFailureAction::Retry);
             CHECK(d.backoff_ms == 25 * (i - 4));
+            CHECK(d.should_settle);
             CHECK(!fast.needs_reopen());
         }
         const auto d10 = fast.classify_grab_failure(1300, 0, false);
-        CHECK(d10.action == GrabFailureAction::Reopen && fast.needs_reopen());
+        CHECK(d10.action == GrabFailureAction::Reopen && d10.should_settle && fast.needs_reopen());
     }
 
     // (c) Immediate disconnect + reopen backoff (250/500/750/1000ms) + 15-attempt budget exhaustion
     {
         CaptureHealth disc;
-        const auto dd = disc.classify_grab_failure(100, 500, true);
-        CHECK(dd.action == GrabFailureAction::Reopen && dd.should_log && disc.needs_reopen());
+        const auto dd = disc.classify_grab_failure(100, 0, true);
+        CHECK(dd.action == GrabFailureAction::Reopen && dd.should_log && dd.should_settle && disc.needs_reopen());
 
         const int64_t expected_backoffs[5] = {250, 500, 750, 1000, 1000};
         for (int attempt = 0; attempt < CaptureHealth::kMaxReopenAttempts; ++attempt) {
@@ -2243,19 +2276,25 @@ void test_b02_motion_reset_invariants() {
         }
 
         // Resolution switch with a reset/earlier timestamp (t_new = 0 < t) must NOT be blocked
-        // by stale last_update_ms, zeroes motion telemetry, and resumes tracking cleanly
+        // by stale last_update_ms, zeroes motion telemetry, resets timestamp watermark, and resumes tracking cleanly
         int64_t t_new = 0;
         const auto switched_early = framer.update({mk_face(500.0f, 540.0f, 200.0f, 240.0f)},
                                                   1920, 1080, t_new);
         CHECK(switched_early.tracked_face_index == 0);
         CHECK(switched_early.state.tracking);
         CHECK(switched_early.state.auto_frame == enabled);
+        CHECK(switched_early.state.timestamp_ms == 0);
         CHECK(switched_early.crop_px.x >= 0.0f && switched_early.crop_px.y >= 0.0f);
         CHECK(switched_early.crop_px.x + switched_early.crop_px.w <= 1920.01f);
         CHECK(switched_early.crop_px.y + switched_early.crop_px.h <= 1080.01f);
         CHECK(switched_early.state.motion_vx == 0.0f);
         CHECK(switched_early.state.motion_vy == 0.0f);
         CHECK(switched_early.state.motion_energy == 0.0f);
+
+        // Out-of-order timestamp right after resolution switch never rewinds timestamp_ms
+        const auto back_after_switch = framer.update({mk_face(200.0f, 540.0f, 200.0f, 240.0f)},
+                                                     1920, 1080, -50);
+        CHECK(back_after_switch.state.timestamp_ms == 0);
 
         FramingResult moved_after{};
         for (int i = 1; i <= 6; ++i) {
@@ -2264,11 +2303,54 @@ void test_b02_motion_reset_invariants() {
                                         1920, 1080, t_new);
         }
         CHECK(moved_after.tracked_face_index == 0);
+        CHECK(moved_after.state.timestamp_ms == t_new);
         CHECK(moved_after.state.motion_vx > 0.20f);
         CHECK(moved_after.state.motion_energy > 0.20f);
         if (enabled) {
             CHECK(moved_after.crop_px.x > switched_early.crop_px.x);
         }
+
+        // Monotonic timestamp_ms across out-of-order frames and post-reset backwards timestamps
+        const auto back_mid = framer.update({mk_face(100.0f, 540.0f, 200.0f, 240.0f)},
+                                            1920, 1080, t_new - 100);
+        CHECK(back_mid.state.timestamp_ms == t_new);
+        const auto back_empty = framer.update({}, 1920, 1080, t_new - 200);
+        CHECK(back_empty.state.timestamp_ms == t_new);
+
+        framer.reset();
+        const auto post_reset_back = framer.update({mk_face(1400.0f, 540.0f, 200.0f, 240.0f)},
+                                                   1920, 1080, t_new - 10);
+        CHECK(post_reset_back.state.timestamp_ms == t_new);
+        CHECK(post_reset_back.state.motion_vx == 0.0f && post_reset_back.state.motion_energy == 0.0f);
+        const auto post_reset_fwd = framer.update({mk_face(1400.0f, 540.0f, 200.0f, 240.0f)},
+                                                  1920, 1080, t_new + 33);
+        CHECK(post_reset_fwd.state.timestamp_ms == t_new + 33);
+        CHECK(post_reset_fwd.state.motion_vx == 0.0f && post_reset_fwd.state.motion_energy == 0.0f);
+    }
+
+    // (a2) Disabled AutoFramer negative starting timestamps never trip a 0-sentinel watermark
+    {
+        AutoFrameConfig cfg;
+        cfg.enabled = false;
+        AutoFramer df(cfg);
+
+        const auto n0 = df.update({mk_face(400.0f, 360.0f, 140.0f, 170.0f)}, 1280, 720, -5000);
+        CHECK(n0.state.timestamp_ms == -5000);
+        const auto n1 = df.update({mk_face(460.0f, 360.0f, 140.0f, 170.0f)}, 1280, 720, -4967);
+        CHECK(n1.state.timestamp_ms == -4967);
+        CHECK(n1.state.motion_vx > 0.0f);
+        const float saved_vx = n1.state.motion_vx;
+
+        // Backwards negative timestamp preserves timestamp_ms watermark and motion state
+        const auto n_back = df.update({mk_face(100.0f, 360.0f, 140.0f, 170.0f)}, 1280, 720, -4990);
+        CHECK(n_back.state.timestamp_ms == -4967);
+        CHECK(std::abs(n_back.state.motion_vx - saved_vx) < 1e-6f);
+
+        // Duplicate timestamp stays at -4967; forward advances cleanly
+        const auto n_dup = df.update({mk_face(460.0f, 360.0f, 140.0f, 170.0f)}, 1280, 720, -4967);
+        CHECK(n_dup.state.timestamp_ms == -4967);
+        const auto n_fwd = df.update({mk_face(520.0f, 360.0f, 140.0f, 170.0f)}, 1280, 720, -4934);
+        CHECK(n_fwd.state.timestamp_ms == -4934);
     }
 
     // (b) FrameMotionMeter resets cleanly on null or undersized frames so the next valid frame
@@ -2328,6 +2410,159 @@ void test_b02_motion_reset_invariants() {
     }
 }
 
+void test_b07_auto_framer_regressions() {
+    auto mk_face = [](float cx, float cy, float w, float h, float score = 0.95f) {
+        return FaceBox{cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f, score, false, {}};
+    };
+
+    // (a) FramingState::timestamp_ms monotonicity on backwards timestamps (both enabled & disabled modes)
+    for (bool enabled : {true, false}) {
+        AutoFrameConfig cfg;
+        cfg.enabled = enabled;
+        AutoFramer framer(cfg);
+
+        const auto f0 = framer.update({mk_face(420.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, 2000);
+        CHECK(f0.state.timestamp_ms == 2000);
+        const auto f1 = framer.update({mk_face(520.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, 2033);
+        CHECK(f1.state.timestamp_ms == 2033);
+        const auto saved_crop = f1.crop_px;
+        const float saved_vx = f1.state.motion_vx;
+
+        // Backwards timestamp with face and without face never rewinds timestamp_ms
+        const auto f_back_face = framer.update({mk_face(960.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, 1500);
+        CHECK(f_back_face.state.timestamp_ms == 2033);
+        CHECK(std::abs(f_back_face.crop_px.x - saved_crop.x) < 1e-4f);
+        CHECK(std::abs(f_back_face.state.motion_vx - saved_vx) < 1e-6f);
+
+        const auto f_back_empty = framer.update({}, 1280, 720, 1200);
+        CHECK(f_back_empty.state.timestamp_ms == 2033);
+
+        // Duplicate timestamp stays at 2033; forward timestamp advances cleanly
+        const auto f_dup = framer.update({mk_face(520.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, 2033);
+        CHECK(f_dup.state.timestamp_ms == 2033);
+        const auto f_fwd = framer.update({mk_face(560.0f, 360.0f, 120.0f, 150.0f)}, 1280, 720, 2066);
+        CHECK(f_fwd.state.timestamp_ms == 2066);
+    }
+
+    // (b) select_face() continuity-window expiration (exact std::max(1500, lost_hold_ms) boundary)
+    {
+        // Face A (smaller, left) wins under proximity bonus; Face B (larger, far right) wins without continuity
+        const FaceBox face_a = mk_face(200.0f, 360.0f, 100.0f, 120.0f, 0.90f);
+        const FaceBox face_b = mk_face(1040.0f, 360.0f, 150.0f, 180.0f, 0.95f);
+
+        for (int64_t lost_hold_ms : {int64_t{500}, int64_t{2500}}) {
+            const int64_t window_ms = std::max<int64_t>(1500, lost_hold_ms);
+
+            // At exact boundary (elapsed == window_ms): continuity STILL active -> keeps Face A (index 0)
+            {
+                AutoFrameConfig cfg;
+                cfg.lost_hold_ms = lost_hold_ms;
+                AutoFramer f(cfg);
+                CHECK(f.update({face_a}, 1280, 720, 1000).tracked_face_index == 0);
+                const auto r_at = f.update({face_a, face_b}, 1280, 720, 1000 + window_ms);
+                CHECK(r_at.tracked_face_index == 0);
+            }
+
+            // 1ms past window (elapsed == window_ms + 1): continuity EXPIRED -> switches to larger Face B (index 1)
+            {
+                AutoFrameConfig cfg;
+                cfg.lost_hold_ms = lost_hold_ms;
+                AutoFramer f(cfg);
+                CHECK(f.update({face_a}, 1280, 720, 1000).tracked_face_index == 0);
+                const auto r_past = f.update({face_a, face_b}, 1280, 720, 1000 + window_ms + 1);
+                CHECK(r_past.tracked_face_index == 1);
+            }
+        }
+    }
+
+    // (c) Locked min_zoom == max_zoom == 2.0f face-lost centering
+    {
+        AutoFrameConfig cfg;
+        cfg.min_zoom = 2.0f;
+        cfg.max_zoom = 2.0f;
+        cfg.smooth_tau_sec = 0.20f;
+        cfg.deadzone = 0.05f;
+        cfg.lost_hold_ms = 300;
+        AutoFramer f(cfg);
+
+        // Track face near bottom-right corner so 2x crop (640x360) is clearly off-center
+        const FaceBox corner_face = mk_face(1120.0f, 540.0f, 120.0f, 150.0f, 0.98f);
+        const auto r0 = f.update({corner_face}, 1280, 720, 1000);
+        CHECK(r0.state.tracking);
+        CHECK(std::abs(r0.state.zoom - 2.0f) < 1e-3f);
+        CHECK(std::abs(r0.crop_px.w - 640.0f) < 1.0f && std::abs(r0.crop_px.h - 360.0f) < 1.0f);
+        CHECK(r0.crop_px.x > 550.0f && r0.crop_px.y > 280.0f);
+
+        // Within lost_hold_ms: holds off-center at locked 2.0x zoom
+        const auto r_hold = f.update({}, 1280, 720, 1150);
+        CHECK(!r_hold.state.tracking && r_hold.state.holding);
+        CHECK(std::abs(r_hold.state.zoom - 2.0f) < 1e-3f);
+        CHECK(std::abs(r_hold.crop_px.x - r0.crop_px.x) < 1.0f);
+
+        // Past lost_hold_ms: smoothly centers crop at (320, 180) while keeping zoom locked at 2.0x
+        FramingResult r_center = r_hold;
+        for (int step = 1; step <= 120; ++step) {
+            r_center = f.update({}, 1280, 720, 1350 + step * 33);
+        }
+        CHECK(!r_center.state.tracking && !r_center.state.holding);
+        CHECK(std::abs(r_center.state.zoom - 2.0f) < 1e-3f);
+        CHECK(std::abs(r_center.crop_px.w - 640.0f) < 1.0f && std::abs(r_center.crop_px.h - 360.0f) < 1.0f);
+        CHECK(std::abs(r_center.crop_px.x - 320.0f) < 2.0f);
+        CHECK(std::abs(r_center.crop_px.y - 180.0f) < 2.0f);
+        CHECK(std::abs(r_center.state.x - 0.25f) < 0.005f && std::abs(r_center.state.y - 0.25f) < 0.005f);
+    }
+
+    // (d) 1px-axis sources (1x1, 1280x1, 1x720) with explicit target_aspect (0.2f, 1.0f, 5.0f)
+    {
+        const std::pair<int, int> thin_dims[] = {
+            {1, 1},
+            {1280, 1},
+            {1, 720},
+        };
+        const float aspects[] = {0.2f, 1.0f, 5.0f};
+        for (const auto& [w, h] : thin_dims) {
+            const float sw = static_cast<float>(w);
+            const float sh = static_cast<float>(h);
+            const std::vector<uint8_t> src_rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3, 180);
+            std::vector<uint8_t> dst_rgb(16 * 16 * 3, 0);
+
+            for (float ar : aspects) {
+                for (bool enabled : {true, false}) {
+                    AutoFrameConfig cfg;
+                    cfg.enabled = enabled;
+                    cfg.target_aspect = ar;
+                    AutoFramer f(cfg);
+
+                    FaceBox fb{sw * 0.2f, sh * 0.2f, sw * 0.8f, sh * 0.8f, 0.95f, false, {}};
+                    for (int step = 0; step < 3; ++step) {
+                        const auto r = (step < 2)
+                                           ? f.update({fb}, w, h, 1000 + step * 33)
+                                           : f.update({}, w, h, 1000 + step * 33);
+                        CHECK(std::isfinite(r.crop_px.x) && r.crop_px.x >= 0.0f && !std::signbit(r.crop_px.x));
+                        CHECK(std::isfinite(r.crop_px.y) && r.crop_px.y >= 0.0f && !std::signbit(r.crop_px.y));
+                        CHECK(std::isfinite(r.crop_px.w) && r.crop_px.w > 0.0f && r.crop_px.w <= sw + 1e-4f);
+                        CHECK(std::isfinite(r.crop_px.h) && r.crop_px.h > 0.0f && r.crop_px.h <= sh + 1e-4f);
+                        CHECK(r.crop_px.x + r.crop_px.w <= sw + 1e-3f);
+                        CHECK(r.crop_px.y + r.crop_px.h <= sh + 1e-3f);
+                        CHECK(std::isfinite(r.state.x) && r.state.x >= 0.0f && !std::signbit(r.state.x));
+                        CHECK(std::isfinite(r.state.y) && r.state.y >= 0.0f && !std::signbit(r.state.y));
+                        CHECK(std::isfinite(r.state.w) && r.state.w > 0.0f && r.state.w <= 1.0f + 1e-4f);
+                        CHECK(std::isfinite(r.state.h) && r.state.h > 0.0f && r.state.h <= 1.0f + 1e-4f);
+                        CHECK(std::isfinite(r.state.zoom) && r.state.zoom > 0.0f);
+                        const std::string json = framing_state_to_json(r.state);
+                        CHECK(json.find("nan") == std::string::npos);
+                        CHECK(json.find("inf") == std::string::npos);
+                        CHECK(json.find("-0.0000") == std::string::npos);
+
+                        crop_and_resize_rgb(src_rgb.data(), w, h, r.crop_px, dst_rgb.data(), 16, 16);
+                        CHECK(dst_rgb[0] == 180 && dst_rgb.back() == 180);
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2345,6 +2580,7 @@ int main() {
     test_capture_health_state_machine();
     test_b2_post_reset_blink_clamping_motion_and_blending();
     test_b02_motion_reset_invariants();
+    test_b07_auto_framer_regressions();
 
     std::cout << "All auto-framer, CaptureHealth, JPEG, and decoupled ObsServer tests passed!\n";
     return 0;

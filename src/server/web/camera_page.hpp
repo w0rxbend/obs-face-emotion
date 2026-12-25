@@ -444,14 +444,14 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
 
   function drawFireTongues(c, pts, r0, t, act, speed, pal) {
     const count = shape === "fireball" ? 32 : 24;
-    const step = Math.max(1, Math.floor(pts.length / count));
     const windX = -phys.vx * 0.95;
     const windY = shape === "flame" ? (-1.05 - phys.vy * 0.45) : (-0.38 - phys.vy * 0.95);
 
     c.save();
     c.globalCompositeOperation = "lighter";
 
-    for (let i = 0; i < pts.length; i += step) {
+    for (let k = 0; k < count; k++) {
+      const i = Math.floor((k * pts.length) / count);
       const p = pts[i];
       const nx = Math.cos(p.theta);
       const ny = Math.sin(p.theta);
@@ -929,17 +929,26 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     };
   }
 
+  function clearFxCanvases() {
+    if (cw > 0 && ch > 0) {
+      backCtx.clearRect(0, 0, cw, ch);
+      frontCtx.clearRect(0, 0, cw, ch);
+    }
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       sseHadError = false;
       stopStream();
       stopDynamicMask();
       particles.length = 0;
+      clearFxCanvases();
       resetPhysicsState();
       disconnectSse();
     } else {
       streamDelayMs = 500;
       sseDelayMs = 500;
+      resizeFx();
       startStream();
       startDynamicMask();
       connectSse();
@@ -952,6 +961,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     stopStream();
     stopDynamicMask();
     particles.length = 0;
+    clearFxCanvases();
     resetPhysicsState();
     disconnectSse();
   });

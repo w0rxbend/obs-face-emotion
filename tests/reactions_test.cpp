@@ -1175,17 +1175,17 @@ int main() {
         ReactionTrigger bt(ecfg);
         bt.update({}, 1280, 720, 5000); // sets last_ms_ = 5000
         const auto bm = bt.trigger_manual(ReactionKind::Lasers, 1000); // active_until = 2000
-        CHECK(bm.active);
+        CHECK(bm.active && bm.timestamp_ms == 5000);
         const uint64_t bm_seq = bm.seq;
         CHECK(!bt.expire_active(2500)); // >= active_until (2000), but < last_ms_ (5000) -> ignored!
-        CHECK(bt.state().active && bt.state().seq == bm_seq);
+        CHECK(bt.state().active && bt.state().seq == bm_seq && bt.state().timestamp_ms == 5000);
         CHECK(bt.expire_active(5000)); // >= last_ms_ and >= active_until -> expires!
         CHECK(!bt.state().active && bt.state().seq == bm_seq + 1 && bt.state().timestamp_ms == 5000);
 
         // Negative timestamp & INT64_MAX boundary safety
         ReactionTrigger neg_et(ecfg);
         const auto nm = neg_et.trigger_manual(ReactionKind::Rain, -5000); // active_until = -4000
-        CHECK(nm.active);
+        CHECK(nm.active && nm.timestamp_ms == -5000);
         CHECK(!neg_et.expire_active(-4001));
         CHECK(neg_et.expire_active(-4000));
         CHECK(!neg_et.state().active && neg_et.state().timestamp_ms == -4000);
@@ -1379,6 +1379,276 @@ int main() {
                 CHECK(!parse_reaction_name(invalid, sentinel));
                 CHECK(sentinel == ReactionKind::Confetti);
             }
+        }
+    }
+
+    // 12. B02 (R10-01 + R03-01): trigger_manual() enum normalization & monotonic timestamp watermark
+    {
+        ReactionConfig cfg;
+        cfg.hold_ms = 300;
+        cfg.cooldown_ms = 2000;
+        cfg.duration_ms = 1000;
+        cfg.release_ms = 200;
+
+        // (a) Out-of-range enum values normalize to ReactionKind::None (inactive, no trigger_id bump)
+        {
+            ReactionTrigger trig(cfg);
+            const auto bad_pos = trig.trigger_manual(static_cast<ReactionKind>(99), 1000);
+            CHECK(!bad_pos.active);
+            CHECK(bad_pos.reaction == ReactionKind::None);
+            CHECK(bad_pos.reaction_id == "none");
+            CHECK(bad_pos.label.empty() && bad_pos.emoji.empty());
+            CHECK(bad_pos.trigger_id == 0 && bad_pos.seq == 1 && bad_pos.timestamp_ms == 1000);
+
+            const auto bad_neg = trig.trigger_manual(static_cast<ReactionKind>(-1), 1100);
+            CHECK(!bad_neg.active && bad_neg.reaction == ReactionKind::None);
+            CHECK(bad_neg.reaction_id == "none" && bad_neg.label.empty() && bad_neg.emoji.empty());
+            CHECK(bad_neg.trigger_id == 0 && bad_neg.seq == 2 && bad_neg.timestamp_ms == 1100);
+
+            // Firing a valid reaction then triggering an out-of-range enum clears active without bumping trigger_id
+            const auto good = trig.trigger_manual(ReactionKind::Hearts, 1200);
+            CHECK(good.active && good.reaction == ReactionKind::Hearts && good.trigger_id == 1);
+            CHECK(good.timestamp_ms == 1200 && good.seq == 3);
+
+            const auto cleared = trig.trigger_manual(static_cast<ReactionKind>(777), 1250);
+            CHECK(!cleared.active && cleared.reaction == ReactionKind::None);
+            CHECK(cleared.reaction_id == "none" && cleared.label.empty() && cleared.emoji.empty());
+            CHECK(cleared.trigger_id == 1 && cleared.seq == 4 && cleared.timestamp_ms == 1250);
+
+            // Backwards out-of-range enum preserves monotonic timestamp_ms watermark
+            const auto cleared_back = trig.trigger_manual(static_cast<ReactionKind>(42), 900);
+            CHECK(!cleared_back.active && cleared_back.reaction == ReactionKind::None);
+            CHECK(cleared_back.trigger_id == 1 && cleared_back.seq == 5 && cleared_back.timestamp_ms == 1250);
+        }
+
+        // (b) trigger_manual() advances last_ms_ watermark so later backwards update()/expire_active()/trigger_manual()
+        //     cannot rewind timestamp_ms, while active_until_ms_ and cooldown_until_ms_ stay anchored to now_ms
+        {
+            ReactionTrigger trig(cfg);
+            const auto m1 = trig.trigger_manual(ReactionKind::Hearts, 5000);
+            CHECK(m1.active && m1.trigger_id == 1 && m1.timestamp_ms == 5000);
+            const uint64_t seq1 = m1.seq;
+
+            // Backwards update() after manual-only trigger is rejected (watermark was set to 5000)
+            const auto back_u = trig.update({tu1}, 1280, 720, 4000);
+            CHECK(back_u.seq == seq1 && back_u.timestamp_ms == 5000 && back_u.active);
+            CHECK(back_u.candidate_id == "none" && back_u.hold_progress == 0.0f);
+
+            // Backwards expire_active() is rejected
+            CHECK(!trig.expire_active(4500));
+            CHECK(trig.state().active && trig.state().seq == seq1 && trig.state().timestamp_ms == 5000);
+
+            // Backwards trigger_manual() fires with monotonic timestamp_ms == 5000 and active_until = 3000 + 1000 = 4000
+            const auto m2 = trig.trigger_manual(ReactionKind::Fireworks, 3000);
+            CHECK(m2.active && m2.reaction == ReactionKind::Fireworks && m2.trigger_id == 2);
+            CHECK(m2.timestamp_ms == 5000 && m2.seq == seq1 + 1);
+            CHECK(!trig.expire_active(4999)); // < last_ms_ (5000)
+            CHECK(trig.expire_active(5000));  // >= last_ms_ (5000) and >= active_until (4000)
+            CHECK(!trig.state().active && trig.state().timestamp_ms == 5000);
+
+            // Backwards trigger_manual(None) keeps monotonic timestamp_ms == 5000
+            const auto m3 = trig.trigger_manual(ReactionKind::None, 2000);
+            CHECK(!m3.active && m3.reaction == ReactionKind::None && m3.timestamp_ms == 5000);
+
+            // Fresh trigger at negative timestamp establishes watermark cleanly (no 0-sentinel bug)
+            ReactionTrigger neg_trig(cfg);
+            const auto n1 = neg_trig.trigger_manual(ReactionKind::Rain, -5000);
+            CHECK(n1.active && n1.timestamp_ms == -5000);
+            const auto n2 = neg_trig.trigger_manual(ReactionKind::Hearts, -6000);
+            CHECK(n2.active && n2.reaction == ReactionKind::Hearts && n2.timestamp_ms == -5000);
+            const auto n_back_u = neg_trig.update({tu1}, 1280, 720, -5500);
+            CHECK(n_back_u.seq == n2.seq && n_back_u.timestamp_ms == -5000);
+        }
+
+        // (c) Post-update out-of-order update() after trigger_manual() & boundary invalid enum values
+        {
+            ReactionTrigger trig(cfg);
+            const auto u0 = trig.update({tu1}, 1280, 720, 1000);
+            CHECK(u0.timestamp_ms == 1000 && u0.hands_detected == 1 && u0.candidate_id == "thumbs_up");
+
+            // Manual trigger jumps watermark from 1000 -> 5000
+            const auto m_post = trig.trigger_manual(ReactionKind::Fireworks, 5000);
+            CHECK(m_post.active && m_post.reaction == ReactionKind::Fireworks && m_post.trigger_id == 1);
+            CHECK(m_post.timestamp_ms == 5000 && m_post.candidate_id == "none" && m_post.hold_progress == 0.0f);
+            const uint64_t seq_post = m_post.seq;
+
+            // Out-of-order updates both between (1000, 5000) and < 1000 are ignored without mutating state
+            for (int64_t stale_ts : {int64_t{3000}, int64_t{4999}, int64_t{900}}) {
+                const auto stale = trig.update({pc1, pc2}, 1280, 720, stale_ts);
+                CHECK(stale.seq == seq_post && stale.timestamp_ms == 5000);
+                CHECK(stale.active && stale.reaction == ReactionKind::Fireworks);
+                CHECK(stale.hands_detected == 1 && stale.candidate_id == "none" && stale.hold_progress == 0.0f);
+            }
+
+            // Forward/equal update at t=5000 is accepted
+            const auto on_time = trig.update({}, 1280, 720, 5000);
+            CHECK(on_time.seq == seq_post + 1 && on_time.timestamp_ms == 5000 && on_time.hands_detected == 0);
+
+            // Boundary invalid ReactionKind enum values (9 just past Lasers, INT_MIN, INT_MAX) normalize to None
+            for (int bad_val : {9, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+                const auto inv = trig.trigger_manual(static_cast<ReactionKind>(bad_val), 5100);
+                CHECK(!inv.active && inv.reaction == ReactionKind::None);
+                CHECK(inv.reaction_id == "none" && inv.label.empty() && inv.emoji.empty());
+                CHECK(inv.trigger_id == 1 && inv.timestamp_ms == 5100);
+            }
+        }
+    }
+
+    // 13. Batch B07 (R10-04): ThumbsUp/ThumbsDown geometric rejection gates (-> Fist)
+    //     and mixed 2-hand {RockOn, ThumbsUp/ThumbsDown/Peace} fallback in both hand orders
+    {
+        // (a) ThumbsUp isolated geometric rejection gates -> HandPose::Fist
+        {
+            CHECK(classify_hand_pose(make_thumbs_up(400.0f, 360.0f)) == HandPose::ThumbsUp);
+
+            // Short thumb (tlen = 42 <= palm*0.50 ~= 50.09) while straight, far from MCPs, and above knuckles
+            {
+                HandLandmarks h = make_thumbs_up(400.0f, 360.0f);
+                h.points[1] = {376.0f, 340.0f, 0.0f};
+                h.points[2] = {376.0f, 300.0f, 0.0f};
+                h.points[3] = {376.0f, 275.0f, 0.0f};
+                h.points[4] = {376.0f, 258.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Bent thumb (thumb_straight <= 0.30) while long, far from MCPs, and above knuckles
+            {
+                HandLandmarks h = make_thumbs_up(400.0f, 360.0f);
+                h.points[1] = {310.0f, 338.0f, 0.0f}; // 90-degree bend at CMC->MCP->TIP
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Tucked thumb near index MCP (far_from_idx = 39 <= palm*0.42 ~= 42.08)
+            {
+                HandLandmarks h = make_thumbs_up(400.0f, 360.0f);
+                h.points[1] = {372.0f, 390.0f, 0.0f};
+                h.points[2] = {372.0f, 355.0f, 0.0f};
+                h.points[3] = {372.0f, 310.0f, 0.0f};
+                h.points[4] = {372.0f, 276.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Tucked thumb near pinky MCP (far_from_pnk = 51 <= palm*0.60 ~= 60.11)
+            {
+                HandLandmarks h = make_thumbs_up(400.0f, 360.0f);
+                h.points[1] = {436.0f, 405.0f, 0.0f};
+                h.points[2] = {436.0f, 360.0f, 0.0f};
+                h.points[3] = {436.0f, 310.0f, 0.0f};
+                h.points[4] = {436.0f, 275.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Insufficient knuckle clearance (tip.y = 285 >= min_knuckle_y - palm*0.14 ~= 282.97 -> Fist;
+            // nudging tip.y to 280 clears the threshold -> ThumbsUp)
+            {
+                HandLandmarks h = make_thumbs_up(400.0f, 360.0f);
+                h.points[1] = {330.0f, 415.0f, 0.0f};
+                h.points[2] = {330.0f, 365.0f, 0.0f};
+                h.points[3] = {330.0f, 315.0f, 0.0f};
+                h.points[4] = {330.0f, 285.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                h.points[4].y = 280.0f;
+                CHECK(classify_hand_pose(h) == HandPose::ThumbsUp);
+            }
+
+            // Inverted IP-joint order (points[4].y >= points[3].y) -> Fist
+            {
+                HandLandmarks h = make_thumbs_up(400.0f, 360.0f);
+                h.points[3].y = 250.0f; // IP joint above tip (258)
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+        }
+
+        // (b) ThumbsDown isolated geometric rejection gates -> HandPose::Fist
+        {
+            CHECK(classify_hand_pose(make_thumbs_down(400.0f, 360.0f)) == HandPose::ThumbsDown);
+
+            // Short thumb (tlen = 28 <= palm*0.50 ~= 31.15)
+            {
+                HandLandmarks h = make_thumbs_down(400.0f, 360.0f);
+                h.points[1] = {376.0f, 410.0f, 0.0f};
+                h.points[2] = {376.0f, 430.0f, 0.0f};
+                h.points[3] = {376.0f, 444.0f, 0.0f};
+                h.points[4] = {376.0f, 458.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Bent thumb (thumb_straight <= 0.30)
+            {
+                HandLandmarks h = make_thumbs_down(400.0f, 360.0f);
+                h.points[1] = {310.0f, 378.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Tucked thumb near index MCP (far_from_idx = 24 <= palm*0.42 ~= 26.16)
+            {
+                HandLandmarks h = make_thumbs_down(400.0f, 360.0f);
+                h.points[1] = {372.0f, 315.0f, 0.0f};
+                h.points[2] = {372.0f, 355.0f, 0.0f};
+                h.points[3] = {372.0f, 385.0f, 0.0f};
+                h.points[4] = {372.0f, 394.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+
+            // Insufficient knuckle clearance (tip.y = 387 <= max_knuckle_y + palm*0.14 ~= 388.72 -> Fist;
+            // nudging tip.y to 391 clears the threshold -> ThumbsDown)
+            {
+                HandLandmarks h = make_thumbs_down(400.0f, 360.0f);
+                h.points[1] = {330.0f, 300.0f, 0.0f};
+                h.points[2] = {330.0f, 340.0f, 0.0f};
+                h.points[3] = {330.0f, 375.0f, 0.0f};
+                h.points[4] = {330.0f, 387.0f, 0.0f};
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                h.points[4].y = 391.0f;
+                CHECK(classify_hand_pose(h) == HandPose::ThumbsDown);
+            }
+
+            // Inverted IP-joint order (points[4].y <= points[3].y) -> Fist
+            {
+                HandLandmarks h = make_thumbs_down(400.0f, 360.0f);
+                h.points[3].y = 465.0f; // IP joint below tip (458)
+                CHECK(classify_hand_pose(h) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({h}) == ReactionKind::None);
+            }
+        }
+
+        // (c) Mixed 2-hand {RockOn, ThumbsUp/ThumbsDown/Peace} fallback in both hand orders
+        {
+            CHECK(detect_reaction_candidate({rk1, tu2}) == ReactionKind::ThumbsUp);
+            CHECK(detect_reaction_candidate({tu1, rk2}) == ReactionKind::ThumbsUp);
+            CHECK(detect_reaction_candidate({rk1, td2}) == ReactionKind::ThumbsDown);
+            CHECK(detect_reaction_candidate({td1, rk2}) == ReactionKind::ThumbsDown);
+            CHECK(detect_reaction_candidate({rk1, pc2}) == ReactionKind::Balloons);
+            CHECK(detect_reaction_candidate({pc1, rk2}) == ReactionKind::Balloons);
+
+            const auto palm2 = make_open_palm(850.0f, 360.0f);
+            const auto fist2 = make_fist(850.0f, 360.0f);
+            const auto unk2 = make_unknown_pose(850.0f, 360.0f);
+            CHECK(detect_reaction_candidate({rk1, palm2}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({palm2, rk1}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({rk1, fist2}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({fist2, rk1}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({rk1, unk2}) == ReactionKind::None);
+            CHECK(detect_reaction_candidate({unk2, rk1}) == ReactionKind::None);
+
+            // ReactionTrigger::update() preserves hand_poses and falls back symmetrically in both orders
+            ReactionTrigger t_mix;
+            const auto m_ab = t_mix.update({rk1, pc2}, 1280, 720, 1000);
+            CHECK(m_ab.hands_detected == 2 && m_ab.candidate_id == "balloons");
+            CHECK(m_ab.hand_poses.size() == 2 &&
+                  m_ab.hand_poses[0] == "rock_on" && m_ab.hand_poses[1] == "peace");
+            const auto m_ba = t_mix.update({pc1, rk2}, 1280, 720, 1033);
+            CHECK(m_ba.hands_detected == 2 && m_ba.candidate_id == "balloons");
+            CHECK(m_ba.hand_poses.size() == 2 &&
+                  m_ba.hand_poses[0] == "peace" && m_ba.hand_poses[1] == "rock_on");
         }
     }
 

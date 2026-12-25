@@ -12,21 +12,29 @@ namespace {
 
 constexpr size_t kGracefulDrainMaxBytes = 16 * 1024;
 
-bool wait_for_writable_until(int fd, const SendContext& ctx) {
+} // namespace
+
+PollWaitStatus wait_fd_until(int fd, short events, const SendContext& ctx) {
+    if (fd < 0) {
+        return PollWaitStatus::ClosedOrError;
+    }
+    if (!ctx.running.load(std::memory_order_acquire)) {
+        return PollWaitStatus::CancelledOrTimeout;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now >= ctx.deadline) {
-        return false;
+        return PollWaitStatus::CancelledOrTimeout;
     }
     using MsRep = std::chrono::milliseconds::rep;
     const MsRep raw_rem_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now).count();
+        std::chrono::ceil<std::chrono::milliseconds>(ctx.deadline - now).count();
     const int rem_ms = static_cast<int>(
         std::clamp<MsRep>(raw_rem_ms, 1, static_cast<MsRep>(std::numeric_limits<int>::max())));
     const int wait_ms = (ctx.wake_fd >= 0) ? rem_ms : std::min(rem_ms, 100);
 
     pollfd pfds[2]{};
     pfds[0].fd = fd;
-    pfds[0].events = POLLOUT;
+    pfds[0].events = events;
     nfds_t nfds = 1;
     if (ctx.wake_fd >= 0) {
         pfds[1].fd = ctx.wake_fd;
@@ -36,21 +44,35 @@ bool wait_for_writable_until(int fd, const SendContext& ctx) {
 
     const int pr = ::poll(pfds, nfds, wait_ms);
     if (pr < 0) {
-        return errno == EINTR;
+        return (errno == EINTR) ? PollWaitStatus::Retry : PollWaitStatus::ClosedOrError;
     }
     if (pr == 0) {
-        return true;
+        return (std::chrono::steady_clock::now() >= ctx.deadline)
+                   ? PollWaitStatus::CancelledOrTimeout
+                   : PollWaitStatus::Retry;
     }
     if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
-        return false;
+        return PollWaitStatus::CancelledOrTimeout;
     }
-    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        return false;
+    if (pfds[0].revents & (POLLERR | POLLNVAL)) {
+        return PollWaitStatus::ClosedOrError;
     }
-    return true;
+    const bool poll_out = (events & POLLOUT) != 0;
+    const bool poll_in = (events & POLLIN) != 0;
+    // Preserve exact POLLHUP semantics: POLLOUT treats POLLHUP as closed, while
+    // POLLIN lets recv() drain any buffered request bytes before observing EOF.
+    if (poll_out && (pfds[0].revents & POLLHUP)) {
+        return PollWaitStatus::ClosedOrError;
+    }
+    const short ready_mask = static_cast<short>(events | (poll_in ? POLLHUP : 0));
+    if (pfds[0].revents & ready_mask) {
+        return PollWaitStatus::Ready;
+    }
+    if (pfds[0].revents & POLLHUP) {
+        return PollWaitStatus::ClosedOrError;
+    }
+    return PollWaitStatus::Retry;
 }
-
-} // namespace
 
 bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx) {
     if (fd < 0 || (iov_count > 0 && iov == nullptr)) {
@@ -94,7 +116,8 @@ bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext&
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
             return false;
         }
-        if (!wait_for_writable_until(fd, ctx)) {
+        const PollWaitStatus wait_status = wait_fd_until(fd, POLLOUT, ctx);
+        if (wait_status != PollWaitStatus::Ready && wait_status != PollWaitStatus::Retry) {
             return false;
         }
     }

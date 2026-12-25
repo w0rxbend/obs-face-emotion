@@ -228,15 +228,11 @@ void MjpegChannel::client_loop(Client* client) {
     mjpeg_hdr += "HTTP/1.1 200 OK\r\n"
                  "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                  "Cache-Control: no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0\r\n"
-                 "Pragma: no-cache\r\n"
-                 "X-Content-Type-Options: nosniff\r\n"
-                 "Cross-Origin-Resource-Policy: same-site\r\n"
-                 "Vary: Origin\r\n";
-    if (is_loopback_origin(client->origin)) {
-        mjpeg_hdr += "Access-Control-Allow-Origin: ";
-        mjpeg_hdr += client->origin;
-        mjpeg_hdr += "\r\n";
-    }
+                 "Pragma: no-cache\r\n";
+    mjpeg_hdr += kNoSniffHeader;
+    mjpeg_hdr += kCorpSameSite;
+    mjpeg_hdr += kVaryOriginHeader;
+    append_loopback_cors_header(mjpeg_hdr, client->origin);
     mjpeg_hdr += "Connection: close\r\n\r\n";
 
     if (!send_all_cancellable(client->fd, mjpeg_hdr, client->wake_fd, open_)) {

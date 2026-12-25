@@ -17,7 +17,8 @@ public:
     SvgFileWriter& operator=(const SvgFileWriter&) = delete;
 
     void reset(std::string out_path);
-    void write(const EmotionState& state);
+    void write(const EmotionState& state,
+               std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 private:
     std::mutex mu_;

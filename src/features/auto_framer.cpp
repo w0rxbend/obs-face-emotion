@@ -300,8 +300,13 @@ FramingResult AutoFramer::update_disabled(const std::vector<FaceBox>& faces, int
     FramingResult res{};
     res.tracked_face_index = tracked_idx;
     const bool has_face = (tracked_idx >= 0);
+    const bool backwards_ts = has_last_ms_ && (now_ms < last_ms_);
+    if (!backwards_ts) {
+        has_last_ms_ = true;
+        last_ms_ = now_ms;
+    }
 
-    if (has_face && (!has_last_face_ || now_ms >= last_face_ms_)) {
+    if (has_face && !backwards_ts && (!has_last_face_ || now_ms >= last_face_ms_)) {
         const auto& f = faces[static_cast<size_t>(tracked_idx)];
         has_last_face_ = true;
         last_face_cx_ = 0.5f * f.x1 + 0.5f * f.x2;
@@ -328,10 +333,11 @@ FramingResult AutoFramer::update_disabled(const std::vector<FaceBox>& faces, int
     res.state.w = res.crop_px.w / sw;
     res.state.h = res.crop_px.h / sh;
     res.state.zoom = 1.0f;
-    res.state.timestamp_ms = now_ms;
+    res.state.timestamp_ms = backwards_ts ? last_ms_ : now_ms;
     res.state.seq = ++seq_;
     populate_face_boxes(faces, tracked_idx, sw, sh, res.crop_px, res.state);
-    motion_.update(has_face, res.state.face.x, res.state.face.y, res.state.face.h, now_ms, res.state);
+    const bool motion_has_face = has_face && !backwards_ts;
+    motion_.update(motion_has_face, res.state.face.x, res.state.face.y, res.state.face.h, now_ms, res.state);
     return res;
 }
 
@@ -461,6 +467,7 @@ void AutoFramer::step_gimbal(const FramingTarget& target, float sw, float max_h,
         vel_cx_ = 0.0f;
         vel_cy_ = 0.0f;
         vel_h_ = 0.0f;
+        has_last_ms_ = true;
         last_ms_ = now_ms;
         initialized_ = true;
         force_recenter_ = false;
@@ -475,6 +482,7 @@ void AutoFramer::step_gimbal(const FramingTarget& target, float sw, float max_h,
         return;
     }
 
+    has_last_ms_ = true;
     last_ms_ = now_ms;
 
     const float cur_w = cur_h_ * ar;
@@ -578,6 +586,8 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
         initialized_ = false;
         face_lost_expired_ = false;
         has_last_face_ = false;
+        has_last_ms_ = false;
+        last_ms_ = 0;
         motion_.reset();
         face_x_filter_.reset();
         face_y_filter_.reset();
@@ -621,7 +631,7 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
     res.state.w = res.crop_px.w / sw;
     res.state.h = res.crop_px.h / sh;
     res.state.zoom = max_h / std::max(1.0f, res.crop_px.h);
-    res.state.timestamp_ms = now_ms;
+    res.state.timestamp_ms = backwards_ts ? last_ms_ : now_ms;
     res.state.seq = ++seq_;
     populate_face_boxes(faces, tracked_idx, sw, sh, res.crop_px, res.state);
     const bool motion_has_face = has_face && !backwards_ts && face_scale_filter_.initialized();

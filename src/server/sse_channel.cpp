@@ -178,15 +178,11 @@ bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
     init_payload += "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Cache-Control: no-cache\r\n"
-                    "Connection: keep-alive\r\n"
-                    "X-Content-Type-Options: nosniff\r\n"
-                    "Cross-Origin-Resource-Policy: same-site\r\n"
-                    "Vary: Origin\r\n";
-    if (is_loopback_origin(origin)) {
-        init_payload += "Access-Control-Allow-Origin: ";
-        init_payload.append(origin.data(), origin.size());
-        init_payload += "\r\n";
-    }
+                    "Connection: keep-alive\r\n";
+    init_payload += kNoSniffHeader;
+    init_payload += kCorpSameSite;
+    init_payload += kVaryOriginHeader;
+    append_loopback_cors_header(init_payload, origin);
     init_payload += "\r\n";
     init_payload += "data: ";
     init_payload += init_json;

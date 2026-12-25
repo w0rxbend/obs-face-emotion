@@ -297,6 +297,14 @@ bool is_loopback_origin(std::string_view origin) {
     return parse_http_port(rest.substr(1)).has_value();
 }
 
+void append_loopback_cors_header(std::string& hdr, std::string_view origin) {
+    if (is_loopback_origin(origin)) {
+        hdr += "Access-Control-Allow-Origin: ";
+        hdr.append(origin.data(), origin.size());
+        hdr += "\r\n";
+    }
+}
+
 HostHeader extract_host_header(std::string_view header_block) {
     HostHeader out{};
     for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {

@@ -49,12 +49,20 @@ private:
     int fd_ = -1;
 };
 
+enum class PollWaitStatus {
+    Ready,
+    Retry,
+    ClosedOrError,
+    CancelledOrTimeout,
+};
+
 struct SendContext {
     int wake_fd = -1;
     const std::atomic<bool>& running;
     std::chrono::steady_clock::time_point deadline;
 };
 
+PollWaitStatus wait_fd_until(int fd, short events, const SendContext& ctx);
 bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx);
 bool send_all_until(int fd, std::string_view payload, const SendContext& ctx);
 bool send_all_cancellable(int fd, std::string_view payload,

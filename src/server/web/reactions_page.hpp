@@ -1222,12 +1222,12 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   }
 
   function boltFlicker(dtFromStart) {
-    if (dtFromStart < 0 || dtFromStart > 0.34) return 0;
+    if (!Number.isFinite(dtFromStart) || dtFromStart < 0 || dtFromStart >= 0.34) return 0;
     // Realistic lightning multi-pulse restrike envelope
     if (dtFromStart < 0.045) return smoothstep(0, 0.02, dtFromStart);
     if (dtFromStart < 0.095) return lerp(1.0, 0.22, (dtFromStart - 0.045) / 0.05);
     if (dtFromStart < 0.145) return lerp(0.22, 0.96, (dtFromStart - 0.095) / 0.05);
-    return Math.pow(1 - (dtFromStart - 0.145) / 0.195, 2.2) * 0.96;
+    return Math.pow(Math.max(0, 1 - (dtFromStart - 0.145) / 0.195), 2.2) * 0.96;
   }
 
   function spawnRain() {
@@ -1300,7 +1300,10 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
 
         // Compute total lightning illumination for subtle scene/rain bounce
         let lightningGlow = 0;
-        for (const b of bolts) lightningGlow = Math.max(lightningGlow, boltFlicker(this.age - b.start));
+        for (const b of bolts) {
+          const fl = boltFlicker(this.age - b.start);
+          if (Number.isFinite(fl) && fl > lightningGlow) lightningGlow = fl;
+        }
 
         if (lightningGlow > 0.02) {
           ctx.fillStyle = `rgba(195, 222, 255, ${lightningGlow * 0.14 * env})`;
@@ -1385,7 +1388,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         // Branching procedural lightning bolts (rendered behind front cloud bank)
         for (const item of bolts) {
           const fl = boltFlicker(this.age - item.start);
-          if (fl <= 0.02) continue;
+          if (!Number.isFinite(fl) || fl <= 0.02) continue;
           const b = item.bolt;
 
           ctx.save();
@@ -1467,7 +1470,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         ctx.globalCompositeOperation = "lighter";
         for (const sf of sheetFlashes) {
           const fl = boltFlicker((this.age - sf.start) * (0.34 / sf.dur));
-          if (fl <= 0.02) continue;
+          if (!Number.isFinite(fl) || fl <= 0.02) continue;
           const sg = ctx.createRadialGradient(sf.x, sf.y, 0, sf.x, sf.y, sf.r);
           sg.addColorStop(0.0, `rgba(224, 242, 254, ${0.85 * fl * env})`);
           sg.addColorStop(0.40, `rgba(129, 140, 248, ${0.42 * fl * env})`);
@@ -2165,6 +2168,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
       disconnect();
     } else {
       retryDelayMs = 500;
+      resize();
       connect();
       startLoop();
     }

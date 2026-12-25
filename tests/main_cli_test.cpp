@@ -764,10 +764,9 @@ void test_runtime_seams_and_capture_loss() {
 }
 
 void test_stall_retry_state_settlement() {
-    // Mirrors LiveSessionPipeline::handle_grab_failure() retry settlement thresholds (R04-01):
-    // settle stale emotion/reaction/framing state whenever a Retry grab failure crosses either
-    // the stall duration threshold (>= 350ms) or CaptureHealth::kLogErrorThreshold (4).
-    constexpr int64_t kGrabStallSettleMs = 350;
+    // Mirrors LiveSessionPipeline::handle_grab_failure() branching directly on CaptureHealth's
+    // consolidated GrabFailureDecision::should_settle policy (R04-02).
+    static_assert(ofe::CaptureHealth::kGrabStallSettleMs == 350);
 
     struct StallFixture {
         ofe::CaptureHealth health{};
@@ -818,11 +817,15 @@ void test_stall_retry_state_settlement() {
             last_framing.seq = framing_seq;
         }
 
-        ofe::CaptureLossSettleResult on_grab_failure(int64_t now_ms, int64_t elapsed_ms) {
-            const auto dec = health.classify_grab_failure(now_ms, elapsed_ms, false);
-            CHECK(dec.action == ofe::GrabFailureAction::Retry);
-            if (elapsed_ms >= kGrabStallSettleMs ||
-                health.consecutive_errors() >= ofe::CaptureHealth::kLogErrorThreshold) {
+        struct FailureStep {
+            ofe::GrabFailureDecision decision{};
+            ofe::CaptureLossSettleResult settle{};
+        };
+
+        FailureStep on_grab_failure(int64_t now_ms, int64_t elapsed_ms, bool disconnected = false) {
+            const auto dec = health.classify_grab_failure(now_ms, elapsed_ms, disconnected);
+            FailureStep step{dec, {}};
+            if (dec.should_settle) {
                 ofe::CaptureLossContext<FakeEmotionTrigger, FakeCalibrator,
                                         FakeReactionTrigger, FakeControlPublisher>
                     ctx{
@@ -840,24 +843,28 @@ void test_stall_retry_state_settlement() {
                         .framing_settled = framing_settled,
                         .publisher = pub,
                     };
-                return ofe::settle_capture_loss_state(ctx, now_ms);
+                step.settle = ofe::settle_capture_loss_state(ctx, now_ms);
             }
-            return {};
+            return step;
         }
     };
 
-    // Case A: Crossing the stall duration threshold (>= 350ms) settles stale states on the very first retry
+    // Case A: Crossing the stall duration threshold (>= 350ms) settles stale states via decision.should_settle
     {
         StallFixture fx;
-        // Sub-threshold failure (349ms, error #1 < 4) does NOT settle yet
-        const auto r_sub = fx.on_grab_failure(1500, 349);
-        CHECK(!r_sub.published_emotion && !r_sub.published_reaction && !r_sub.published_framing);
+        // Sub-threshold failure (349ms, error #1 < 4) -> should_settle == false
+        const auto s_sub = fx.on_grab_failure(1500, 349);
+        CHECK(s_sub.decision.action == ofe::GrabFailureAction::Retry);
+        CHECK(!s_sub.decision.should_settle);
+        CHECK(!s_sub.settle.published_emotion && !s_sub.settle.published_reaction && !s_sub.settle.published_framing);
         CHECK(fx.last_framing.tracking && fx.last_framing.motion_energy > 0.5f);
         CHECK(fx.emo_state.face_box.valid && fx.emo_state.visible);
 
-        // Stall-duration failure (350ms, error #2 < 4) crosses stall threshold and settles immediately
-        const auto r_stall = fx.on_grab_failure(1850, 350);
-        CHECK(r_stall.published_emotion && !r_stall.published_reaction && r_stall.published_framing);
+        // Stall-duration failure (350ms, error #2 < 4) -> should_settle == true, settles immediately
+        const auto s_stall = fx.on_grab_failure(1850, 350);
+        CHECK(s_stall.decision.action == ofe::GrabFailureAction::Retry);
+        CHECK(s_stall.decision.should_settle);
+        CHECK(s_stall.settle.published_emotion && !s_stall.settle.published_reaction && s_stall.settle.published_framing);
         CHECK(fx.emo_state.visible && !fx.emo_state.face_box.valid && !fx.emo_state.framed_box.valid);
         CHECK(!fx.last_framing.tracking && !fx.last_framing.holding);
         CHECK(fx.last_framing.motion_vx == 0.0f && fx.last_framing.motion_vy == 0.0f &&
@@ -867,37 +874,45 @@ void test_stall_retry_state_settlement() {
         CHECK(fx.motion.update(fx.bright.data(), 64, 36, 1883).energy == 0.0f);
 
         // Subsequent stall retries past emotion hold (2000) and reaction expiry (4500) settle both cleanly
-        const auto r_emo_exp = fx.on_grab_failure(2200, 350);
-        CHECK(r_emo_exp.published_emotion && !r_emo_exp.published_reaction && !r_emo_exp.published_framing);
+        const auto s_emo_exp = fx.on_grab_failure(2200, 350);
+        CHECK(s_emo_exp.decision.action == ofe::GrabFailureAction::Retry && s_emo_exp.decision.should_settle);
+        CHECK(s_emo_exp.settle.published_emotion && !s_emo_exp.settle.published_reaction &&
+              !s_emo_exp.settle.published_framing);
         CHECK(!fx.emo_state.visible && fx.emo_state.emotion_index == ofe::kNeutralEmotionIndex);
 
-        const auto r_react_exp = fx.on_grab_failure(4600, 500);
-        CHECK(!r_react_exp.published_emotion && r_react_exp.published_reaction && !r_react_exp.published_framing);
+        const auto s_react_exp = fx.on_grab_failure(4600, 500);
+        CHECK(s_react_exp.decision.action == ofe::GrabFailureAction::Retry && s_react_exp.decision.should_settle);
+        CHECK(!s_react_exp.settle.published_emotion && s_react_exp.settle.published_reaction &&
+              !s_react_exp.settle.published_framing);
         CHECK(!fx.pub.published_reactions.back().active);
     }
 
-    // Case B: Crossing the consecutive-error threshold (4) with short failures (< 350ms) settles stale states
+    // Case B: Crossing consecutive-error threshold (4) with short failures (< 350ms) sets should_settle
     {
         StallFixture fx;
-        // Errors 1..3 with short elapsed_ms (< 350ms) do NOT settle
+        // Errors 1..3 with short elapsed_ms (< 350ms) -> should_settle == false
         for (int i = 1; i <= 3; ++i) {
-            const auto r = fx.on_grab_failure(1500 + i * 50, 20);
-            CHECK(!r.published_emotion && !r.published_reaction && !r.published_framing);
+            const auto s = fx.on_grab_failure(1500 + i * 50, 20);
+            CHECK(s.decision.action == ofe::GrabFailureAction::Retry);
+            CHECK(!s.decision.should_settle);
+            CHECK(!s.settle.published_emotion && !s.settle.published_reaction && !s.settle.published_framing);
             CHECK(fx.health.consecutive_errors() == i);
         }
         CHECK(fx.last_framing.tracking && fx.emo_state.face_box.valid);
 
-        // Error #4 (consecutive_errors == kLogErrorThreshold) with short elapsed_ms (20ms < 350ms) settles!
-        const auto r4 = fx.on_grab_failure(2100, 20); // also past emotion hold_until_ms (2000)
+        // Error #4 (consecutive_errors == kLogErrorThreshold) with short elapsed_ms (20ms < 350ms) -> should_settle == true
+        const auto s4 = fx.on_grab_failure(2100, 20); // also past emotion hold_until_ms (2000)
         CHECK(fx.health.consecutive_errors() == ofe::CaptureHealth::kLogErrorThreshold);
-        CHECK(r4.published_emotion && !r4.published_reaction && r4.published_framing);
+        CHECK(s4.decision.action == ofe::GrabFailureAction::Retry && s4.decision.should_settle);
+        CHECK(s4.settle.published_emotion && !s4.settle.published_reaction && s4.settle.published_framing);
         CHECK(!fx.emo_state.visible && fx.emo_state.emotion_index == ofe::kNeutralEmotionIndex);
         CHECK(!fx.last_framing.tracking && fx.last_framing.motion_energy == 0.0f);
         CHECK(fx.last_framing.seq == 21);
 
         // Error #5 past reaction active_until (4500) expires stale reaction while still in Retry
-        const auto r5 = fx.on_grab_failure(4550, 20);
-        CHECK(!r5.published_emotion && r5.published_reaction && !r5.published_framing);
+        const auto s5 = fx.on_grab_failure(4550, 20);
+        CHECK(s5.decision.action == ofe::GrabFailureAction::Retry && s5.decision.should_settle);
+        CHECK(!s5.settle.published_emotion && s5.settle.published_reaction && !s5.settle.published_framing);
         CHECK(!fx.pub.published_reactions.back().active);
 
         // After recovery (record_success + new frame), a later stall settles again with monotonic seq
@@ -905,9 +920,19 @@ void test_stall_retry_state_settlement() {
         fx.framing_settled = false;
         fx.last_framing.tracking = true;
         fx.last_framing.motion_energy = 0.6f;
-        const auto r_rec = fx.on_grab_failure(5000, 400);
-        CHECK(r_rec.published_framing && !fx.last_framing.tracking && fx.last_framing.motion_energy == 0.0f);
+        const auto s_rec = fx.on_grab_failure(5000, 400);
+        CHECK(s_rec.decision.action == ofe::GrabFailureAction::Retry && s_rec.decision.should_settle);
+        CHECK(s_rec.settle.published_framing && !fx.last_framing.tracking && fx.last_framing.motion_energy == 0.0f);
         CHECK(fx.last_framing.seq == 22);
+    }
+
+    // Case C: Immediate disconnect (Reopen) sets should_settle == true even at 0ms elapsed
+    {
+        StallFixture fx;
+        const auto s_disc = fx.on_grab_failure(1500, 0, true);
+        CHECK(s_disc.decision.action == ofe::GrabFailureAction::Reopen && s_disc.decision.should_settle);
+        CHECK(s_disc.settle.published_emotion && s_disc.settle.published_framing);
+        CHECK(!fx.last_framing.tracking && fx.last_framing.motion_energy == 0.0f);
     }
 }
 

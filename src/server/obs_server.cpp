@@ -11,7 +11,6 @@
 #include <cerrno>
 #include <chrono>
 #include <exception>
-#include <limits>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -20,6 +19,7 @@
 #include <sys/uio.h>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 
 namespace ofe {
 
@@ -28,18 +28,6 @@ namespace {
 constexpr size_t kMaxHttpHeaderBytes = 8192;
 constexpr size_t kHttpWorkerCount = 8;
 constexpr size_t kMaxPendingHttpClients = 32;
-constexpr std::string_view kCorpSameSite = "Cross-Origin-Resource-Policy: same-site\r\n";
-constexpr std::string_view kPageSecurityHeaders =
-    "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
-    "frame-ancestors 'self'\r\n"
-    "X-Frame-Options: SAMEORIGIN\r\n"
-    "Referrer-Policy: no-referrer\r\n";
-constexpr std::string_view kSvgSecurityHeaders =
-    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
-    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'\r\n"
-    "X-Frame-Options: SAMEORIGIN\r\n"
-    "Referrer-Policy: no-referrer\r\n";
 
 bool is_ipv4_loopback(in_addr addr) {
     return (ntohl(addr.s_addr) & 0xFF000000u) == 0x7F000000u;
@@ -65,14 +53,6 @@ bool probe_ipv4_bindable(in_addr addr, const ServerConfig& cfg, std::string& err
     return true;
 }
 
-void append_cors_origin_header(std::string& hdr, std::string_view origin) {
-    if (is_loopback_origin(origin)) {
-        hdr += "Access-Control-Allow-Origin: ";
-        hdr.append(origin.data(), origin.size());
-        hdr += "\r\n";
-    }
-}
-
 bool is_head_request_prefix(std::string_view raw) {
     return raw.starts_with("HEAD ");
 }
@@ -85,7 +65,8 @@ ObsServer::~ObsServer() {
     stop();
 }
 
-bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
+bool ObsServer::open_listen_socket(const ServerConfig& cfg, ScopedFd& out_sock, std::string& err) {
+    out_sock.reset();
     if (cfg.port < 1 || cfg.port > 65535) {
         err = "Invalid port (expected 1..65535): " + std::to_string(cfg.port);
         return false;
@@ -144,6 +125,16 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
 
     if (!overlapping_running_endpoint) {
         stop();
+    }
+
+    out_sock = std::move(listen_sock);
+    return true;
+}
+
+bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
+    ScopedFd listen_sock;
+    if (!open_listen_socket(cfg, listen_sock, err)) {
+        return false;
     }
 
     cfg_ = cfg;
@@ -276,18 +267,26 @@ void ObsServer::publish_video(std::vector<uint8_t> jpeg) {
 }
 
 void ObsServer::publish_emotion(const EmotionState& state) {
+    if (!running_.load(std::memory_order_acquire) || !cfg_.emotion_enabled) {
+        return;
+    }
     emotion_sse_.publish(emotion_state_to_json(state));
-    if (running_.load(std::memory_order_acquire) &&
-        cfg_.emotion_enabled && !cfg_.out_svg_path.empty()) {
+    if (!cfg_.out_svg_path.empty()) {
         svg_writer_.write(state);
     }
 }
 
 void ObsServer::publish_framing(const FramingState& state) {
+    if (!running_.load(std::memory_order_acquire)) {
+        return;
+    }
     framing_sse_.publish(framing_state_to_json(state));
 }
 
 void ObsServer::publish_reaction(const ReactionState& state) {
+    if (!running_.load(std::memory_order_acquire) || !cfg_.reactions_enabled) {
+        return;
+    }
     reaction_sse_.publish(reaction_state_to_json(state));
 }
 
@@ -439,44 +438,14 @@ ObsServer::HttpReadStatus ObsServer::read_http_request(int client_fd, std::strin
 
     char chunk[1024];
     while (running_.load(std::memory_order_acquire)) {
-        const auto now = std::chrono::steady_clock::now();
         const auto active_deadline = out.empty() ? first_byte_deadline : total_deadline;
-        if (now >= active_deadline) {
-            return HttpReadStatus::ClosedOrTimeout;
-        }
-        using MsRep = std::chrono::milliseconds::rep;
-        const MsRep raw_rem_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(active_deadline - now).count();
-        const int rem_ms = static_cast<int>(
-            std::clamp<MsRep>(raw_rem_ms, 1, static_cast<MsRep>(std::numeric_limits<int>::max())));
-        const int wait_ms = (wake_fd_ >= 0) ? rem_ms : std::min(rem_ms, 100);
-
-        pollfd pfds[2]{};
-        pfds[0].fd = client_fd;
-        pfds[0].events = POLLIN;
-        nfds_t nfds = 1;
-        if (wake_fd_ >= 0) {
-            pfds[1].fd = wake_fd_;
-            pfds[1].events = POLLIN;
-            nfds = 2;
-        }
-
-        const int pr = ::poll(pfds, nfds, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return HttpReadStatus::ClosedOrTimeout;
-        }
-        if (pr == 0) {
+        const SendContext read_ctx{wake_fd_, running_, active_deadline};
+        const PollWaitStatus wait_status = wait_fd_until(client_fd, POLLIN, read_ctx);
+        if (wait_status == PollWaitStatus::Retry) {
             continue;
         }
-        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+        if (wait_status != PollWaitStatus::Ready) {
             return HttpReadStatus::ClosedOrTimeout;
-        }
-        if (pfds[0].revents & (POLLERR | POLLNVAL)) {
-            return HttpReadStatus::ClosedOrTimeout;
-        }
-        if (!(pfds[0].revents & (POLLIN | POLLHUP))) {
-            continue;
         }
 
         const size_t space = kMaxHttpHeaderBytes - out.size();
@@ -516,10 +485,10 @@ void ObsServer::send_http_response(int fd, const HttpResponseSpec& resp) const {
     hdr += resp.content_type;
     hdr += "\r\nContent-Length: ";
     hdr += std::to_string(resp.body.size());
-    hdr += "\r\nCache-Control: no-store, no-cache\r\n"
-           "X-Content-Type-Options: nosniff\r\n"
-           "Vary: Origin\r\n";
-    append_cors_origin_header(hdr, resp.origin);
+    hdr += "\r\nCache-Control: no-store, no-cache\r\n";
+    hdr += kNoSniffHeader;
+    hdr += kVaryOriginHeader;
+    append_loopback_cors_header(hdr, resp.origin);
     if (!resp.extra_headers.empty()) {
         hdr.append(resp.extra_headers.data(), resp.extra_headers.size());
     }
@@ -542,10 +511,10 @@ void ObsServer::send_options_response(int fd, std::string_view origin) const {
     hdr += "HTTP/1.1 204 No Content\r\n"
            "Allow: GET, POST, OPTIONS\r\n"
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-           "Cache-Control: no-store, no-cache\r\n"
-           "X-Content-Type-Options: nosniff\r\n"
-           "Vary: Origin\r\n";
-    append_cors_origin_header(hdr, origin);
+           "Cache-Control: no-store, no-cache\r\n";
+    hdr += kNoSniffHeader;
+    hdr += kVaryOriginHeader;
+    append_loopback_cors_header(hdr, origin);
     hdr += "Connection: close\r\n\r\n";
     if (send_all_cancellable(fd, hdr, wake_fd_, running_)) {
         graceful_close_http_socket(fd, running_);
@@ -763,6 +732,12 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
     if (target == "/api/emotion/events" || target == "/events") {
         return handle_sse_route(fd, req, emotion_sse_);
     }
+
+    return handle_control_api_route(fd, req);
+}
+
+ObsServer::RouteOutcome ObsServer::handle_control_api_route(int fd, const HttpRequestContext& req) {
+    const std::string_view target = req.line.target;
 
     auto guard_post_feature = [&](bool feature_enabled, std::string_view disabled_body) -> bool {
         if (!req.is_post) {

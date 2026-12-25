@@ -2,6 +2,29 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+usage() {
+    cat <<'EOF'
+Usage: scripts/package.sh [-h|--help]
+
+Build, test, audit, and package self-contained Linux release artifacts.
+
+Environment variables:
+  TARGET_ARCH       Target architecture: amd64 or arm64 (default: host arch)
+  SMARTCAM_VERSION  Release version string (default: project VERSION from CMakeLists.txt)
+  BUILD_DIR         CMake build directory (default: <repo>/build)
+  DIST_DIR          Output directory for release artifacts (default: <repo>/dist)
+EOF
+}
+
+if (( $# == 1 )) && [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    usage
+    exit 0
+elif (( $# > 0 )); then
+    printf 'ERROR: Unrecognized argument(s): %s\n\n' "$*" >&2
+    usage >&2
+    exit 2
+fi
+
 CALLER_PWD="${PWD}"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR-${ROOT_DIR}/build}"
@@ -114,7 +137,7 @@ cmake -S . -B "${BUILD_DIR}" -G Ninja \
 
 JOBS="$(nproc)"
 cmake --build "${BUILD_DIR}" -j"${JOBS}"
-ctest --test-dir "${BUILD_DIR}" --output-on-failure
+ctest --test-dir "${BUILD_DIR}" --output-on-failure --no-tests=error
 
 mkdir -p -- "${DIST_DIR}"
 rm -rf -- "${STANDALONE_BIN}" "${ARCHIVE}" "${CHECKSUMS_FILE}"
@@ -307,6 +330,10 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     DU_OUT="$(du -sk -- "${DEB_PKG_ROOT}/usr")"
     INSTALLED_KB="$(awk '{ print $1 }' <<< "${DU_OUT}")"
     READELF_VERINFO="$(LC_ALL=C readelf --version-info -- "${STANDALONE_BIN}")"
+    if [[ "${READELF_VERINFO}" == *GLIBC_PRIVATE* ]]; then
+        echo "ERROR: Binary ${STANDALONE_BIN} references unsupported GLIBC_PRIVATE symbol version(s)" >&2
+        exit 1
+    fi
     GLIBC_VERSIONS="$(awk '
         {
             line = $0
@@ -316,6 +343,10 @@ if command -v dpkg-deb >/dev/null 2>&1; then
             }
         }
     ' <<< "${READELF_VERINFO}")"
+    if [[ -z "${GLIBC_VERSIONS}" ]]; then
+        echo "ERROR: Failed to parse any GLIBC symbol versions from ${STANDALONE_BIN}" >&2
+        exit 1
+    fi
     MIN_GLIBC="$(printf '2.35\n%s\n' "${GLIBC_VERSIONS}" | awk '/^[0-9]+(\.[0-9]+)+$/' | sort -V | tail -n 1)"
     # Debian treats '-' as a revision separator (0.2.0-rc1 > 0.2.0);
     # '~' sorts strictly before the final release (0.2.0~rc1 < 0.2.0).

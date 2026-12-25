@@ -218,10 +218,10 @@ log "Installed to ${TARGET_PREFIX}/${BIN_NAME}"
 "${TARGET_PREFIX}/${BIN_NAME}" --version || true
 
 case ":${PATH:-}:" in
-  *":${TARGET_DIR}:"*|*":${TARGET_DIR}/:"*) ;;
+  *":${TARGET_DIR}:"*|*":${TARGET_DIR}/:"*|*":${RESOLVED_TARGET_DIR}:"*|*":${RESOLVED_TARGET_DIR}/:"*) ;;
   *)
-    printf '\nNote: %s is not in your PATH. Add it with:\n' "${TARGET_DIR}"
-    printf '  export PATH="%s:\044PATH"\n' "${TARGET_DIR}"
+    printf '\nNote: %s is not in your PATH. Add it with:\n' "${RESOLVED_TARGET_DIR}"
+    printf '  export PATH="%s:\044PATH"\n' "${RESOLVED_TARGET_DIR}"
     ;;
 esac
 

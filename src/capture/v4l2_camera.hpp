@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+struct v4l2_buffer;
+
 namespace ofe {
 
 struct VideoDeviceInfo {
@@ -73,6 +75,8 @@ private:
     bool map_capture_buffers(std::string& err);
     bool decode_mjpeg(const uint8_t* src, size_t len, FrameRGB& out, std::string& err);
     bool decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) const;
+    bool wait_for_frame(int timeout_ms, std::string& err);
+    bool drain_latest_buffer(v4l2_buffer& out_latest, std::string& err);
     bool requeue_buffer(uint32_t index, int* out_errno = nullptr);
 
     int fd_ = -1;

@@ -481,8 +481,15 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
 }
 
 ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms) {
+    if (std::string_view(reaction_id_str(kind)) == "none") {
+        kind = ReactionKind::None;
+    }
+    if (!has_last_ms_ || now_ms > last_ms_) {
+        has_last_ms_ = true;
+        last_ms_ = now_ms;
+    }
     state_.enabled = true;
-    state_.timestamp_ms = now_ms;
+    state_.timestamp_ms = last_ms_;
     ++state_.seq;
     pending_ = ReactionKind::None;
     state_.candidate_id = "none";

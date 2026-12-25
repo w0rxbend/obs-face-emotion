@@ -22,6 +22,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -444,7 +445,7 @@ void print_live_status(const ofe::AppConfig& cfg, const LiveStatus& st) {
         std::printf(" | cam=%d zoom=%.2fx", st.video_clients, st.zoom);
     }
     if (st.reactions_active && st.reaction_state) {
-        std::printf(" | h=%d %s", st.reaction_state->hands_detected,
+        std::printf(" | h=%d %-11s", st.reaction_state->hands_detected,
                     st.reaction_state->active ? st.reaction_state->reaction_id.c_str()
                                               : st.reaction_state->candidate_id.c_str());
     }
@@ -692,7 +693,26 @@ public:
     }
 
     int run() {
-        start_initial_calibration();
+        struct EmotionShutdownGuard {
+            LiveSessionPipeline* pipeline;
+            explicit EmotionShutdownGuard(LiveSessionPipeline* p) : pipeline(p) {}
+            ~EmotionShutdownGuard() {
+                if (!pipeline) {
+                    return;
+                }
+                try {
+                    pipeline->reset_emotion_on_shutdown();
+                } catch (...) {
+                }
+            }
+            EmotionShutdownGuard(const EmotionShutdownGuard&) = delete;
+            EmotionShutdownGuard& operator=(const EmotionShutdownGuard&) = delete;
+        };
+        EmotionShutdownGuard emotion_shutdown_guard{this};
+
+        if (!stop_requested()) {
+            start_initial_calibration();
+        }
 
         ofe::FrameRGB frame;
         std::string grab_err;
@@ -734,6 +754,9 @@ public:
                 break;
             }
             const double hand_ms = process_reactions_frame(frame, now_ms);
+            if (stop_requested()) {
+                break;
+            }
 
             update_telemetry_and_print(FrameTimings{det.elapsed_ms, emo_ms, hand_ms},
                                        framing.state.zoom, now_ms);
@@ -742,7 +765,6 @@ public:
                 break;
             }
         }
-        reset_emotion_on_shutdown();
         return exit_code_;
     }
 
@@ -872,7 +894,6 @@ private:
             return CaptureAction::Stopped;
         }
 
-        constexpr int64_t kGrabStallSettleMs = 350;
         const int64_t now_ms = steady_now_ms();
         const ofe::GrabFailureDecision decision = capture_health_.classify_grab_failure(
             now_ms, failure.elapsed_ms, camera_.disconnected());
@@ -882,8 +903,7 @@ private:
         if (decision.action == ofe::GrabFailureAction::Reopen) {
             return attempt_camera_reopen();
         }
-        if (failure.elapsed_ms >= kGrabStallSettleMs ||
-            capture_health_.consecutive_errors() >= ofe::CaptureHealth::kLogErrorThreshold) {
+        if (decision.should_settle) {
             settle_capture_loss(now_ms);
         }
         if (decision.backoff_ms > 0 && !sleep_interruptible_ms(decision.backoff_ms)) {
@@ -1017,6 +1037,9 @@ private:
             }
             const auto t_emo1 = std::chrono::steady_clock::now();
             emo_ms = std::chrono::duration<double, std::milli>(t_emo1 - t_emo0).count();
+            if (stop_requested()) {
+                return emo_ms;
+            }
 
             if (calibrator_.is_calibrating()) {
                 const bool finished = calibrator_.feed_sample(pred, fctx.now_ms);
@@ -1075,9 +1098,13 @@ private:
                 frame.data.data(), frame.width, frame.height, cfg_.hand_conf, 2);
         }
         const auto th1 = std::chrono::steady_clock::now();
+        const double hand_ms = std::chrono::duration<double, std::milli>(th1 - th0).count();
+        if (stop_requested()) {
+            return hand_ms;
+        }
         reaction_trigger_.update(hands, frame.width, frame.height, now_ms);
         server_.publish_reaction(reaction_trigger_.state());
-        return std::chrono::duration<double, std::milli>(th1 - th0).count();
+        return hand_ms;
     }
 
     void update_telemetry_and_print(const FrameTimings& timings, float zoom, int64_t now_ms) {
@@ -1238,78 +1265,83 @@ int run_live_session(const ofe::AppConfig& cfg,
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* const argv0 = (argc > 0 && argv != nullptr) ? argv[0] : nullptr;
+    try {
+        const char* const argv0 = (argc > 0 && argv != nullptr) ? argv[0] : nullptr;
 
-    ofe::AppConfig cfg;
-    std::string err;
-    if (!ofe::parse_cli_args(argc, argv, cfg, err)) {
-        std::cerr << "Error: " << err << "\n";
-        return 2;
-    }
+        ofe::AppConfig cfg;
+        std::string err;
+        if (!ofe::parse_cli_args(argc, argv, cfg, err)) {
+            std::cerr << "Error: " << err << "\n";
+            return 2;
+        }
 
-    if (cfg.show_help) {
-        ofe::print_cli_help(argv0);
-        return 0;
-    }
-    if (cfg.show_version) {
+        if (cfg.show_help) {
+            ofe::print_cli_help(argv0);
+            return 0;
+        }
+        if (cfg.show_version) {
 #ifndef SMARTCAM_VERSION
 #define SMARTCAM_VERSION "0.2.0"
 #endif
-        std::cout << "obs-smartcam " << SMARTCAM_VERSION;
-        const size_t n_emb = ofe::embedded_model_count();
-        if (n_emb > 0) {
-            std::cout << " (self-contained, " << n_emb << " embedded models)";
-        }
-        std::cout << "\n";
-        return 0;
-    }
-    if (cfg.list_devices) {
-        ofe::print_devices(ofe::list_video_devices());
-        return 0;
-    }
-
-    install_signal_handlers();
-
-    // Validate input (--image or live camera device) before loading neural network models.
-    ofe::FrameRGB image_frame;
-    std::string device_path;
-    if (!cfg.image_path.empty()) {
-        if (!ofe::load_jpeg_file(cfg.image_path, image_frame, err)) {
-            if (stop_requested()) {
-                return 0;
+            std::cout << "obs-smartcam " << SMARTCAM_VERSION;
+            const size_t n_emb = ofe::embedded_model_count();
+            if (n_emb > 0) {
+                std::cout << " (self-contained, " << n_emb << " embedded models)";
             }
-            std::cerr << "Error: " << err << "\n";
-            return 1;
+            std::cout << "\n";
+            return 0;
         }
-    } else {
-        if (!select_live_device(cfg, device_path, err)) {
-            if (stop_requested()) {
-                return 0;
-            }
-            std::cerr << "Error: " << err << "\n";
-            return 1;
+        if (cfg.list_devices) {
+            ofe::print_devices(ofe::list_video_devices());
+            return 0;
         }
-    }
-    if (stop_requested()) {
-        return 0;
-    }
 
-    LoadedModels models;
-    if (!load_models(cfg, argv0, models, err)) {
+        install_signal_handlers();
+
+        // Validate input (--image or live camera device) before loading neural network models.
+        ofe::FrameRGB image_frame;
+        std::string device_path;
+        if (!cfg.image_path.empty()) {
+            if (!ofe::load_jpeg_file(cfg.image_path, image_frame, err)) {
+                if (stop_requested()) {
+                    return 0;
+                }
+                std::cerr << "Error: " << err << "\n";
+                return 1;
+            }
+        } else {
+            if (!select_live_device(cfg, device_path, err)) {
+                if (stop_requested()) {
+                    return 0;
+                }
+                std::cerr << "Error: " << err << "\n";
+                return 1;
+            }
+        }
         if (stop_requested()) {
             return 0;
         }
-        std::cerr << "Error: " << err << "\n";
+
+        LoadedModels models;
+        if (!load_models(cfg, argv0, models, err)) {
+            if (stop_requested()) {
+                return 0;
+            }
+            std::cerr << "Error: " << err << "\n";
+            return 1;
+        }
+        if (stop_requested()) {
+            return 0;
+        }
+        print_loaded_models(models);
+
+        if (!cfg.image_path.empty()) {
+            return run_single_image(cfg, image_frame, models);
+        }
+
+        return run_live_session(cfg, device_path, models);
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
         return 1;
     }
-    if (stop_requested()) {
-        return 0;
-    }
-    print_loaded_models(models);
-
-    if (!cfg.image_path.empty()) {
-        return run_single_image(cfg, image_frame, models);
-    }
-
-    return run_live_session(cfg, device_path, models);
 }

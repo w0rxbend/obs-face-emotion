@@ -915,11 +915,11 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
   }
 
   function boltFlicker(dtFromStart) {
-    if (dtFromStart < 0 || dtFromStart > 0.34) return 0;
+    if (!Number.isFinite(dtFromStart) || dtFromStart < 0 || dtFromStart >= 0.34) return 0;
     if (dtFromStart < 0.045) return smoothstep(0, 0.02, dtFromStart);
     if (dtFromStart < 0.095) return lerp(1.0, 0.22, (dtFromStart - 0.045) / 0.05);
     if (dtFromStart < 0.145) return lerp(0.22, 0.96, (dtFromStart - 0.095) / 0.05);
-    return Math.pow(1 - (dtFromStart - 0.145) / 0.195, 2.2) * 0.96;
+    return Math.pow(Math.max(0, 1 - (dtFromStart - 0.145) / 0.195), 2.2) * 0.96;
   }
 
   function spawnRain() {
@@ -971,7 +971,10 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
         if (env <= 0.005) return;
 
         let lightningGlow = 0;
-        for (const b of bolts) lightningGlow = Math.max(lightningGlow, boltFlicker(this.age - b.start));
+        for (const b of bolts) {
+          const fl = boltFlicker(this.age - b.start);
+          if (Number.isFinite(fl) && fl > lightningGlow) lightningGlow = fl;
+        }
         if (lightningGlow > 0.02) {
           ctx.fillStyle = `rgba(195, 222, 255, ${lightningGlow * 0.14 * env})`;
           ctx.fillRect(0, 0, W, H);
@@ -1020,7 +1023,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
 
         for (const item of bolts) {
           const fl = boltFlicker(this.age - item.start);
-          if (fl <= 0.02) continue;
+          if (!Number.isFinite(fl) || fl <= 0.02) continue;
           const b = item.bolt;
           ctx.save();
           ctx.globalCompositeOperation = "lighter";
@@ -1068,7 +1071,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
         ctx.globalCompositeOperation = "lighter";
         for (const sf of sheetFlashes) {
           const fl = boltFlicker((this.age - sf.start) * (0.34 / sf.dur));
-          if (fl <= 0.02) continue;
+          if (!Number.isFinite(fl) || fl <= 0.02) continue;
           const sg = ctx.createRadialGradient(sf.x, sf.y, 0, sf.x, sf.y, sf.r);
           sg.addColorStop(0.0, `rgba(224, 242, 254, ${0.85 * fl * env})`);
           sg.addColorStop(0.40, `rgba(129, 140, 248, ${0.42 * fl * env})`);
@@ -1088,17 +1091,18 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
   function spawnLasers() {
     const palette = ["#00f5d4", "#ff00d4", "#9d4edd", "#ffd60a", "#38bdf8", "#ff2a85"];
     const emitters = [
-      { ox: 0, oy: 0, baseAngles: [0.36, 0.56, 0.78, 1.00], dir: 1, color: "#00f5d4" },
-      { ox: W, oy: 0, baseAngles: [Math.PI - 0.36, Math.PI - 0.56, Math.PI - 0.78, Math.PI - 1.00], dir: -1, color: "#ff00d4" },
-      { ox: 0, oy: H * 0.44, baseAngles: [-0.30, -0.06, 0.18, 0.42], dir: 1, color: "#9d4edd" },
-      { ox: W, oy: H * 0.44, baseAngles: [Math.PI + 0.30, Math.PI + 0.06, Math.PI - 0.18, Math.PI - 0.42], dir: -1, color: "#ffd60a" }
+      { nx: 0, ny: 0, baseAngles: [0.36, 0.56, 0.78, 1.00], dir: 1, color: "#00f5d4" },
+      { nx: 1, ny: 0, baseAngles: [Math.PI - 0.36, Math.PI - 0.56, Math.PI - 0.78, Math.PI - 1.00], dir: -1, color: "#ff00d4" },
+      { nx: 0, ny: 0.44, baseAngles: [-0.30, -0.06, 0.18, 0.42], dir: 1, color: "#9d4edd" },
+      { nx: 1, ny: 0.44, baseAngles: [Math.PI + 0.30, Math.PI + 0.06, Math.PI - 0.18, Math.PI - 0.42], dir: -1, color: "#ffd60a" }
     ];
     const beams = [];
     emitters.forEach((em, eIdx) => {
       em.baseAngles.forEach((ba, bIdx) => {
         const col = palette[(eIdx * 2 + bIdx) % palette.length];
         beams.push({
-          ox: em.ox, oy: em.oy, baseAngle: ba,
+          nx: em.nx, ny: em.ny,
+          ox: em.nx * W, oy: em.ny * H, baseAngle: ba,
           sweepAmp: 0.24 + (bIdx % 2) * 0.14,
           sweepFreq: 1.85 + (eIdx % 2) * 0.35,
           harmAmp: 0.07, harmFreq: 3.7,
@@ -1131,6 +1135,8 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
         ctx.globalCompositeOperation = "lighter";
 
         for (const b of beams) {
+          b.ox = b.nx * W;
+          b.oy = b.ny * H;
           const ang = b.baseAngle + b.dir * (Math.sin(this.age * b.sweepFreq + b.phase) * b.sweepAmp + Math.sin(this.age * b.harmFreq + b.phase * 1.7) * b.harmAmp);
           const dx = Math.cos(ang), dy = Math.sin(ang);
           b.dx = dx; b.dy = dy;
@@ -1183,8 +1189,8 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
         for (let i = 0; i < emitters.length; i++) {
           const em = emitters[i];
           const flarePulse = (0.82 + 0.18 * Math.sin(this.age * 14 + i * 1.5)) * env;
-          const fx = em.ox === 0 ? 4 : W - 4;
-          const fy = em.oy === 0 ? 4 : em.oy;
+          const fx = em.nx === 0 ? 4 : em.nx * W - 4;
+          const fy = em.ny === 0 ? 4 : em.ny * H;
           drawGlow(ctx, em.color, fx, fy, 78 * flarePulse, 0.85 * flarePulse);
           drawStarGlint(ctx, fx, fy, 54 * flarePulse, 0.95 * flarePulse, this.age * 0.7 + i);
         }

@@ -1213,6 +1213,91 @@ int main() {
         }
     }
 
+    // 19. Active-emotion hysteresis stickiness against a higher competing sub-threshold emotion (R10-04)
+    {
+        // (a) Pure hysteresis stickiness (hold_ms == 0): active emotion in [release_thres, threshold)
+        //     stays sticky even while a competing enabled emotion has higher prob < threshold
+        {
+            TriggerConfig sticky_cfg;
+            sticky_cfg.threshold = 0.70f;
+            sticky_cfg.hysteresis = 0.10f; // release_thres = 0.60
+            sticky_cfg.smooth_alpha = 0.0f;
+            sticky_cfg.hold_ms = 0;
+            EmotionTrigger t(sticky_cfg);
+
+            auto s0 = t.update(happy, box, 1000);
+            CHECK(s0.visible && s0.emotion_index == 4 && s0.emotion == "Happiness");
+
+            // Active Happiness = 0.62 in [0.60, 0.70), competing Surprise = 0.68 > 0.62 but < 0.70
+            EmotionPrediction comp{};
+            comp.probs[4] = 0.62f;
+            comp.probs[7] = 0.68f;
+            auto s1 = t.update(comp, box, 1033);
+            CHECK(s1.visible);
+            CHECK(s1.emotion_index == 4 && s1.emotion == "Happiness" && s1.emoji == "😄");
+            CHECK(std::abs(s1.confidence - 0.62f) < 1e-5f);
+
+            // Exact release_thres (0.60) still sticks against competing 0.699
+            EmotionPrediction comp_edge{};
+            comp_edge.probs[4] = 0.60f;
+            comp_edge.probs[7] = 0.699f;
+            auto s2 = t.update(comp_edge, box, 1066);
+            CHECK(s2.visible && s2.emotion_index == 4 && s2.emotion == "Happiness");
+            CHECK(std::abs(s2.confidence - 0.60f) < 1e-5f);
+
+            // Once active drops below release_thres (0.599 < 0.60) while competitor is still < 0.70 -> hides
+            // and hidden state synchronizes to the higher competitor (Surprise)
+            EmotionPrediction comp_rel{};
+            comp_rel.probs[4] = 0.599f;
+            comp_rel.probs[7] = 0.699f;
+            auto s3 = t.update(comp_rel, box, 1100);
+            CHECK(!s3.visible);
+            CHECK(s3.emotion_index == 7 && s3.emotion == "Surprise" && s3.emoji == "😲");
+            CHECK(std::abs(s3.confidence - 0.699f) < 1e-5f);
+
+            // Re-trigger Happiness, stick at 0.62 vs 0.68, then competitor crosses >= 0.70 -> switches immediately
+            CHECK(t.update(happy, box, 1200).visible);
+            CHECK(t.update(comp, box, 1233).emotion_index == 4);
+            EmotionPrediction comp_win{};
+            comp_win.probs[4] = 0.62f;
+            comp_win.probs[7] = 0.70f;
+            auto s4 = t.update(comp_win, box, 1266);
+            CHECK(s4.visible && s4.emotion_index == 7 && s4.emotion == "Surprise");
+            CHECK(std::abs(s4.confidence - 0.70f) < 1e-5f);
+        }
+
+        // (b) With hold_ms > 0, sticky hysteresis against a higher sub-threshold competitor also extends hold_until
+        {
+            TriggerConfig hold_cfg;
+            hold_cfg.threshold = 0.70f;
+            hold_cfg.hysteresis = 0.10f; // release_thres = 0.60
+            hold_cfg.smooth_alpha = 0.0f;
+            hold_cfg.hold_ms = 500;
+            EmotionTrigger t(hold_cfg);
+
+            auto h0 = t.update(happy, box, 1000); // hold_until = 1500
+            CHECK(h0.visible && h0.emotion_index == 4);
+
+            // At t=1400, Happiness=0.61 (sticky) vs Surprise=0.69 (< 0.70) extends hold_until to 1400 + 250 = 1650
+            EmotionPrediction comp{};
+            comp.probs[4] = 0.61f;
+            comp.probs[7] = 0.69f;
+            auto h1 = t.update(comp, box, 1400);
+            CHECK(h1.visible && h1.emotion_index == 4 && std::abs(h1.confidence - 0.61f) < 1e-5f);
+
+            // At t=1600 (past original 1500, before extended 1650), low probs stay held on Happiness
+            EmotionPrediction low_both{};
+            low_both.probs[4] = 0.10f;
+            low_both.probs[7] = 0.20f;
+            auto h2 = t.update(low_both, box, 1600);
+            CHECK(h2.visible && h2.emotion_index == 4 && std::abs(h2.confidence - 0.10f) < 1e-5f);
+
+            // At t=1650, extended hold expires
+            auto h3 = t.update(low_both, box, 1650);
+            CHECK(!h3.visible && h3.emotion_index == 7 && std::abs(h3.confidence - 0.20f) < 1e-5f);
+        }
+    }
+
     std::cout << "All trigger & calibration tests passed!\n";
     return 0;
 }

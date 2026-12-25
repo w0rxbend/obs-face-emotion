@@ -33,21 +33,20 @@ void SvgFileWriter::reset(std::string out_path) {
     warn_active_ = false;
 }
 
-void SvgFileWriter::write(const EmotionState& state) {
+void SvgFileWriter::write(const EmotionState& state,
+                          std::chrono::steady_clock::time_point now) {
     std::lock_guard<std::mutex> lk(mu_);
     if (out_path_.empty()) return;
 
     const std::string key = (state.enabled && state.visible) ? state.emotion : "";
     if (key == last_emotion_) return;
 
-    const auto now_check = std::chrono::steady_clock::now();
     if (fail_streak_ >= 2 && key == last_fail_key_ &&
-        (now_check - last_fail_) < kSvgRetryBackoff) {
+        (now - last_fail_) < kSvgRetryBackoff) {
         return;
     }
 
     auto record_svg_failure = [&](const char* op, int err_no) {
-        const auto now = std::chrono::steady_clock::now();
         if (key == last_fail_key_) {
             if (fail_streak_ < 2) ++fail_streak_;
         } else {

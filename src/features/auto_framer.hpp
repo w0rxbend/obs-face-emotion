@@ -132,6 +132,7 @@ private:
     bool face_lost_expired_ = false;
     int last_src_w_ = 0;
     int last_src_h_ = 0;
+    bool has_last_ms_ = false;
     int64_t last_ms_ = 0;
     uint64_t seq_ = 0;
 
