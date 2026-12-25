@@ -58,7 +58,11 @@ class OneEuroFilter {
 public:
     OneEuroFilter(float min_cutoff = 0.55f, float beta = 2.5f, float d_cutoff = 1.0f);
 
-    void reset() { initialized_ = false; }
+    void reset() {
+        initialized_ = false;
+        x_hat_ = 0.0f;
+        dx_hat_ = 0.0f;
+    }
     bool initialized() const { return initialized_; }
     float value() const { return x_hat_; }
 

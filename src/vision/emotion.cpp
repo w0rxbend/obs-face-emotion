@@ -12,6 +12,39 @@ struct EmotionClassifier::Impl {
     ncnn::Net net;
     float mean[3] = {127.5f, 127.5f, 127.5f};
     float norm[3] = {1.0f / 127.5f, 1.0f / 127.5f, 1.0f / 127.5f};
+
+    struct BackendParams {
+        const std::string& model_name;
+        bool use_vulkan = false;
+        int cpu_threads = 1;
+    };
+
+    template <typename LoadNetFn, typename ProbeFn>
+    bool load_with_backend(const BackendParams& params,
+                           LoadNetFn&& load_net,
+                           ProbeFn&& probe,
+                           std::string& err) {
+        return load_ncnn_with_fallback(
+            params.use_vulkan, params.cpu_threads,
+            [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
+                apply_ncnn_options(net, cfg);
+                if (!load_net(attempt_err)) {
+                    return false;
+                }
+                const int probe_passes = net.opt.use_vulkan_compute ? 3 : 1;
+                for (int pass = 0; pass < probe_passes; ++pass) {
+                    if (!probe()) {
+                        attempt_err = (pass == 0 ? "Emotion classifier inference probe failed for "
+                                                 : "Emotion classifier Vulkan warmup probe failed for ") +
+                                      params.model_name;
+                        return false;
+                    }
+                }
+                return true;
+            },
+            [&]() { net.clear(); },
+            err);
+    }
 };
 
 EmotionClassifier::EmotionClassifier() : impl_(std::make_unique<Impl>()) {}
@@ -61,50 +94,6 @@ bool EmotionClassifier::probe_inference() const {
     return true;
 }
 
-void EmotionClassifier::warmup() const {
-    // probe_inference() already ran one pass inside load_ncnn_with_fallback().
-    // Extra warmup passes are only needed when Vulkan compute is active to settle pipelines.
-    if (!impl_->net.opt.use_vulkan_compute) {
-        return;
-    }
-    for (int i = 0; i < 2; ++i) {
-        (void)probe_inference();
-    }
-}
-
-bool EmotionClassifier::load_with_backend(bool use_vulkan, int cpu_threads,
-                                          const std::function<bool(std::string&)>& load_net,
-                                          std::string& err) {
-    err.clear();
-    const bool ok = load_ncnn_with_fallback(
-        use_vulkan, cpu_threads,
-        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-            apply_ncnn_options(impl_->net, cfg);
-            if (!load_net(attempt_err)) {
-                return false;
-            }
-            if (!probe_inference()) {
-                attempt_err = "Emotion classifier inference probe failed for " + model_name_;
-                return false;
-            }
-            return true;
-        },
-        [&]() { impl_->net.clear(); },
-        err);
-
-    if (!ok) {
-        loaded_ = false;
-        model_name_.clear();
-        backend_label_.clear();
-        return false;
-    }
-
-    loaded_ = true;
-    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
-    warmup();
-    return true;
-}
-
 bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_path,
                              const std::string& bin_path, bool use_vulkan,
                              int cpu_threads, std::string& err) {
@@ -114,12 +103,21 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
     backend_label_.clear();
     prepare_metadata(kind);
 
-    return load_with_backend(
-        use_vulkan, cpu_threads,
+    const bool ok = impl_->load_with_backend(
+        {model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_files(impl_->net, param_path, bin_path, "emotion", attempt_err);
         },
+        [&]() { return probe_inference(); },
         err);
+    if (!ok) {
+        model_name_.clear();
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
+    return true;
 }
 
 bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const EmbeddedModelData& model,
@@ -136,14 +134,23 @@ bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const EmbeddedMo
         return false;
     }
 
-    return load_with_backend(
-        use_vulkan, cpu_threads,
+    const bool ok = impl_->load_with_backend(
+        {model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_memory(impl_->net,
                                         reinterpret_cast<const char*>(model.param_data), model.param_size,
                                         model.bin_data, model.bin_size, model_name_.c_str(), attempt_err);
         },
+        [&]() { return probe_inference(); },
         err);
+    if (!ok) {
+        model_name_.clear();
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
+    return true;
 }
 
 bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const char* param_mem,

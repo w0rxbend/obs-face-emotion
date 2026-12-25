@@ -81,10 +81,38 @@ int main() {
         CHECK(!cam.open("/dev/nonexistent_smartcam_video", 640, 0, 30, err));
         CHECK(!cam.open("/dev/nonexistent_smartcam_video", 640, 480, 0, err));
         CHECK(!cam.open("/dev/nonexistent_smartcam_video", 640, 480, 30, err));
+        CHECK(err.find("Cannot open /dev/nonexistent_smartcam_video:") != std::string::npos);
         CHECK(!cam.open("/dev/null", 640, 480, 30, err));
         CHECK(err.find("VIDIOC_QUERYCAP") != std::string::npos);
         CHECK(!cam.disconnected());
         CHECK(cam.width() == 0 && cam.height() == 0 && cam.bytesperline() == 0);
+
+        // list_video_devices() is non-throwing, deterministic across calls, filters strictly to /dev/video<digits>, and sorts numerically
+        {
+            const auto devs = list_video_devices();
+            const auto devs2 = list_video_devices();
+            CHECK(devs.size() == devs2.size());
+            uint64_t prev_num = 0;
+            std::string prev_path;
+            for (size_t i = 0; i < devs.size(); ++i) {
+                CHECK(devs[i].index == static_cast<int>(i));
+                CHECK(devs[i].index == devs2[i].index);
+                CHECK(devs[i].path == devs2[i].path);
+                CHECK(!devs[i].name.empty());
+                const auto fname = std::filesystem::path(devs[i].path).filename().string();
+                CHECK(fname.rfind("video", 0) == 0 && fname.size() > 5);
+                uint64_t num = 0;
+                for (size_t k = 5; k < fname.size(); ++k) {
+                    CHECK(fname[k] >= '0' && fname[k] <= '9');
+                    num = num * 10 + static_cast<uint64_t>(fname[k] - '0');
+                }
+                if (i > 0) {
+                    CHECK(num > prev_num || (num == prev_num && devs[i].path > prev_path));
+                }
+                prev_num = num;
+                prev_path = devs[i].path;
+            }
+        }
 
         FrameRGB frame;
         CHECK(!cam.grab_rgb(frame, 10, err));
@@ -403,6 +431,130 @@ int main() {
         CHECK(got_snap);
         CHECK(worker.encode_error_count() == 0);
 
+        // Identity full-frame fast path (direct encode of work_rgb without framed_rgb_ copy)
+        // produces accurate decoded pixels, and non-identity / NaN crops still use framed_rgb_.
+        {
+            std::vector<uint8_t> two_tone(64 * 48 * 3, 0);
+            for (int y = 0; y < 48; ++y) {
+                for (int x = 0; x < 64; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * 64 + static_cast<size_t>(x)) * 3;
+                    if (x < 32) {
+                        two_tone[idx + 0] = 240;
+                        two_tone[idx + 1] = 20;
+                        two_tone[idx + 2] = 20;
+                    } else {
+                        two_tone[idx + 0] = 20;
+                        two_tone[idx + 1] = 20;
+                        two_tone[idx + 2] = 240;
+                    }
+                }
+            }
+
+            auto fetch_snapshot_rgb = [&](FrameRGB& decoded) -> bool {
+                for (int i = 0; i < 40; ++i) {
+                    const std::string resp = http_request(port, "GET", "/snapshot.jpg");
+                    const size_t hdr_end = resp.find("\r\n\r\n");
+                    if (resp.find("200 OK") != std::string::npos && hdr_end != std::string::npos) {
+                        const std::string body = resp.substr(hdr_end + 4);
+                        std::string derr;
+                        if (decode_mjpeg_frame(nullptr,
+                                               reinterpret_cast<const uint8_t*>(body.data()),
+                                               body.size(), 64, 48, decoded, derr)) {
+                            return true;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                return false;
+            };
+
+            // Exact identity full-frame fast path (sw == out_w && sh == out_h, crop == {0, 0, sw, sh})
+            // produces valid JPEG markers (SOI/EOI) and accurate decoded pixels
+            worker.submit(two_tone, 64, 48, CropRect{0.0f, 0.0f, 64.0f, 48.0f});
+            bool matched_exact_identity = false;
+            for (int i = 0; i < 40; ++i) {
+                const std::string resp = http_request(port, "GET", "/snapshot.jpg");
+                const size_t hdr_end = resp.find("\r\n\r\n");
+                if (resp.find("200 OK") != std::string::npos && hdr_end != std::string::npos) {
+                    const std::string body = resp.substr(hdr_end + 4);
+                    CHECK(body.size() > 64 &&
+                          static_cast<uint8_t>(body[0]) == 0xFF &&
+                          static_cast<uint8_t>(body[1]) == 0xD8 &&
+                          static_cast<uint8_t>(body[body.size() - 2]) == 0xFF &&
+                          static_cast<uint8_t>(body[body.size() - 1]) == 0xD9);
+                    FrameRGB dec;
+                    std::string derr;
+                    CHECK(decode_mjpeg_frame(nullptr,
+                                             reinterpret_cast<const uint8_t*>(body.data()),
+                                             body.size(), 64, 48, dec, derr));
+                    const size_t left_px = (24 * 64 + 8) * 3;
+                    const size_t right_px = (24 * 64 + 56) * 3;
+                    if (dec.data[left_px + 0] > 180 && dec.data[left_px + 2] < 80 &&
+                        dec.data[right_px + 2] > 180 && dec.data[right_px + 0] < 80) {
+                        matched_exact_identity = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(matched_exact_identity);
+
+            // Identity full-frame within 1e-3f epsilon
+            worker.submit(two_tone, 64, 48, CropRect{0.0004f, -0.0004f, 63.9996f, 48.0004f});
+            FrameRGB id_frame;
+            bool matched_identity = false;
+            for (int i = 0; i < 40; ++i) {
+                if (fetch_snapshot_rgb(id_frame)) {
+                    const size_t left_px = (24 * 64 + 8) * 3;
+                    const size_t right_px = (24 * 64 + 56) * 3;
+                    if (id_frame.data[left_px + 0] > 180 && id_frame.data[left_px + 2] < 80 &&
+                        id_frame.data[right_px + 2] > 180 && id_frame.data[right_px + 0] < 80) {
+                        matched_identity = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(matched_identity);
+
+            // Non-identity right-half crop (blue across entire output frame)
+            worker.submit(two_tone, 64, 48, CropRect{32.0f, 0.0f, 32.0f, 48.0f});
+            FrameRGB crop_frame;
+            bool matched_crop = false;
+            for (int i = 0; i < 40; ++i) {
+                if (fetch_snapshot_rgb(crop_frame)) {
+                    const size_t left_px = (24 * 64 + 8) * 3;
+                    const size_t right_px = (24 * 64 + 56) * 3;
+                    if (crop_frame.data[left_px + 2] > 180 && crop_frame.data[left_px + 0] < 80 &&
+                        crop_frame.data[right_px + 2] > 180 && crop_frame.data[right_px + 0] < 80) {
+                        matched_crop = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(matched_crop);
+
+            // Non-finite crop safely falls through crop_and_resize_rgb clamp to full frame
+            worker.submit(two_tone, 64, 48,
+                          CropRect{std::numeric_limits<float>::quiet_NaN(), 0.0f, 64.0f, 48.0f});
+            FrameRGB nan_frame;
+            bool matched_nan_fallback = false;
+            for (int i = 0; i < 40; ++i) {
+                if (fetch_snapshot_rgb(nan_frame)) {
+                    const size_t left_px = (24 * 64 + 8) * 3;
+                    const size_t right_px = (24 * 64 + 56) * 3;
+                    if (nan_frame.data[left_px + 0] > 180 && nan_frame.data[right_px + 2] > 180) {
+                        matched_nan_fallback = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(matched_nan_fallback);
+            CHECK(worker.encode_error_count() == 0);
+        }
+
         // Stress rapid start/submit/stop cycles to verify no lost-wakeup shutdown deadlock
         for (int iter = 0; iter < 40; ++iter) {
             CHECK(worker.start(&server, 32, 24, 80));
@@ -664,17 +816,31 @@ int main() {
                         CHECK(std::isfinite(p.x) && std::isfinite(p.y));
                     }
                 }
-                // 1x1, 2x2, and NaN/Inf threshold edge cases under ASan+UBSan
+                // Edge/tiny-frame and invalid-parameter fail-closed behavior under ASan+UBSan
                 std::vector<uint8_t> one_px(3, 128);
+                std::vector<uint8_t> thin_row(64 * 3, 128);
                 std::vector<uint8_t> two_px(2 * 2 * 3, 200);
-                (void)hd_real.detect_rgb(one_px.data(), 1, 1, 0.0f, 2);
-                (void)hd_real.detect_rgb(two_px.data(), 2, 2, 0.0f, 2);
+                // width < 2 or height < 2 fail closed immediately (guaranteed empty)
+                CHECK(hd_real.detect_rgb(one_px.data(), 1, 1, 0.0f, 2).empty());
+                CHECK(hd_real.detect_rgb(thin_row.data(), 64, 1, 0.0f, 2).empty());
+                CHECK(hd_real.detect_rgb(thin_row.data(), 1, 64, 0.0f, 2).empty());
+                CHECK(hd_real.detect_rgb(nullptr, 64, 64, 0.0f, 2).empty());
+                // max_hands <= 0 and invalid thresholds (>1, NaN, +/-Inf) fail closed
+                CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height, 0.0f, 0).empty());
+                CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height, 0.0f, -1).empty());
+                CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height, 1.01f, 2).empty());
                 CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height,
                                          std::numeric_limits<float>::quiet_NaN(), 2)
                           .empty());
                 CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height,
                                          std::numeric_limits<float>::infinity(), 2)
                           .empty());
+                CHECK(hd_real.detect_rgb(photo.data.data(), photo.width, photo.height,
+                                         -std::numeric_limits<float>::infinity(), 2)
+                          .empty());
+                // Exact 2x2 minimum valid dimensions fail closed (no hand >= min_hand_px=48)
+                CHECK(hd_real.detect_rgb(two_px.data(), 2, 2, 0.42f, 2).empty());
+                CHECK(hd_real.detect_rgb(two_px.data(), 2, 2, 0.0f, 2).empty());
             }
         }
     }

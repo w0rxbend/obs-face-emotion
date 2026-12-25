@@ -393,11 +393,29 @@ int main() {
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, 0.5f, 0).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::quiet_NaN(), 2).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, -std::numeric_limits<float>::infinity(), 2).empty());
+        // palm_thres > 1.0f early-returns empty; boundary thresholds 1.0f and < 0.0f remain safe
+        CHECK(hd.detect_rgb(rgb64.data(), 64, 64, 1.01f, 2).empty());
+        CHECK(hd.detect_rgb(rgb64.data(), 64, 64, 2.5f, 2).empty());
+        (void)hd.detect_rgb(rgb64.data(), 64, 64, 1.0f, 2);
+        (void)hd.detect_rgb(rgb64.data(), 64, 64, -0.5f, 2);
         std::vector<uint8_t> one_px(3, 128);
         std::vector<uint8_t> two_px(2 * 2 * 3, 180);
         (void)hd.detect_rgb(one_px.data(), 1, 1, 0.0f, 2);
         (void)hd.detect_rgb(two_px.data(), 2, 2, 0.0f, 2);
         (void)hd.detect_rgb(rgb64.data(), 64, 64);
+
+        // Exercise both interior branchless and boundary-clamped warp_quad paths on a larger image
+        std::vector<uint8_t> rgb320(320 * 240 * 3);
+        for (size_t i = 0; i < rgb320.size(); ++i) {
+            rgb320[i] = static_cast<uint8_t>((i * 37) & 0xFF);
+        }
+        const auto many_hands = hd.detect_rgb(rgb320.data(), 320, 240, 0.0f, 16);
+        for (const auto& h : many_hands) {
+            CHECK(std::isfinite(h.cx) && std::isfinite(h.cy) && std::isfinite(h.size));
+            for (const auto& pt : h.points) {
+                CHECK(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z));
+            }
+        }
 
         // Bounded EmbeddedModelData overload (non-NUL-terminated params) & reentrant concurrent detect_rgb
         const std::vector<unsigned char> non_nul_palm(palm_param.begin(), palm_param.end());

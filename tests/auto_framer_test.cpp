@@ -1277,6 +1277,368 @@ int main() {
                 }
             }
         }
+
+        // (i) OneEuroFilter::reset() zeroes x_hat_ & dx_hat_, AutoFramer high-FPS (>250 FPS)
+        //     sub-4ms motion accumulation, duplicate-ts preservation, and post-reset backwards ts guard
+        {
+            OneEuroFilter rst_f;
+            CHECK(std::abs(rst_f.filter(0.75f, 0.033f) - 0.75f) < 1e-6f);
+            CHECK(rst_f.filter(0.95f, 0.033f) > 0.75f);
+            rst_f.reset();
+            CHECK(!rst_f.initialized());
+            CHECK(rst_f.value() == 0.0f);
+
+            // High-FPS (500 FPS, 2ms intervals) moving face accumulates displacement until >=4ms
+            // instead of starving velocity or decaying motion to zero.
+            auto mk = [](float cx) {
+                return FaceBox{cx - 60.0f, 260.0f, cx + 60.0f, 400.0f, 0.96f, false, {}};
+            };
+            AutoFrameConfig hcfg;
+            AutoFramer hf_fps(hcfg);
+            FramingResult r_hi{};
+            for (int step = 0; step <= 40; ++step) {
+                r_hi = hf_fps.update({mk(300.0f + step * 8.0f)}, 1280, 720, 1000 + step * 2);
+            }
+            CHECK(r_hi.state.motion_vx > 0.25f);
+            CHECK(r_hi.state.motion_energy > 0.30f);
+
+            // Duplicate timestamp preserves motion state and motion_prev_* without decaying
+            const float prev_vx = r_hi.state.motion_vx;
+            const float prev_e = r_hi.state.motion_energy;
+            auto r_dup = hf_fps.update({mk(300.0f + 40 * 8.0f)}, 1280, 720, 1000 + 40 * 2);
+            CHECK(std::abs(r_dup.state.motion_vx - prev_vx) < 1e-6f);
+            CHECK(std::abs(r_dup.state.motion_energy - prev_e) < 1e-6f);
+
+            // Post-reset backwards timestamp cannot seed motion_prev_* with stale pre-reset coordinates
+            AutoFramer r_back_framer(hcfg);
+            r_back_framer.update({mk(200.0f)}, 1280, 720, 1000);
+            r_back_framer.reset();
+            // Out-of-order frame at t=990 (< last_ms_ == 1000) after reset:
+            auto r_stale = r_back_framer.update({mk(1000.0f)}, 1280, 720, 990);
+            CHECK(r_stale.state.motion_vx == 0.0f && r_stale.state.motion_energy == 0.0f);
+            // Next forward frame at t=1033 with face at x=1000: MUST NOT emit a fake 200->1000 velocity spike!
+            auto r_fresh = r_back_framer.update({mk(1000.0f)}, 1280, 720, 1033);
+            CHECK(r_fresh.state.motion_vx == 0.0f && r_fresh.state.motion_energy == 0.0f);
+        }
+    }
+
+    // 23. B07 coverage expansion: crop_and_resize_rgb bilinear/fractional/scale/1x1,
+    //     AutoFramer::reset() deadzone unlock & no-face zoom-out, constructor clamps,
+    //     huge finite FaceBox (+/-1e38f), and FrameMotionMeter diagonal motion + zero-snap decay
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+        // (a) crop_and_resize_rgb: bilinear midpoint, gradient, fractional crop, upscale/downscale, and 1x1
+        {
+            // Bilinear 2x2 -> 1x1 exact midpoint average
+            const uint8_t img2x2[2 * 2 * 3] = {
+                0,   40,  100,   // (0,0)
+                200, 80,  100,   // (1,0)
+                0,   120, 200,   // (0,1)
+                200, 160, 200,   // (1,1)
+            };
+            uint8_t mid1x1[3] = {0, 0, 0};
+            crop_and_resize_rgb(img2x2, 2, 2, CropRect{0.0f, 0.0f, 2.0f, 2.0f}, mid1x1, 1, 1);
+            CHECK(mid1x1[0] == 100 && mid1x1[1] == 100 && mid1x1[2] == 150);
+
+            // 1x1 -> 1x1 and 1x1 -> 8x8 replication
+            const uint8_t px1[3] = {42, 137, 219};
+            uint8_t out1[3] = {0, 0, 0};
+            crop_and_resize_rgb(px1, 1, 1, CropRect{0.0f, 0.0f, 1.0f, 1.0f}, out1, 1, 1);
+            CHECK(out1[0] == 42 && out1[1] == 137 && out1[2] == 219);
+
+            std::vector<uint8_t> out8x8(8 * 8 * 3, 0);
+            crop_and_resize_rgb(px1, 1, 1, CropRect{0.0f, 0.0f, 1.0f, 1.0f}, out8x8.data(), 8, 8);
+            for (int i = 0; i < 64; ++i) {
+                CHECK(out8x8[i * 3 + 0] == 42 && out8x8[i * 3 + 1] == 137 && out8x8[i * 3 + 2] == 219);
+            }
+
+            // 8x8 -> 1x1 samples bilinear center average
+            std::vector<uint8_t> grad8(8 * 8 * 3, 0);
+            for (int y = 0; y < 8; ++y) {
+                for (int x = 0; x < 8; ++x) {
+                    uint8_t* p = &grad8[(y * 8 + x) * 3];
+                    p[0] = static_cast<uint8_t>(x * 32);
+                    p[1] = static_cast<uint8_t>(y * 32);
+                    p[2] = 180;
+                }
+            }
+            uint8_t center1[3] = {0, 0, 0};
+            crop_and_resize_rgb(grad8.data(), 8, 8, CropRect{0.0f, 0.0f, 8.0f, 8.0f}, center1, 1, 1);
+            // Center at sx = 3.5, sy = 3.5 -> avg(3*32, 4*32) = 112
+            CHECK(std::abs(static_cast<int>(center1[0]) - 112) <= 1);
+            CHECK(std::abs(static_cast<int>(center1[1]) - 112) <= 1);
+            CHECK(center1[2] == 180);
+
+            // Fractional crop (0.5px offset) on 4x4 linear ramp verifies sub-pixel interpolation
+            std::vector<uint8_t> ramp4(4 * 4 * 3, 0);
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    uint8_t* p = &ramp4[(y * 4 + x) * 3];
+                    p[0] = static_cast<uint8_t>(x * 80); // 0, 80, 160, 240
+                    p[1] = static_cast<uint8_t>(y * 80); // 0, 80, 160, 240
+                    p[2] = 64;
+                }
+            }
+            std::vector<uint8_t> frac_out(2 * 2 * 3, 0);
+            // ox=0 -> sx = 0.5 + 0.5*1 - 0.5 = 0.5 (midpoint of 0 and 80 = 40)
+            // ox=1 -> sx = 0.5 + 1.5*1 - 0.5 = 1.5 (midpoint of 80 and 160 = 120)
+            crop_and_resize_rgb(ramp4.data(), 4, 4, CropRect{0.5f, 0.5f, 2.0f, 2.0f}, frac_out.data(), 2, 2);
+            CHECK(std::abs(static_cast<int>(frac_out[0]) - 40) <= 1 &&
+                  std::abs(static_cast<int>(frac_out[1]) - 40) <= 1 && frac_out[2] == 64);
+            CHECK(std::abs(static_cast<int>(frac_out[3]) - 120) <= 1 &&
+                  std::abs(static_cast<int>(frac_out[4]) - 40) <= 1);
+            CHECK(std::abs(static_cast<int>(frac_out[6]) - 40) <= 1 &&
+                  std::abs(static_cast<int>(frac_out[7]) - 120) <= 1);
+            CHECK(std::abs(static_cast<int>(frac_out[9]) - 120) <= 1 &&
+                  std::abs(static_cast<int>(frac_out[10]) - 120) <= 1);
+
+            // Upscale 4x4 gradient -> 16x16 and downscale 16x16 -> 4x4 preserve monotonic gradient
+            std::vector<uint8_t> up16(16 * 16 * 3, 0);
+            crop_and_resize_rgb(ramp4.data(), 4, 4, CropRect{0.0f, 0.0f, 4.0f, 4.0f}, up16.data(), 16, 16);
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 1; x < 16; ++x) {
+                    const uint8_t prev_r = up16[(y * 16 + (x - 1)) * 3 + 0];
+                    const uint8_t cur_r = up16[(y * 16 + x) * 3 + 0];
+                    CHECK(cur_r >= prev_r);
+                }
+            }
+            for (int y = 1; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    const uint8_t prev_g = up16[((y - 1) * 16 + x) * 3 + 1];
+                    const uint8_t cur_g = up16[(y * 16 + x) * 3 + 1];
+                    CHECK(cur_g >= prev_g);
+                }
+            }
+            CHECK(up16[0] == 0 && up16[(15 * 16 + 15) * 3 + 0] == 240);
+
+            std::vector<uint8_t> down4(4 * 4 * 3, 0);
+            crop_and_resize_rgb(up16.data(), 16, 16, CropRect{0.0f, 0.0f, 16.0f, 16.0f}, down4.data(), 4, 4);
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    const uint8_t* orig = &ramp4[(y * 4 + x) * 3];
+                    const uint8_t* rt = &down4[(y * 4 + x) * 3];
+                    // Interior pixels match closely; outer boundary shifts by <= 5 due to half-pixel clamp on 4x upscale
+                    const int tol = (x == 0 || x == 3 || y == 0 || y == 3) ? 6 : 2;
+                    CHECK(std::abs(static_cast<int>(rt[0]) - static_cast<int>(orig[0])) <= tol);
+                    CHECK(std::abs(static_cast<int>(rt[1]) - static_cast<int>(orig[1])) <= tol);
+                    CHECK(rt[2] == 64);
+                }
+            }
+
+            // Direct downscale of exact 16x16 analytical gradient -> 4x4 matches exact half-pixel samples
+            std::vector<uint8_t> grad16(16 * 16 * 3, 0);
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    uint8_t* p = &grad16[(y * 16 + x) * 3];
+                    p[0] = static_cast<uint8_t>(x * 16);
+                    p[1] = static_cast<uint8_t>(y * 16);
+                    p[2] = 99;
+                }
+            }
+            crop_and_resize_rgb(grad16.data(), 16, 16, CropRect{0.0f, 0.0f, 16.0f, 16.0f}, down4.data(), 4, 4);
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    // ox -> sx = (ox + 0.5)*4 - 0.5 = 4*ox + 1.5 -> value = (4*ox + 1.5) * 16 = 64*ox + 24
+                    const int exp_r = 64 * x + 24;
+                    const int exp_g = 64 * y + 24;
+                    const uint8_t* p = &down4[(y * 4 + x) * 3];
+                    CHECK(std::abs(static_cast<int>(p[0]) - exp_r) <= 1);
+                    CHECK(std::abs(static_cast<int>(p[1]) - exp_g) <= 1);
+                    CHECK(p[2] == 99);
+                }
+            }
+        }
+
+        // (b) AutoFramer::reset() deadzone unlock & immediate no-face zoom-out
+        {
+            AutoFrameConfig rcfg;
+            rcfg.face_fill = 0.35f;
+            rcfg.min_zoom = 1.0f;
+            rcfg.max_zoom = 2.5f;
+            rcfg.smooth_tau_sec = 0.20f;
+            rcfg.deadzone = 0.08f; // generous 8% deadzone
+            rcfg.lost_hold_ms = 5000;
+            AutoFramer rf(rcfg);
+
+            FaceBox base_f{590.0f, 250.0f, 690.0f, 390.0f, 0.98f, false, {}};
+            auto r_init = rf.update({base_f}, 1280, 720, 1000);
+            CHECK(r_init.state.zoom > 1.6f);
+
+            // Shift face by 20px (~2.8% of crop width, strictly inside 8% deadzone):
+            // without reset(), crop must NOT move.
+            FaceBox slight_shift = base_f;
+            slight_shift.x1 += 20.0f;
+            slight_shift.x2 += 20.0f;
+            FramingResult r_locked = r_init;
+            int64_t t = 1000;
+            for (int k = 1; k <= 10; ++k) {
+                t += 33;
+                r_locked = rf.update({slight_shift}, 1280, 720, t);
+            }
+            CHECK(std::abs(r_locked.crop_px.x - r_init.crop_px.x) < 1e-4f);
+
+            // Calling reset() unlocks deadzones (force_recenter_ = true), so the same in-deadzone shift DOES recenter!
+            rf.reset();
+            FramingResult r_unlocked = r_locked;
+            for (int k = 1; k <= 40; ++k) {
+                t += 33;
+                r_unlocked = rf.update({slight_shift}, 1280, 720, t);
+            }
+            CHECK(r_unlocked.crop_px.x > r_init.crop_px.x + 12.0f);
+
+            // Calling reset() followed immediately by no-face skips lost_hold_ms (5000ms) and zooms smoothly out to 1.0x
+            rf.reset();
+            t += 33;
+            auto r_nf0 = rf.update({}, 1280, 720, t);
+            CHECK(!r_nf0.state.tracking && !r_nf0.state.holding);
+            FramingResult r_nf = r_nf0;
+            for (int k = 1; k <= 120; ++k) {
+                t += 33;
+                r_nf = rf.update({}, 1280, 720, t);
+            }
+            CHECK(!r_nf.state.holding);
+            CHECK(r_nf.state.zoom < 1.01f);
+            CHECK(r_nf.crop_px.w > 1270.0f);
+        }
+
+        // (c) AutoFramer constructor clamps (low, high, inverted zoom, NaN defaults)
+        {
+            AutoFrameConfig lo;
+            lo.target_aspect = -3.0f;
+            lo.face_fill = 0.01f;
+            lo.headroom = 0.01f;
+            lo.min_zoom = 0.1f;
+            lo.max_zoom = 0.2f;
+            lo.smooth_tau_sec = 0.0f;
+            lo.deadzone = -0.5f;
+            lo.lost_hold_ms = -100;
+            AutoFramer f_lo(lo);
+            CHECK(f_lo.config().target_aspect == 0.0f);
+            CHECK(std::abs(f_lo.config().face_fill - 0.12f) < 1e-6f);
+            CHECK(std::abs(f_lo.config().headroom - 0.18f) < 1e-6f);
+            CHECK(std::abs(f_lo.config().min_zoom - 1.0f) < 1e-6f);
+            CHECK(std::abs(f_lo.config().max_zoom - 1.0f) < 1e-6f);
+            CHECK(std::abs(f_lo.config().smooth_tau_sec - 0.05f) < 1e-6f);
+            CHECK(f_lo.config().deadzone == 0.0f);
+            CHECK(f_lo.config().lost_hold_ms == 0);
+
+            AutoFrameConfig hi;
+            hi.target_aspect = 12.0f;
+            hi.face_fill = 2.0f;
+            hi.headroom = 2.0f;
+            hi.min_zoom = 9.0f;
+            hi.max_zoom = 9.0f;
+            hi.smooth_tau_sec = 9.0f;
+            hi.deadzone = 1.5f;
+            hi.lost_hold_ms = 9999999;
+            AutoFramer f_hi(hi);
+            CHECK(std::abs(f_hi.config().target_aspect - 5.0f) < 1e-6f);
+            CHECK(std::abs(f_hi.config().face_fill - 0.85f) < 1e-6f);
+            CHECK(std::abs(f_hi.config().headroom - 0.65f) < 1e-6f);
+            CHECK(std::abs(f_hi.config().min_zoom - 6.0f) < 1e-6f);
+            CHECK(std::abs(f_hi.config().max_zoom - 6.0f) < 1e-6f);
+            CHECK(std::abs(f_hi.config().smooth_tau_sec - 3.0f) < 1e-6f);
+            CHECK(std::abs(f_hi.config().deadzone - 0.35f) < 1e-6f);
+            CHECK(f_hi.config().lost_hold_ms == 600000);
+
+            AutoFrameConfig inv_z;
+            inv_z.target_aspect = 0.05f;
+            inv_z.min_zoom = 3.5f;
+            inv_z.max_zoom = 2.0f;
+            AutoFramer f_inv(inv_z);
+            CHECK(std::abs(f_inv.config().target_aspect - 0.2f) < 1e-6f);
+            CHECK(std::abs(f_inv.config().min_zoom - 3.5f) < 1e-6f);
+            CHECK(std::abs(f_inv.config().max_zoom - 3.5f) < 1e-6f);
+
+            AutoFrameConfig nan_c;
+            nan_c.target_aspect = kNaN;
+            nan_c.face_fill = kNaN;
+            nan_c.headroom = kNaN;
+            nan_c.min_zoom = kNaN;
+            nan_c.max_zoom = kNaN;
+            nan_c.smooth_tau_sec = kNaN;
+            nan_c.deadzone = kNaN;
+            AutoFramer f_nan(nan_c);
+            CHECK(f_nan.config().target_aspect == 0.0f);
+            CHECK(std::abs(f_nan.config().face_fill - 0.34f) < 1e-6f);
+            CHECK(std::abs(f_nan.config().headroom - 0.42f) < 1e-6f);
+            CHECK(std::abs(f_nan.config().min_zoom - 1.0f) < 1e-6f);
+            CHECK(std::abs(f_nan.config().max_zoom - 2.4f) < 1e-6f);
+            CHECK(std::abs(f_nan.config().smooth_tau_sec - 0.45f) < 1e-6f);
+            CHECK(std::abs(f_nan.config().deadzone - 0.045f) < 1e-6f);
+        }
+
+        // (d) Huge finite FaceBox (+/-1e38f) and huge finite landmarks stay finite & bounded
+        {
+            AutoFramer huge_f;
+            FaceBox huge_span{-1e38f, -1e38f, 1e38f, 1e38f, 0.99f, false, {}};
+            auto r_span = huge_f.update({huge_span}, 1280, 720, 1000);
+            CHECK(r_span.tracked_face_index == -1); // overflowing area skipped cleanly
+            CHECK(std::isfinite(r_span.crop_px.x) && std::isfinite(r_span.crop_px.y));
+            CHECK(std::isfinite(r_span.crop_px.w) && std::isfinite(r_span.crop_px.h));
+            CHECK(std::isfinite(r_span.state.zoom) && std::isfinite(r_span.state.motion_energy));
+
+            FaceBox huge_lm{-1e38f, -1e38f, 1e38f, 1e38f, 0.99f, true,
+                            {{{1e38f, -1e38f}, {-1e38f, 1e38f}, {1e38f, 1e38f}, {-1e38f, -1e38f}, {0.0f, 0.0f}}}};
+            auto r_mix = huge_f.update({huge_lm, center_face}, 1280, 720, 1033);
+            CHECK(r_mix.tracked_face_index == 1);
+            CHECK(std::isfinite(r_mix.crop_px.x) && std::isfinite(r_mix.crop_px.w));
+
+            // Large finite FaceBox whose area is still finite stays clamped within source frame
+            FaceBox large_fin{1e18f, 1e18f, 1.0001e18f, 1.0001e18f, 0.95f, false, {}};
+            auto r_fin = huge_f.update({large_fin}, 1280, 720, 1066);
+            CHECK(std::isfinite(r_fin.crop_px.x) && std::isfinite(r_fin.crop_px.y));
+            CHECK(std::isfinite(r_fin.crop_px.w) && std::isfinite(r_fin.crop_px.h));
+            CHECK(r_fin.crop_px.x >= 0.0f && r_fin.crop_px.y >= 0.0f);
+            CHECK(r_fin.crop_px.x + r_fin.crop_px.w <= 1280.01f);
+            CHECK(r_fin.crop_px.y + r_fin.crop_px.h <= 720.01f);
+            CHECK(std::isfinite(r_fin.state.face_rel.x) && r_fin.state.face_rel.x >= 0.0f && r_fin.state.face_rel.x <= 1.0f);
+            CHECK(std::isfinite(r_fin.state.motion_vx) && std::isfinite(r_fin.state.motion_vy));
+            CHECK(std::isfinite(r_fin.state.motion_energy));
+        }
+
+        // (e) FrameMotionMeter diagonal motion + zero-snap decay
+        {
+            auto make_blob = [](int w, int h, int bx, int by, int bw, int bh) {
+                std::vector<uint8_t> img(static_cast<size_t>(w) * static_cast<size_t>(h) * 3, 20);
+                for (int y = by; y < std::min(h, by + bh); ++y) {
+                    for (int x = bx; x < std::min(w, bx + bw); ++x) {
+                        uint8_t* p = &img[(static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3];
+                        p[0] = 240;
+                        p[1] = 240;
+                        p[2] = 240;
+                    }
+                }
+                return img;
+            };
+
+            // Diagonal down-right motion -> vx > 0 and vy > 0
+            FrameMotionMeter dm;
+            FrameMotionSample dr{};
+            for (int step = 0; step < 5; ++step) {
+                auto f = make_blob(128, 72, 10 + step * 16, 4 + step * 10, 24, 20);
+                dr = dm.update(f.data(), 128, 72, 1000 + step * 33);
+            }
+            CHECK(dr.energy > 0.15f && dr.vx > 0.15f && dr.vy > 0.15f);
+
+            // Zero-snap decay: sustained static frames decay energy, vx, vy all the way to exact 0.0f
+            auto still_frame = make_blob(128, 72, 74, 44, 24, 20);
+            FrameMotionSample decayed = dr;
+            for (int k = 1; k <= 150; ++k) {
+                decayed = dm.update(still_frame.data(), 128, 72, 1132 + k * 33);
+            }
+            CHECK(decayed.energy == 0.0f && decayed.vx == 0.0f && decayed.vy == 0.0f);
+
+            // Diagonal up-left motion -> vx < 0 and vy < 0
+            dm.reset();
+            FrameMotionSample ul{};
+            for (int step = 0; step < 5; ++step) {
+                auto f = make_blob(128, 72, 84 - step * 16, 48 - step * 10, 24, 20);
+                ul = dm.update(f.data(), 128, 72, 9000 + step * 33);
+            }
+            CHECK(ul.energy > 0.15f && ul.vx < -0.15f && ul.vy < -0.15f);
+        }
     }
 
     std::cout << "All auto-framer, CLI, JPEG, and decoupled ObsServer tests passed!\n";

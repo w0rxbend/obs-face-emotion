@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -69,11 +68,7 @@ public:
     std::string backend_label() const { return backend_label_; }
 
 private:
-    bool load_with_backend(bool use_vulkan, int cpu_threads,
-                           const std::function<bool(std::string&)>& load_nets,
-                           std::string& err);
     bool probe_inference() const;
-    void warmup() const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;

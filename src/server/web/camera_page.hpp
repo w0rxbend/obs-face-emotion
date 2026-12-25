@@ -278,6 +278,8 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   }
 
   let destroyed = false;
+  let cameraEnabled = true;
+  let sawCameraStatus = false;
   let streamTimer = null;
   let streamDelayMs = 500;
   let streamActive = false;
@@ -300,20 +302,20 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   }
 
   function scheduleStreamRetry(myGen) {
-    if (destroyed || document.hidden || myGen !== streamGen || cam.getAttribute("src") !== expectedSrc) return;
+    if (destroyed || document.hidden || !cameraEnabled || myGen !== streamGen || cam.getAttribute("src") !== expectedSrc) return;
     streamActive = false;
     if (streamTimer !== null) return;
     const delay = streamDelayMs;
     streamDelayMs = Math.min(3000, streamDelayMs * 2);
     streamTimer = setTimeout(() => {
       streamTimer = null;
-      if (myGen !== streamGen || destroyed || document.hidden) return;
+      if (myGen !== streamGen || destroyed || document.hidden || !cameraEnabled) return;
       startStream();
     }, delay);
   }
 
   function startStream(forceRestart = false) {
-    if (destroyed || document.hidden) return;
+    if (destroyed || document.hidden || !cameraEnabled) return;
     if (streamActive && !forceRestart) return;
     if (forceRestart) {
       stopStream();
@@ -338,8 +340,10 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
 
   window.addEventListener("online", () => {
     if (destroyed || document.hidden) return;
-    streamDelayMs = 500;
-    startStream(true);
+    if (cameraEnabled) {
+      streamDelayMs = 500;
+      startStream(true);
+    }
     if (!es) {
       sseDelayMs = 500;
       connectSse();
@@ -561,6 +565,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   let fxPhase = 0.0;
 
   function drawDynamicMask(now) {
+    fxRaf = null;
     const dt = Math.min(0.05, Math.max(0.001, (now - fxLastTs) * 0.001));
     fxLastTs = now;
 
@@ -605,9 +610,10 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     const cxCss = sw * 0.5;
     const cyCss = sh * (shape === "flame" ? 0.54 : 0.5);
     const r0Css = Math.min(sw, sh) * baseRadiusFor(shape);
+    const showBorder = borderEnabledFor(shape);
     const steps = 112;
     const clipPts = new Array(steps);
-    const canvasPts = new Array(steps);
+    const canvasPts = showBorder ? new Array(steps) : null;
 
     for (let i = 0; i < steps; i++) {
       const theta = (i / steps) * Math.PI * 2;
@@ -615,11 +621,13 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       const xCss = cxCss + Math.cos(theta) * rCss;
       const yCss = cyCss + Math.sin(theta) * rCss;
       clipPts[i] = `${((xCss / sw) * 100.0).toFixed(2)}% ${((yCss / sh) * 100.0).toFixed(2)}%`;
-      canvasPts[i] = { theta, r: rCss * dpr, x: xCss * dpr, y: yCss * dpr };
+      if (canvasPts) {
+        canvasPts[i] = { theta, r: rCss * dpr, x: xCss * dpr, y: yCss * dpr };
+      }
     }
     stage.style.clipPath = `polygon(${clipPts.join(",")})`;
 
-    if (borderEnabledFor(shape)) {
+    if (showBorder) {
       const pal = PALETTES[paletteKey] || PALETTES.fire;
       const cx = cxCss * dpr;
       const cy = cyCss * dpr;
@@ -760,6 +768,33 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     phys.prevFaceValid = false;
   }
 
+  function resetPhysicsState() {
+    resetMotionInput();
+    phys.vx = 0;
+    phys.vy = 0;
+    phys.energy = 0;
+    phys.surge = 0;
+    phys.sloshX = 0;
+    phys.sloshY = 0;
+    phys.sloshVx = 0;
+    phys.sloshVy = 0;
+  }
+
+  function syncCameraEnabled(flag) {
+    if (flag === false) {
+      cameraEnabled = false;
+      stopStream();
+      if (debugMode) {
+        debugHud.textContent = "Camera streaming is disabled (--no-camera).";
+        miniCtx.clearRect(0, 0, minimap.width, minimap.height);
+      }
+    } else if (flag === true && !cameraEnabled) {
+      cameraEnabled = true;
+      streamDelayMs = 500;
+      startStream(true);
+    }
+  }
+
   function applyFraming(st) {
     if (!st || typeof st !== "object") return;
 
@@ -797,6 +832,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     if (!debugMode) return;
     if (st.camera_enabled === false) {
       debugHud.textContent = "Camera streaming is disabled (--no-camera).";
+      miniCtx.clearRect(0, 0, minimap.width, minimap.height);
       return;
     }
     const modeTxt = !st.auto_frame ? "UNCROPPED" : (st.tracking ? "TRACKING" : (st.holding ? "HOLD" : "WIDE"));
@@ -832,16 +868,30 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     src.onopen = () => {
       if (myGen !== connGen || destroyed || es !== src) { src.close(); return; }
       sseDelayMs = 500;
+      sawCameraStatus = false;
       if (sseHadError) {
         sseHadError = false;
-        streamDelayMs = 500;
-        startStream(true);
+        if (cameraEnabled) {
+          streamDelayMs = 500;
+          startStream(true);
+        }
       }
     };
     src.onmessage = (ev) => {
       if (myGen !== connGen || destroyed || es !== src) return;
-      if (!needsFramingData()) return;
-      try { applyFraming(JSON.parse(ev.data)); } catch {}
+      if (sawCameraStatus) {
+        if (!needsFramingData()) return;
+      }
+      try {
+        const st = JSON.parse(ev.data);
+        if (!st || typeof st !== "object") return;
+        sawCameraStatus = true;
+        if (typeof st.camera_enabled === "boolean") {
+          syncCameraEnabled(st.camera_enabled);
+        }
+        if (!needsFramingData()) return;
+        applyFraming(st);
+      } catch {}
     };
     src.onerror = () => {
       if (myGen !== connGen || destroyed || es !== src) return;
@@ -865,6 +915,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
       stopStream();
       stopDynamicMask();
       particles.length = 0;
+      resetPhysicsState();
       disconnectSse();
     } else {
       streamDelayMs = 500;
@@ -875,7 +926,24 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     }
   });
 
-  window.addEventListener("pagehide", () => { destroyed = true; stopStream(); stopDynamicMask(); disconnectSse(); });
+  window.addEventListener("pagehide", (ev) => {
+    if (!ev || !ev.persisted) destroyed = true;
+    sseHadError = false;
+    stopStream();
+    stopDynamicMask();
+    particles.length = 0;
+    resetPhysicsState();
+    disconnectSse();
+  });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev && ev.persisted && !destroyed && !document.hidden) {
+      streamDelayMs = 500;
+      sseDelayMs = 500;
+      startStream();
+      startDynamicMask();
+      connectSse();
+    }
+  });
   window.addEventListener("beforeunload", () => { destroyed = true; stopStream(); stopDynamicMask(); disconnectSse(); });
 
   window.addEventListener("keydown", (e) => {
@@ -895,7 +963,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
         if (!es && sseRetryTimer === null) connectSse();
       } else {
         stopDynamicMask();
-        resetMotionInput();
+        resetPhysicsState();
       }
     } else if (e.key === "p" || e.key === "P") {
       paletteKey = PALETTE_KEYS[(PALETTE_KEYS.indexOf(paletteKey) + 1) % PALETTE_KEYS.length];

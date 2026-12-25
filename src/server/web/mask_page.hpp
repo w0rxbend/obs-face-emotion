@@ -240,6 +240,20 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     phys.prevFaceValid = false;
   }
 
+  function resetPhysicsState() {
+    resetMotionInput();
+    phys.vx = 0;
+    phys.vy = 0;
+    phys.energy = 0;
+    phys.surge = 0;
+    phys.sloshX = 0;
+    phys.sloshY = 0;
+    phys.sloshVx = 0;
+    phys.sloshVy = 0;
+    phys.emoTarget = 0;
+    phys.emo = 0;
+  }
+
   function clearPointer() {
     phys.pointerActive = false;
     resetMotionInput();
@@ -468,7 +482,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   }
 
   // Draw volumetric outer flame/solar tongues attached along contour points
-  function drawFireTongues(targetCtx, pts, cx, cy, r0, t, act, speed, pal) {
+  function drawFireTongues(targetCtx, pts, r0, t, act, speed, pal) {
     const count = style === "fireball" ? 32 : 24;
     const step = Math.max(1, Math.floor(pts.length / count));
 
@@ -534,7 +548,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     targetCtx.restore();
   }
 
-  function updateAndDrawParticles(targetCtx, pts, r0, dt, t, act, speed, pal, isWhiteMask, canSpawn = true) {
+  function updateAndDrawParticles(targetCtx, pts, r0, dt, t, act, pal, isWhiteMask, canSpawn = true) {
     // Spawn rate scales smoothly with movement energy & surges
     if (canSpawn) {
       const baseRate = style === "fluid" ? (6 + act * 28) : (26 + act * 72 + phys.surge * 90);
@@ -614,6 +628,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   let phaseTime = 0.0;
 
   function draw(now) {
+    rafId = null;
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) * 0.001));
     lastTs = now;
 
@@ -701,7 +716,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         traceContour(fxCtx, pts);
         fxCtx.fillStyle = "#ffffff";
         fxCtx.fill();
-        updateAndDrawParticles(fxCtx, pts, r0, dt, phaseTime, act, speed, pal, true, style !== "fluid" || act > 0.25);
+        updateAndDrawParticles(fxCtx, pts, r0, dt, phaseTime, act, pal, true, style !== "fluid" || act > 0.25);
         fxCtx.restore();
 
         ctx.save();
@@ -713,7 +728,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         traceContour(ctx, pts);
         ctx.fillStyle = "#ffffff";
         ctx.fill();
-        updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, speed, pal, true, style !== "fluid" || act > 0.25);
+        updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, pal, true, style !== "fluid" || act > 0.25);
         ctx.restore();
       }
     } else if (mode === "ring") {
@@ -735,7 +750,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       fxCtx.restore();
 
       if (style !== "fluid") {
-        drawFireTongues(fxCtx, pts, cx, cy, r0, phaseTime, act, speed, pal);
+        drawFireTongues(fxCtx, pts, r0, phaseTime, act, speed, pal);
       }
 
       // Multi-pass luminous contour rim (layered additive strokes, zero shadowBlur for 60 FPS CEF perf)
@@ -787,7 +802,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       fxCtx.restore();
 
       // Particles render freely across outer rim
-      updateAndDrawParticles(fxCtx, pts, r0, dt, phaseTime, act, speed, pal, false);
+      updateAndDrawParticles(fxCtx, pts, r0, dt, phaseTime, act, pal, false);
       ctx.drawImage(fxCanvas, 0, 0);
     } else {
       // mode === "fire": full colored blazing silhouette + aura + embers
@@ -805,7 +820,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       ctx.restore();
 
       if (style !== "fluid") {
-        drawFireTongues(ctx, pts, cx, cy, r0, phaseTime, act, speed, pal);
+        drawFireTongues(ctx, pts, r0, phaseTime, act, speed, pal);
       }
 
       // Main blazing body fill + layered additive rim glow (zero shadowBlur for 60 FPS CEF perf)
@@ -857,7 +872,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
         ctx.restore();
       }
 
-      updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, speed, pal, false);
+      updateAndDrawParticles(ctx, pts, r0, dt, phaseTime, act, pal, false);
     }
 
     if (debug) {
@@ -920,6 +935,7 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
       stopLoop();
       particles.length = 0;
       clearPointer();
+      resetPhysicsState();
       disconnectSse();
     } else {
       frameDelayMs = 500;
@@ -929,7 +945,22 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     }
   });
 
-  window.addEventListener("pagehide", () => { destroyed = true; stopLoop(); disconnectSse(); });
+  window.addEventListener("pagehide", (ev) => {
+    if (!ev || !ev.persisted) destroyed = true;
+    stopLoop();
+    particles.length = 0;
+    clearPointer();
+    resetPhysicsState();
+    disconnectSse();
+  });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev && ev.persisted && !destroyed && !document.hidden) {
+      frameDelayMs = 500;
+      emoDelayMs = 500;
+      connectSse();
+      startLoop();
+    }
+  });
   window.addEventListener("beforeunload", () => { destroyed = true; stopLoop(); disconnectSse(); });
 
   connectSse();

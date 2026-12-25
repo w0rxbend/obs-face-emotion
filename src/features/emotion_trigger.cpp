@@ -104,6 +104,10 @@ EmotionState EmotionTrigger::update_no_face(int64_t now_ms) {
         state_.emotion = kEmotionNames[5];
         state_.emoji = kEmotionEmojis[5];
         state_.confidence = 0.0f;
+        state_.valence = 0.0f;
+        state_.arousal = 0.0f;
+        ema_valence_ = 0.0f;
+        ema_arousal_ = 0.0f;
     }
     state_.enabled = true;
     state_.face_box.valid = false;
@@ -111,6 +115,23 @@ EmotionState EmotionTrigger::update_no_face(int64_t now_ms) {
     state_.timestamp_ms = now_ms;
     ++state_.seq;
     return state_;
+}
+
+void EmotionTrigger::clear_active() {
+    has_ema_ = false;
+    hold_until_ms_ = 0;
+    ema_probs_.fill(0.0f);
+    ema_valence_ = 0.0f;
+    ema_arousal_ = 0.0f;
+    state_.visible = false;
+    state_.emotion_index = 5;
+    state_.emotion = kEmotionNames[5];
+    state_.emoji = kEmotionEmojis[5];
+    state_.confidence = 0.0f;
+    state_.valence = 0.0f;
+    state_.arousal = 0.0f;
+    state_.face_box.valid = false;
+    state_.framed_box.valid = false;
 }
 
 NeutralCalibrator::NeutralCalibrator(int64_t duration_ms, float neutral_bias)

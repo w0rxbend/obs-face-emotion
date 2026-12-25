@@ -85,6 +85,7 @@ public:
     ReactionState trigger_manual(ReactionKind kind, int64_t now_ms);
 
     const ReactionState& state() const { return state_; }
+    const ReactionConfig& config() const { return cfg_; }
 
 private:
     ReactionConfig cfg_;

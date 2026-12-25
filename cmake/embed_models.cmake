@@ -44,48 +44,62 @@ function(smartcam_configure_embedded_models target_name)
         foreach(mname IN LISTS MODEL_NAMES)
             set(param_file "${CMAKE_CURRENT_SOURCE_DIR}/models/${mname}.ncnn.param")
             set(bin_file "${CMAKE_CURRENT_SOURCE_DIR}/models/${mname}.ncnn.bin")
-            if(EXISTS "${param_file}" AND EXISTS "${bin_file}")
-                string(REGEX REPLACE "[^A-Za-z0-9_]" "_" sym "${mname}")
-                list(APPEND MODEL_DEPS "${param_file}" "${bin_file}")
-                math(EXPR EMBEDDED_COUNT "${EMBEDDED_COUNT} + 1")
+            foreach(_model_path IN ITEMS "${param_file}" "${bin_file}")
+                if(NOT EXISTS "${_model_path}" OR IS_DIRECTORY "${_model_path}")
+                    message(FATAL_ERROR "SMARTCAM_EMBED_MODELS=ON requires non-directory model file '${_model_path}' for '${mname}'")
+                endif()
+                file(SIZE "${_model_path}" _model_size)
+                if(NOT _model_size GREATER 0)
+                    message(FATAL_ERROR "SMARTCAM_EMBED_MODELS=ON requires non-empty model file '${_model_path}' for '${mname}'")
+                endif()
+            endforeach()
 
-                string(APPEND ASM_LINES
-                    "\n    .balign 16\n"
-                    "    .global ofe_model_${sym}_param_start\n"
-                    "    .type ofe_model_${sym}_param_start, %object\n"
-                    "ofe_model_${sym}_param_start:\n"
-                    "    .incbin \"${param_file}\"\n"
-                    "    .byte 0\n"
-                    "    .global ofe_model_${sym}_param_end\n"
-                    "ofe_model_${sym}_param_end:\n"
-                    "    .size ofe_model_${sym}_param_start, . - ofe_model_${sym}_param_start\n"
-                    "\n    .balign 16\n"
-                    "    .global ofe_model_${sym}_bin_start\n"
-                    "    .type ofe_model_${sym}_bin_start, %object\n"
-                    "ofe_model_${sym}_bin_start:\n"
-                    "    .incbin \"${bin_file}\"\n"
-                    "    .global ofe_model_${sym}_bin_end\n"
-                    "ofe_model_${sym}_bin_end:\n"
-                    "    .size ofe_model_${sym}_bin_start, . - ofe_model_${sym}_bin_start\n"
-                )
+            string(REGEX REPLACE "[^A-Za-z0-9_]" "_" sym "${mname}")
+            string(REPLACE "\\" "\\\\" param_file_escaped "${param_file}")
+            string(REPLACE "\"" "\\\"" param_file_escaped "${param_file_escaped}")
+            string(REPLACE "\\" "\\\\" bin_file_escaped "${bin_file}")
+            string(REPLACE "\"" "\\\"" bin_file_escaped "${bin_file_escaped}")
+            list(APPEND MODEL_DEPS "${param_file}" "${bin_file}")
+            math(EXPR EMBEDDED_COUNT "${EMBEDDED_COUNT} + 1")
 
-                string(APPEND CPP_DECLS
-                    "extern const unsigned char ofe_model_${sym}_param_start[];\n"
-                    "extern const unsigned char ofe_model_${sym}_param_end[];\n"
-                    "extern const unsigned char ofe_model_${sym}_bin_start[];\n"
-                    "extern const unsigned char ofe_model_${sym}_bin_end[];\n"
-                )
+            string(APPEND ASM_LINES
+                "\n    .balign 16\n"
+                "    .global ofe_model_${sym}_param_start\n"
+                "    .hidden ofe_model_${sym}_param_start\n"
+                "    .type ofe_model_${sym}_param_start, %object\n"
+                "ofe_model_${sym}_param_start:\n"
+                "    .incbin \"${param_file_escaped}\"\n"
+                "    .byte 0\n"
+                "    .global ofe_model_${sym}_param_end\n"
+                "    .hidden ofe_model_${sym}_param_end\n"
+                "ofe_model_${sym}_param_end:\n"
+                "    .size ofe_model_${sym}_param_start, . - ofe_model_${sym}_param_start\n"
+                "\n    .balign 16\n"
+                "    .global ofe_model_${sym}_bin_start\n"
+                "    .hidden ofe_model_${sym}_bin_start\n"
+                "    .type ofe_model_${sym}_bin_start, %object\n"
+                "ofe_model_${sym}_bin_start:\n"
+                "    .incbin \"${bin_file_escaped}\"\n"
+                "    .global ofe_model_${sym}_bin_end\n"
+                "    .hidden ofe_model_${sym}_bin_end\n"
+                "ofe_model_${sym}_bin_end:\n"
+                "    .size ofe_model_${sym}_bin_start, . - ofe_model_${sym}_bin_start\n"
+            )
 
-                string(APPEND CPP_ENTRIES
-                    "        {\"${mname}\",\n"
-                    "         ofe_model_${sym}_param_start,\n"
-                    "         static_cast<size_t>(reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_param_end) - reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_param_start)) - 1,\n"
-                    "         ofe_model_${sym}_bin_start,\n"
-                    "         static_cast<size_t>(reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_bin_end) - reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_bin_start))},\n"
-                )
-            else()
-                message(FATAL_ERROR "SMARTCAM_EMBED_MODELS=ON requires model '${mname}' (${param_file} and ${bin_file})")
-            endif()
+            string(APPEND CPP_DECLS
+                "extern __attribute__((visibility(\"hidden\"))) const unsigned char ofe_model_${sym}_param_start[];\n"
+                "extern __attribute__((visibility(\"hidden\"))) const unsigned char ofe_model_${sym}_param_end[];\n"
+                "extern __attribute__((visibility(\"hidden\"))) const unsigned char ofe_model_${sym}_bin_start[];\n"
+                "extern __attribute__((visibility(\"hidden\"))) const unsigned char ofe_model_${sym}_bin_end[];\n"
+            )
+
+            string(APPEND CPP_ENTRIES
+                "        {\"${mname}\",\n"
+                "         ofe_model_${sym}_param_start,\n"
+                "         static_cast<size_t>(reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_param_end) - reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_param_start)) - 1,\n"
+                "         ofe_model_${sym}_bin_start,\n"
+                "         static_cast<size_t>(reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_bin_end) - reinterpret_cast<std::uintptr_t>(ofe_model_${sym}_bin_start))},\n"
+            )
         endforeach()
     endif()
 

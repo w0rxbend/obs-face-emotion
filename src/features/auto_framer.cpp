@@ -165,18 +165,25 @@ void AutoFramer::update_motion(bool has_face, float nx, float ny, float nh,
         return;
     }
 
+    const int64_t face_dt_ms = has_motion_prev_
+                                   ? saturating_sub_i64(now_ms, motion_prev_face_ms_)
+                                   : -1;
+    if (has_face && has_motion_prev_ && face_dt_ms < 4) {
+        state.motion_vx = clamp_finite(motion_vx_, -1.0f, 1.0f, 0.0f);
+        state.motion_vy = clamp_finite(motion_vy_, -1.0f, 1.0f, 0.0f);
+        state.motion_energy = clamp_finite(motion_energy_, 0.0f, 1.0f, 0.0f);
+        return;
+    }
+
     const int64_t decay_dt_ms = has_motion_update_
                                     ? saturating_sub_i64(now_ms, motion_last_update_ms_)
                                     : 0;
     const float decay_dt = (decay_dt_ms > 0)
                                ? std::clamp(static_cast<float>(decay_dt_ms) * 0.001f, 0.0f, 5.0f)
                                : 0.0f;
-    const int64_t face_dt_ms = has_motion_prev_
-                                   ? saturating_sub_i64(now_ms, motion_prev_face_ms_)
-                                   : -1;
     const float face_dt = (face_dt_ms > 0) ? (static_cast<float>(face_dt_ms) * 0.001f) : 0.0f;
 
-    if (has_face && has_motion_prev_ && face_dt >= 0.004f && face_dt < 0.35f) {
+    if (has_face && has_motion_prev_ && face_dt_ms >= 4 && face_dt_ms < 350) {
         auto deadband = [](float v, float db) {
             if (std::abs(v) <= db) return 0.0f;
             return (v > 0.0f) ? (v - db) : (v + db);
@@ -203,7 +210,7 @@ void AutoFramer::update_motion(bool has_face, float nx, float ny, float nh,
     }
 
     if (has_face) {
-        if (!has_motion_prev_ || now_ms >= motion_prev_face_ms_) {
+        if (!has_motion_prev_ || face_dt_ms >= 4) {
             motion_prev_x_ = nx;
             motion_prev_y_ = ny;
             motion_prev_h_ = nh;
@@ -564,10 +571,11 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
     res.state.timestamp_ms = now_ms;
     res.state.seq = ++seq_;
     populate_face_boxes(res.crop_px);
-    update_motion(has_face,
-                  has_face ? (last_face_cx_ / sw) : 0.5f,
-                  has_face ? (last_face_cy_ / sh) : 0.5f,
-                  has_face ? face_scale_filter_.value() : 0.25f,
+    const bool motion_has_face = has_face && !backwards_ts && face_scale_filter_.initialized();
+    update_motion(motion_has_face,
+                  motion_has_face ? (last_face_cx_ / sw) : 0.5f,
+                  motion_has_face ? (last_face_cy_ / sh) : 0.5f,
+                  motion_has_face ? face_scale_filter_.value() : 0.25f,
                   now_ms,
                   res.state);
 

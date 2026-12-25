@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 
@@ -85,11 +84,7 @@ public:
 
 private:
     void prepare_metadata(EmotionModelKind kind);
-    bool load_with_backend(bool use_vulkan, int cpu_threads,
-                           const std::function<bool(std::string&)>& load_net,
-                           std::string& err);
     bool probe_inference() const;
-    void warmup() const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;

@@ -27,7 +27,9 @@ struct CmdResult {
     std::string err;
 };
 
-CmdResult run_binary(const std::string& bin_path, const std::vector<std::string>& args) {
+CmdResult run_binary(const std::string& bin_path,
+                     const std::vector<std::string>& args,
+                     const std::filesystem::path& cwd = {}) {
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     CHECK(::pipe(out_pipe) == 0);
@@ -43,6 +45,9 @@ CmdResult run_binary(const std::string& bin_path, const std::vector<std::string>
         ::close(out_pipe[1]);
         ::close(err_pipe[0]);
         ::close(err_pipe[1]);
+        if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+            _exit(126);
+        }
 
         std::vector<char*> argv;
         argv.reserve(args.size() + 2);
@@ -96,7 +101,7 @@ CmdResult run_binary(const std::string& bin_path, const std::vector<std::string>
 
 int main(int argc, char** argv) {
     CHECK(argc >= 2);
-    const std::string bin = argv[1];
+    const std::string bin = std::filesystem::absolute(argv[1]).string();
     CHECK(std::filesystem::exists(bin));
 
 #ifndef SMARTCAM_MODELS_DIR
@@ -289,6 +294,45 @@ int main(int argc, char** argv) {
 
             std::filesystem::remove_all(partial_dir, ec);
         }
+    }
+
+    // 9. Lazy models_dir resolution (R04-05) + boundary-clamped runtime flags on --image
+    {
+        const auto isolated_cwd = tmp_dir / ("smartcam_b04_isolated_cwd_" + tag);
+        std::filesystem::create_directories(isolated_cwd, ec);
+        CHECK(!ec);
+
+        // Zero models enabled succeeds from an isolated cwd with no models/ directory
+        const auto r_zero = run_binary(bin, {
+            "--camera",
+            "--no-auto-frame",
+            "--no-emotion",
+            "--no-reactions",
+            "--image", valid_jpg.string(),
+        }, isolated_cwd);
+        CHECK(r_zero.exit_code == 0);
+        CHECK(r_zero.out.find("Loaded models : none") != std::string::npos);
+
+        // Embedded models load cleanly from .rodata in an isolated cwd with boundary-clamped options
+        if (has_embedded_models) {
+            const auto r_emb = run_binary(bin, {
+                "--cpu",
+                "--threshold", "0.2",
+                "--hysteresis", "0.5",
+                "--reaction-hold-ms", "50",
+                "--reaction-cooldown-ms", "99999",
+                "--calibrate",
+                "--calibrate-ms", "10",
+                "--frame-smooth", "0.0",
+                "--image", valid_jpg.string(),
+            }, isolated_cwd);
+            CHECK(r_emb.exit_code == 0);
+            CHECK(r_emb.out.find("Loaded models :") != std::string::npos);
+            CHECK(r_emb.out.find("No face detected in ") != std::string::npos);
+            CHECK(r_emb.out.find("Hands detected:") != std::string::npos);
+        }
+
+        std::filesystem::remove_all(isolated_cwd, ec);
     }
 
     std::filesystem::remove(valid_jpg, ec);

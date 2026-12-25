@@ -69,6 +69,7 @@
         vfxEngine.resume();
       } else {
         vfxEngine.pause();
+        vfxEngine.clear();
       }
     }
 
@@ -82,6 +83,7 @@
       }
     } else {
       stopGimbalLoop();
+      clearGimbalPointer();
     }
 
     maskDemoActive = activeTab === "masks" && canRun;
@@ -95,6 +97,7 @@
       }
     } else {
       stopMaskDemoLoop();
+      clearMaskPointer(false);
       releaseMaskRingBuf();
       maskParticles.length = 0;
     }
@@ -114,10 +117,13 @@
       p.classList.toggle("active", on);
       p.hidden = !on;
     });
-    if (tabId !== "gimbal") stopGimbalLoop();
-    if (tabId !== "masks") stopMaskDemoLoop();
-    if (tabId === "reactions" && vfxEngine) {
-      requestAnimationFrame(() => vfxEngine.resize());
+    if (tabId !== "gimbal") {
+      stopGimbalLoop();
+      clearGimbalPointer();
+    }
+    if (tabId !== "masks") {
+      stopMaskDemoLoop();
+      clearMaskPointer(false);
     }
     syncPlaygroundLoops();
   }
@@ -255,7 +261,18 @@
 
   let gimbalShape = "rect";
   let gimbalRaf = null;
+  let gimbalSingleRaf = null;
   let gimbalLast = performance.now();
+
+  function scheduleGimbalReducedRedraw() {
+    if (!reducedMotion || !gimbalActive || document.hidden || gimbalSingleRaf !== null) return;
+    gimbalSingleRaf = requestAnimationFrame((ts) => {
+      gimbalSingleRaf = null;
+      if (reducedMotion && gimbalActive && !document.hidden) {
+        renderGimbal(ts, true);
+      }
+    });
+  }
 
   const sim = {
     // Simulated face in normalized sensor coords [0..1]
@@ -328,7 +345,7 @@
       sim.faceX = nx;
       sim.faceY = ny;
       sim.pointerInside = true;
-      if (reducedMotion && gimbalActive) renderGimbal(performance.now(), true);
+      scheduleGimbalReducedRedraw();
     };
     sensorCanvas.addEventListener("pointermove", updateFromEvent);
     sensorCanvas.addEventListener("pointerdown", updateFromEvent);
@@ -401,6 +418,7 @@
   }
 
   function renderGimbal(now, singleShot = false) {
+    if (!singleShot) gimbalRaf = null;
     const dt = singleShot ? 0.016 : Math.min(0.05, Math.max(0.001, (now - gimbalLast) * 0.001));
     gimbalLast = now;
 
@@ -612,11 +630,30 @@
         octx.stroke();
       } else if (gimbalShape === "flame" || gimbalShape === "fireball") {
         octx.save();
+        octx.globalCompositeOperation = "lighter";
+        octx.shadowBlur = 0;
+        octx.lineJoin = "round";
+        octx.lineCap = "round";
         traceGimbalMask(1.0);
-        octx.shadowColor = "rgba(255, 82, 20, 0.9)";
-        octx.shadowBlur = 14;
-        octx.strokeStyle = "rgba(255, 196, 64, 0.9)";
-        octx.lineWidth = 3.2;
+
+        octx.strokeStyle = "rgba(255, 72, 16, 0.20)";
+        octx.lineWidth = 18;
+        octx.stroke();
+
+        octx.strokeStyle = "rgba(255, 72, 16, 0.34)";
+        octx.lineWidth = 11;
+        octx.stroke();
+
+        octx.strokeStyle = "rgba(255, 102, 20, 0.72)";
+        octx.lineWidth = 5.5;
+        octx.stroke();
+
+        octx.strokeStyle = "rgba(255, 204, 64, 0.88)";
+        octx.lineWidth = 2.8;
+        octx.stroke();
+
+        octx.strokeStyle = "rgba(255, 250, 224, 0.94)";
+        octx.lineWidth = 1.4;
         octx.stroke();
         octx.restore();
       }
@@ -652,6 +689,10 @@
     if (gimbalRaf !== null) {
       cancelAnimationFrame(gimbalRaf);
       gimbalRaf = null;
+    }
+    if (gimbalSingleRaf !== null) {
+      cancelAnimationFrame(gimbalSingleRaf);
+      gimbalSingleRaf = null;
     }
   }
 
@@ -705,7 +746,18 @@
   let maskIntensity = 1.1;
   let maskDpr = 1;
   let maskRaf = null;
+  let maskSingleRaf = null;
   let maskLast = performance.now();
+
+  function scheduleMaskReducedRedraw() {
+    if (!reducedMotion || !maskDemoActive || document.hidden || maskSingleRaf !== null) return;
+    maskSingleRaf = requestAnimationFrame((ts) => {
+      maskSingleRaf = null;
+      if (reducedMotion && maskDemoActive && !document.hidden) {
+        renderMaskDemo(ts, true);
+      }
+    });
+  }
   let maskPhase = 0;
   let lastMaskPct = -1;
 
@@ -736,8 +788,8 @@
     const cssH = Math.round(rect.height || maskCanvas.clientHeight || 0);
     if (cssW <= 0 || cssH <= 0) return false;
     const nextDpr = Math.min(2, window.devicePixelRatio || 1);
-    const targetW = Math.floor(cssW * nextDpr);
-    const targetH = Math.floor(cssH * nextDpr);
+    const targetW = Math.max(1, Math.floor(cssW * nextDpr));
+    const targetH = Math.max(1, Math.floor(cssH * nextDpr));
     const dprChanged = maskDpr !== nextDpr;
     maskDpr = nextDpr;
     if (maskCanvas.width !== targetW || maskCanvas.height !== targetH || dprChanged) {
@@ -758,8 +810,12 @@
 
   const onMaskResize = () => {
     if (maskDemoActive) {
-      if (resizeMaskCanvas() && reducedMotion) {
-        renderMaskDemo(performance.now(), true);
+      if (resizeMaskCanvas()) {
+        if (reducedMotion) {
+          renderMaskDemo(performance.now(), true);
+        } else {
+          startMaskDemoLoop();
+        }
       }
     }
   };
@@ -853,7 +909,7 @@
       mp.faceX = 0.5 + (nx - 0.5) * 0.16;
       mp.faceY = 0.5 + (ny - 0.5) * 0.14;
       mp.lts = now;
-      if (reducedMotion && maskDemoActive) renderMaskDemo(now, true);
+      scheduleMaskReducedRedraw();
     };
     maskCanvas.addEventListener("pointermove", onPtr);
     maskCanvas.addEventListener("pointerdown", onPtr);
@@ -874,8 +930,8 @@
   }
 
   function renderMaskDemo(now, singleShot = false) {
+    if (!singleShot) maskRaf = null;
     if (!maskCanvas || maskCanvas.width <= 0 || maskCanvas.height <= 0) {
-      maskRaf = null;
       return;
     }
     const dt = singleShot ? 0.016 : Math.min(0.05, Math.max(0.001, (now - maskLast) * 0.001));
@@ -1097,22 +1153,42 @@
       maskRingCtx.fillStyle = bg;
       maskRingCtx.fillRect(0, 0, mw, mh);
       if (maskStyle !== "fluid") drawTongues(maskRingCtx);
+      const isFluid = maskStyle === "fluid";
+      const auraScale = (1.0 + 0.45 * act) * maskDpr * maskIntensity;
       maskRingCtx.save();
+      maskRingCtx.globalCompositeOperation = "lighter";
+      maskRingCtx.shadowBlur = 0;
+      maskRingCtx.lineJoin = "round";
+      maskRingCtx.lineCap = "round";
       tracePts(maskRingCtx);
-      maskRingCtx.shadowColor = mRgba(pal.glow, 0.9);
-      maskRingCtx.shadowBlur = (16 + 16 * act) * maskDpr;
-      maskRingCtx.strokeStyle = mRgba(pal.mid, 0.85);
-      maskRingCtx.lineWidth = (maskStyle === "fluid" ? 6.5 : 9) * maskDpr * maskIntensity;
+
+      maskRingCtx.strokeStyle = mRgba(pal.glow, isFluid ? 0.16 : 0.22);
+      maskRingCtx.lineWidth = (isFluid ? 24 : 30) * auraScale;
       maskRingCtx.stroke();
+
+      maskRingCtx.strokeStyle = mRgba(pal.glow, isFluid ? 0.28 : 0.36);
+      maskRingCtx.lineWidth = (isFluid ? 14 : 18) * auraScale;
+      maskRingCtx.stroke();
+
+      maskRingCtx.strokeStyle = mRgba(pal.mid, 0.78);
+      maskRingCtx.lineWidth = (isFluid ? 7 : 10) * maskDpr * maskIntensity;
+      maskRingCtx.stroke();
+
+      maskRingCtx.strokeStyle = mRgba(pal.inner, 0.90);
+      maskRingCtx.lineWidth = (isFluid ? 3.5 : 5) * maskDpr * maskIntensity;
+      maskRingCtx.stroke();
+
       maskRingCtx.strokeStyle = mRgba(pal.core, 0.95);
-      maskRingCtx.lineWidth = 2.2 * maskDpr;
+      maskRingCtx.lineWidth = (isFluid ? 1.8 : 2.4) * maskDpr;
       maskRingCtx.stroke();
       maskRingCtx.restore();
+
       maskRingCtx.save();
       maskRingCtx.globalCompositeOperation = "destination-out";
+      const cutoutInset = (isFluid ? 3.0 : 4.5) * maskDpr;
       maskRingCtx.beginPath();
       for (let i = 0; i < pts.length; i++) {
-        const ir = Math.max(0, pts[i].r - 4 * maskDpr);
+        const ir = Math.max(0, pts[i].r - cutoutInset);
         const ix = cx + Math.cos(pts[i].th) * ir;
         const iy = cy + Math.sin(pts[i].th) * ir;
         if (i === 0) maskRingCtx.moveTo(ix, iy);
@@ -1149,27 +1225,44 @@
       drawStylizedPerson(mc, mp.faceX * mw, mp.faceY * mh + (maskStyle === "flame" ? 16 * maskDpr : 0), r0 * 0.92, false);
       mc.restore();
 
+      const isFluid = maskStyle === "fluid";
+      const auraScale = (1.0 + 0.45 * act) * maskDpr * maskIntensity;
       mc.save();
       mc.globalCompositeOperation = "lighter";
+      mc.shadowBlur = 0;
+      mc.lineJoin = "round";
+      mc.lineCap = "round";
       tracePts(mc);
-      mc.shadowColor = mRgba(pal.glow, 0.92);
-      mc.shadowBlur = (16 + 16 * act) * maskDpr;
-      mc.strokeStyle = mRgba(pal.mid, maskStyle === "fluid" ? 0.65 : 0.85);
-      mc.lineWidth = (maskStyle === "fluid" ? 5.5 : 8) * maskDpr * maskIntensity;
+
+      mc.strokeStyle = mRgba(pal.glow, isFluid ? 0.14 : 0.20);
+      mc.lineWidth = (isFluid ? 22 : 28) * auraScale;
       mc.stroke();
-      mc.shadowBlur = 6 * maskDpr;
-      mc.strokeStyle = mRgba(pal.inner, 0.9);
-      mc.lineWidth = 3.5 * maskDpr;
+
+      mc.strokeStyle = mRgba(pal.glow, isFluid ? 0.24 : 0.34);
+      mc.lineWidth = (isFluid ? 13 : 17) * auraScale;
       mc.stroke();
-      mc.strokeStyle = mRgba(pal.core, 0.95);
-      mc.lineWidth = 1.6 * maskDpr;
+
+      mc.strokeStyle = mRgba(pal.mid, isFluid ? 0.56 : 0.72);
+      mc.lineWidth = (isFluid ? 6.5 : 9.5) * maskDpr * maskIntensity;
       mc.stroke();
-      if (maskStyle === "fireball" && speed > 0.15) {
-        mc.strokeStyle = mRgba(pal.core, Math.min(0.85, speed * 0.85));
-        mc.lineWidth = (3.5 + speed * 3.5) * maskDpr;
-        mc.lineCap = "round";
+
+      mc.strokeStyle = mRgba(pal.inner, 0.86);
+      mc.lineWidth = (isFluid ? 3.2 : 4.6) * maskDpr * maskIntensity;
+      mc.stroke();
+
+      mc.strokeStyle = mRgba(pal.core, 0.92);
+      mc.lineWidth = (isFluid ? 1.5 : 2.0) * maskDpr;
+      mc.stroke();
+
+      if (maskStyle === "fireball" && speed > 0.14) {
+        mc.strokeStyle = mRgba(pal.glow, Math.min(0.32, speed * 0.35));
+        mc.lineWidth = (10 + speed * 8) * maskDpr;
         mc.beginPath();
         mc.arc(cx, cy, r0 * 0.98, moveAngle - 0.68, moveAngle + 0.68);
+        mc.stroke();
+
+        mc.strokeStyle = mRgba(pal.core, Math.min(0.8, speed * 0.8));
+        mc.lineWidth = (3.5 + speed * 4) * maskDpr;
         mc.stroke();
       }
       mc.restore();
@@ -1202,6 +1295,10 @@
     if (maskRaf !== null) {
       cancelAnimationFrame(maskRaf);
       maskRaf = null;
+    }
+    if (maskSingleRaf !== null) {
+      cancelAnimationFrame(maskSingleRaf);
+      maskSingleRaf = null;
     }
   }
 
@@ -1358,30 +1455,79 @@
 
   let currentRoute = "/camera";
   let currentVals = {};
+  let builderControlEls = {};
 
-  function updateBuilderUrl() {
+  function isDynamicCameraShape(s) {
+    return s === "fluid" || s === "flame" || s === "fireball";
+  }
+
+  function setBuilderOptionDisabled(key, disabled) {
+    const entry = builderControlEls[key];
+    if (!entry) return;
+    entry.input.disabled = disabled;
+    entry.label.classList.toggle("is-disabled", disabled);
+  }
+
+  function updateBuilderUrl(changedKey = "") {
     const cfg = ROUTE_CONFIG[currentRoute];
     const params = new URLSearchParams();
-    const isFluidCamera = currentRoute === "/camera" && currentVals.shape === "fluid";
-    const autoFluidBorder = isFluidCamera && Boolean(currentVals.palette) && !currentVals.border;
+    let isFluidCamera = false;
+    let autoFluidBorder = false;
+    const disabledKeys = new Set();
+
+    if (currentRoute === "/camera") {
+      const dynamicShape = isDynamicCameraShape(currentVals.shape);
+      isFluidCamera = currentVals.shape === "fluid";
+
+      if (!dynamicShape) {
+        disabledKeys.add("border");
+        disabledKeys.add("palette");
+      } else {
+        if (isFluidCamera) {
+          if (changedKey === "border" && !currentVals.border) {
+            if (currentVals.palette) {
+              currentVals.palette = "";
+              if (builderControlEls.palette) builderControlEls.palette.input.value = "";
+            }
+          } else if (Boolean(currentVals.palette) && !currentVals.border) {
+            currentVals.border = "1";
+            if (builderControlEls.border) builderControlEls.border.input.value = "1";
+            autoFluidBorder = true;
+          }
+        }
+        if (currentVals.border === "0") {
+          disabledKeys.add("palette");
+        }
+      }
+    } else if (currentRoute === "/emotion") {
+      if (!currentVals.track) {
+        disabledKeys.add("framed");
+        disabledKeys.add("mirror");
+      }
+    } else if (currentRoute === "/mask") {
+      const effectiveStyle = currentVals.style || "fluid";
+      const effectiveMode = currentVals.mode || (effectiveStyle === "fluid" ? "mask" : "fire");
+      if (effectiveMode === "mask") {
+        disabledKeys.add("palette");
+      }
+    }
 
     cfg.options.forEach((opt) => {
+      const isDisabled = disabledKeys.has(opt.key);
+      setBuilderOptionDisabled(opt.key, isDisabled);
+      if (isDisabled) return;
       const val = currentVals[opt.key];
       if (opt.type === "bool" && val) {
         params.set(opt.key, "1");
-      } else if (opt.type === "select") {
-        if (val) {
-          params.set(opt.key, val);
-        } else if (opt.key === "border" && autoFluidBorder) {
-          params.set("border", "1");
-        }
+      } else if (opt.type === "select" && val) {
+        params.set(opt.key, val);
       }
     });
 
     let tip = cfg.tip;
     if (isFluidCamera) {
       if (autoFluidBorder) {
-        tip = "Tip: shape=fluid needs border=1 for its colored liquid aura, so border=1 was added automatically for your selected palette (set border: 0 to hide the aura).";
+        tip = "Tip: shape=fluid needs border=1 for its colored liquid aura, so border was set to 1 for your selected palette (set border: 0 to hide the aura).";
       } else if (!currentVals.border) {
         tip = "Tip: shape=fluid renders a borderless organic clip by default — set border: 1 (or choose a palette) to enable its colored liquid aura.";
       } else if (currentVals.border === "0") {
@@ -1403,6 +1549,7 @@
     currentRoute = route;
     const cfg = ROUTE_CONFIG[route];
     currentVals = {};
+    builderControlEls = {};
     cfg.options.forEach((opt) => { currentVals[opt.key] = opt.def; });
 
     routeOpts.forEach((btn) => {
@@ -1422,10 +1569,11 @@
           cb.checked = !!opt.def;
           cb.addEventListener("change", () => {
             currentVals[opt.key] = cb.checked;
-            updateBuilderUrl();
+            updateBuilderUrl(opt.key);
           });
           lbl.appendChild(cb);
           lbl.appendChild(document.createTextNode(opt.label));
+          builderControlEls[opt.key] = { label: lbl, input: cb };
           builderControls.appendChild(lbl);
         } else if (opt.type === "select") {
           const wrap = document.createElement("label");
@@ -1442,9 +1590,10 @@
           sel.value = opt.def;
           sel.addEventListener("change", () => {
             currentVals[opt.key] = sel.value;
-            updateBuilderUrl();
+            updateBuilderUrl(opt.key);
           });
           wrap.appendChild(sel);
+          builderControlEls[opt.key] = { label: wrap, input: sel };
           builderControls.appendChild(wrap);
         }
       });

@@ -177,14 +177,18 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
 
   function drawGlow(c, hex, x, y, radius, alpha) {
     if (alpha <= 0.005 || radius <= 0.5) return;
+    const prevAlpha = c.globalAlpha;
     c.globalAlpha = alpha;
     c.drawImage(getGlowSprite(hex), x - radius, y - radius, radius * 2, radius * 2);
+    c.globalAlpha = prevAlpha;
   }
 
   function drawSoftHalo(c, hex, x, y, radius, alpha) {
     if (alpha <= 0.005 || radius <= 0.5) return;
+    const prevAlpha = c.globalAlpha;
     c.globalAlpha = alpha;
     c.drawImage(getSoftHalo(hex), x - radius, y - radius, radius * 2, radius * 2);
+    c.globalAlpha = prevAlpha;
   }
 
   function drawStarGlint(c, x, y, radius, alpha, rot) {
@@ -1869,6 +1873,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         this.age += dt;
         const t = this.age;
         const r = Math.min(W, H) * 0.112;
+        if (r <= 0.5) return;
 
         // Damped spring pop-in
         let scale = 1.0;
@@ -2004,7 +2009,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
         ctx.strokeStyle = rimGrad;
         ctx.lineWidth = Math.max(2.0, r * 0.044);
         ctx.beginPath();
-        ctx.arc(0, 0, r - ctx.lineWidth * 0.35, 0, TAU);
+        ctx.arc(0, 0, Math.max(0, r - ctx.lineWidth * 0.35), 0, TAU);
         ctx.stroke();
 
         ctx.restore();
@@ -2032,6 +2037,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   let destroyed = false;
 
   function draw(now) {
+    rafId = null;
     const dt = Math.min(0.05, Math.max(0.0, (now - lastTs) * 0.001));
     lastTs = now;
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -2155,7 +2161,23 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
     }
   });
 
-  window.addEventListener("pagehide", () => { destroyed = true; stopLoop(); disconnect(); });
+  window.addEventListener("pagehide", (ev) => {
+    if (!ev || !ev.persisted) destroyed = true;
+    stopLoop();
+    if (ev && ev.persisted) {
+      effects.length = 0;
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+    }
+    disconnect();
+  });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev && ev.persisted && !destroyed && !document.hidden) {
+      retryDelayMs = 500;
+      connect();
+      startLoop();
+    }
+  });
   window.addEventListener("beforeunload", () => { destroyed = true; stopLoop(); disconnect(); });
 
   if (debugMode) {

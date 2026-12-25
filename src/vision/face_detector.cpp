@@ -225,6 +225,39 @@ struct FaceDetector::Impl {
     std::array<ScrfdAnchor, 2> scrfd_anchors8{};
     std::array<ScrfdAnchor, 2> scrfd_anchors16{};
     std::array<ScrfdAnchor, 2> scrfd_anchors32{};
+
+    struct BackendParams {
+        const std::string& model_name;
+        bool use_vulkan = false;
+        int cpu_threads = 1;
+    };
+
+    template <typename LoadNetFn, typename ProbeFn>
+    bool load_with_backend(const BackendParams& params,
+                           LoadNetFn&& load_net,
+                           ProbeFn&& probe,
+                           std::string& err) {
+        return load_ncnn_with_fallback(
+            params.use_vulkan, params.cpu_threads,
+            [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
+                apply_ncnn_options(net, cfg);
+                if (!load_net(attempt_err)) {
+                    return false;
+                }
+                const int probe_passes = net.opt.use_vulkan_compute ? 3 : 1;
+                for (int pass = 0; pass < probe_passes; ++pass) {
+                    if (!probe()) {
+                        attempt_err = (pass == 0 ? "Face detector inference probe failed for "
+                                                 : "Face detector Vulkan warmup probe failed for ") +
+                                      params.model_name;
+                        return false;
+                    }
+                }
+                return true;
+            },
+            [&]() { net.clear(); },
+            err);
+    }
 };
 
 FaceDetector::FaceDetector() : impl_(std::make_unique<Impl>()) {
@@ -324,50 +357,6 @@ bool FaceDetector::probe_inference() const {
     return valid_pair(s8, b8, k8) && valid_pair(s16, b16, k16) && valid_pair(s32, b32, k32);
 }
 
-void FaceDetector::warmup() const {
-    // probe_inference() already ran one pass inside load_ncnn_with_fallback().
-    // Extra warmup passes are only needed when Vulkan compute is active to settle pipelines.
-    if (!impl_->net.opt.use_vulkan_compute) {
-        return;
-    }
-    for (int i = 0; i < 2; ++i) {
-        (void)probe_inference();
-    }
-}
-
-bool FaceDetector::load_with_backend(bool use_vulkan, int cpu_threads,
-                                     const std::function<bool(std::string&)>& load_net,
-                                     std::string& err) {
-    err.clear();
-    const bool ok = load_ncnn_with_fallback(
-        use_vulkan, cpu_threads,
-        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-            apply_ncnn_options(impl_->net, cfg);
-            if (!load_net(attempt_err)) {
-                return false;
-            }
-            if (!probe_inference()) {
-                attempt_err = "Face detector inference probe failed for " + model_name_;
-                return false;
-            }
-            return true;
-        },
-        [&]() { impl_->net.clear(); },
-        err);
-
-    if (!ok) {
-        loaded_ = false;
-        model_name_.clear();
-        backend_label_.clear();
-        return false;
-    }
-
-    loaded_ = true;
-    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
-    warmup();
-    return true;
-}
-
 bool FaceDetector::load(FaceModelKind kind, const std::string& param_path, const std::string& bin_path,
                         bool use_vulkan, int cpu_threads, std::string& err, int target_size) {
     err.clear();
@@ -376,12 +365,21 @@ bool FaceDetector::load(FaceModelKind kind, const std::string& param_path, const
     backend_label_.clear();
     prepare_metadata(kind, target_size);
 
-    return load_with_backend(
-        use_vulkan, cpu_threads,
+    const bool ok = impl_->load_with_backend(
+        {model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_files(impl_->net, param_path, bin_path, "face detector", attempt_err);
         },
+        [&]() { return probe_inference(); },
         err);
+    if (!ok) {
+        model_name_.clear();
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
+    return true;
 }
 
 bool FaceDetector::load_from_memory(FaceModelKind kind, const EmbeddedModelData& model,
@@ -398,14 +396,23 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const EmbeddedModelData&
         return false;
     }
 
-    return load_with_backend(
-        use_vulkan, cpu_threads,
+    const bool ok = impl_->load_with_backend(
+        {model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_memory(impl_->net,
                                         reinterpret_cast<const char*>(model.param_data), model.param_size,
                                         model.bin_data, model.bin_size, model_name_.c_str(), attempt_err);
         },
+        [&]() { return probe_inference(); },
         err);
+    if (!ok) {
+        model_name_.clear();
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label(model_name_, impl_->net);
+    return true;
 }
 
 bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,

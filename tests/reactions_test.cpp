@@ -797,6 +797,244 @@ int main() {
             auto r6 = st2.update({}, 1280, 720, kI64Max);
             CHECK(std::isfinite(r6.hold_progress));
         }
+
+        // (e) Overlap-band mutual exclusion (Peace/RockOn vs OpenPalm), float32 overflow guards,
+        //     trigger_manual cooldown monotonicity, and ReactionTrigger::config() getter
+        {
+            // Helper: place a finger in the FingerState overlap band where BOTH extended && curled are true:
+            // d_tip > d_pip * 1.06 and < d_pip * 1.12, d_tip > d_mcp * 1.22, straight > 0.25 and < 0.35.
+            auto make_overlap_finger = [](HandLandmarks& h, int mcp) {
+                const float wx = h.points[0].x;
+                const float wy = h.points[0].y;
+                const float mx = h.points[mcp].x;
+                const float my = h.points[mcp].y;
+                // Place PIP directly above MCP, then bend TIP slightly so straightness ~= 0.30 (in (0.25, 0.35))
+                // while d_tip > d_pip * 1.15 and d_tip > d_mcp * 1.50 (so extended == true && curled == true).
+                const float px = mx;
+                const float py = my - 45.0f;
+                h.points[mcp + 1] = {px, py, 0.0f};
+                h.points[mcp + 2] = {px + 20.0f, py - 8.0f, 0.0f};
+                // Vector (mcp->pip) = (0, -45). Choose (pip->tip) with cos(theta) = 0.30:
+                // dx = 50 * sqrt(1 - 0.09) ~= 47.7, dy = -50 * 0.30 = -15.0 (still moving further from wrist)
+                const float dir = (mx >= wx) ? 1.0f : -1.0f;
+                h.points[mcp + 3] = {px + dir * 47.7f, py - 15.0f, 0.0f};
+                (void)wy;
+            };
+
+            // Index + middle clearly extended, ring + pinky in overlap band -> OpenPalm (NOT Peace!)
+            HandLandmarks overlap_peace = make_peace(400.0f, 360.0f);
+            make_overlap_finger(overlap_peace, 13);
+            make_overlap_finger(overlap_peace, 17);
+            CHECK(classify_hand_pose(overlap_peace) == HandPose::OpenPalm);
+
+            // Index + pinky clearly extended, middle + ring in overlap band -> OpenPalm (NOT RockOn!)
+            HandLandmarks overlap_rock = make_rock_on(400.0f, 360.0f);
+            make_overlap_finger(overlap_rock, 9);
+            make_overlap_finger(overlap_rock, 13);
+            CHECK(classify_hand_pose(overlap_rock) == HandPose::OpenPalm);
+
+            // Large finite coordinates (scale = 1e20f) where un-normalized dot product overflows float32:
+            // joint_straightness() normalizes before multiplying so pose classification still succeeds!
+            auto huge_scale = [](const HandLandmarks& src, float factor) {
+                HandLandmarks out = src;
+                for (auto& p : out.points) {
+                    p.x = (p.x - 400.0f) * factor;
+                    p.y = (p.y - 360.0f) * factor;
+                }
+                return out;
+            };
+            CHECK(classify_hand_pose(huge_scale(make_peace(400.0f, 360.0f), 1e20f)) == HandPose::Peace);
+            CHECK(classify_hand_pose(huge_scale(make_thumbs_up(400.0f, 360.0f), 1e20f)) == HandPose::ThumbsUp);
+            CHECK(classify_hand_pose(huge_scale(make_rock_on(400.0f, 360.0f), 1e20f)) == HandPose::RockOn);
+
+            // is_two_hand_heart() with huge coordinates where (a + b) or (thumb_mid_y - idx_mid_y) would overflow
+            {
+                auto [ha, hb] = make_two_hand_heart(640.0f, 360.0f);
+                // Shift both hands to y ~= +2.5e38f (a.y + b.y overflows float32, but 0.5*a + 0.5*b stays finite)
+                // Also test thumb_mid_y - idx_mid_y overflow -> fails closed
+                ha.points[8].y = -2.5e38f;
+                hb.points[8].y = -2.5e38f;
+                ha.points[4].y = +2.5e38f;
+                hb.points[4].y = +2.5e38f;
+                CHECK(!is_two_hand_heart(ha, hb));
+            }
+
+            // ReactionTrigger::config() returns clamped runtime config
+            ReactionConfig raw_cfg;
+            raw_cfg.hold_ms = 50;
+            raw_cfg.cooldown_ms = 99999;
+            raw_cfg.duration_ms = 100;
+            raw_cfg.flicker_ms = -5;
+            raw_cfg.release_ms = 99999;
+            ReactionTrigger cfg_trig(raw_cfg);
+            CHECK(cfg_trig.config().hold_ms == 150);
+            CHECK(cfg_trig.config().cooldown_ms == 15000);
+            CHECK(cfg_trig.config().duration_ms == 500);
+            CHECK(cfg_trig.config().flicker_ms == 0);
+            CHECK(cfg_trig.config().release_ms == 3000);
+
+            // trigger_manual() must NEVER shorten an active gesture cooldown
+            ReactionConfig cd_cfg;
+            cd_cfg.hold_ms = 300;
+            cd_cfg.cooldown_ms = 4000;
+            cd_cfg.duration_ms = 1000;
+            cd_cfg.release_ms = 200;
+            ReactionTrigger cd_trig(cd_cfg);
+
+            // Fire gesture at t=1300 -> cooldown_until_ms_ = 5300
+            CHECK(!cd_trig.update({pc1}, 1280, 720, 1000).active);
+            auto gf = cd_trig.update({pc1}, 1280, 720, 1300);
+            CHECK(gf.active && gf.trigger_id == 1);
+            // Release hands for >= 200ms so wait_release_ is cleared
+            cd_trig.update({}, 1280, 720, 1400);
+            cd_trig.update({}, 1280, 720, 1650);
+            // Manual preview trigger at t=1700: next_cd = 1700 + 2000 = 3700 < 5300 -> must keep 5300!
+            auto mf = cd_trig.trigger_manual(ReactionKind::Hearts, 1700);
+            CHECK(mf.active && mf.reaction == ReactionKind::Hearts && mf.trigger_id == 2);
+            // At t=4000 (past 3700, before 5300), gesture must STILL be blocked by cooldown!
+            auto blocked = cd_trig.update({tu1}, 1280, 720, 4000);
+            CHECK(blocked.hold_progress == 0.0f && blocked.trigger_id == 2);
+            // At t=5300, cooldown expires and gesture starts holding cleanly
+            auto unblocked = cd_trig.update({tu1}, 1280, 720, 5300);
+            CHECK(unblocked.candidate_id == "thumbs_up");
+            auto gf2 = cd_trig.update({tu1}, 1280, 720, 5600);
+            CHECK(gf2.active && gf2.reaction == ReactionKind::ThumbsUp && gf2.trigger_id == 3);
+
+            // First-ever trigger_manual at negative timestamp (had_prev == false) sets cooldown to now + cooldown/2
+            ReactionTrigger neg_trig(cd_cfg);
+            auto nm = neg_trig.trigger_manual(ReactionKind::Hearts, -5000);
+            CHECK(nm.active && nm.trigger_id == 1);
+            // next_cd = -5000 + 2000 = -3000; at t=-2900 (still negative!) cooldown is already expired
+            auto n_arm = neg_trig.update({tu1}, 1280, 720, -2900);
+            CHECK(n_arm.candidate_id == "thumbs_up");
+            auto n_fire = neg_trig.update({tu1}, 1280, 720, -2600);
+            CHECK(n_fire.active && n_fire.reaction == ReactionKind::ThumbsUp && n_fire.trigger_id == 2);
+
+            // (f) B07 coverage expansion: 3-finger FingerState overlap-band non-false-trigger,
+            //     trigger_manual() duration expiry & exact half-cooldown, 3-hand update(),
+            //     and collapsed / huge-coordinate (+/-3e38f) fail-closed tests
+
+            // 3-finger overlap-band cases must NEVER false-trigger Peace, RockOn, or ThumbsUp
+            {
+                // 3 fingers extended (index, middle, ring) + pinky in overlap band -> OpenPalm (NOT Peace)
+                HandLandmarks three_plus_ov = make_open_palm(400.0f, 360.0f);
+                make_overlap_finger(three_plus_ov, 17);
+                CHECK(classify_hand_pose(three_plus_ov) == HandPose::OpenPalm);
+                CHECK(detect_reaction_candidate({three_plus_ov}) == ReactionKind::None);
+
+                // Index + middle extended, ring in overlap band, pinky curled -> Unknown (NOT Peace)
+                HandLandmarks peace_3f = make_peace(400.0f, 360.0f);
+                make_overlap_finger(peace_3f, 13);
+                CHECK(classify_hand_pose(peace_3f) == HandPose::Unknown);
+                CHECK(detect_reaction_candidate({peace_3f}) == ReactionKind::None);
+
+                // Index + pinky extended, middle in overlap band, ring curled -> Unknown (NOT RockOn)
+                HandLandmarks rock_3f = make_rock_on(400.0f, 360.0f);
+                make_overlap_finger(rock_3f, 9);
+                CHECK(classify_hand_pose(rock_3f) == HandPose::Unknown);
+                CHECK(detect_reaction_candidate({rock_3f}) == ReactionKind::None);
+
+                // ThumbsUp with 1 finger (ring) in overlap band -> Unknown (NOT ThumbsUp, NOT Fist)
+                HandLandmarks thumb_ov = make_thumbs_up(400.0f, 360.0f);
+                make_overlap_finger(thumb_ov, 13);
+                CHECK(classify_hand_pose(thumb_ov) == HandPose::Unknown);
+                CHECK(detect_reaction_candidate({thumb_ov}) == ReactionKind::None);
+            }
+
+            // trigger_manual() duration expiry and exact half-cooldown boundary
+            {
+                ReactionConfig mcfg;
+                mcfg.hold_ms = 300;
+                mcfg.cooldown_ms = 4000;
+                mcfg.duration_ms = 1200;
+                mcfg.release_ms = 200;
+                ReactionTrigger mtrig(mcfg);
+
+                auto m0 = mtrig.trigger_manual(ReactionKind::Lasers, 1000);
+                CHECK(m0.active && m0.reaction == ReactionKind::Lasers && m0.trigger_id == 1);
+
+                // Duration expires at exact 1000 + 1200 = 2200
+                CHECK(mtrig.update({}, 1280, 720, 2199).active);
+                CHECK(!mtrig.update({}, 1280, 720, 2200).active);
+
+                // Half-cooldown expires at exact 1000 + 4000/2 = 3000
+                auto m_cd = mtrig.update({tu1}, 1280, 720, 2999);
+                CHECK(!m_cd.active && m_cd.hold_progress == 0.0f && m_cd.trigger_id == 1);
+
+                auto m_unblock = mtrig.update({tu1}, 1280, 720, 3000);
+                CHECK(!m_unblock.active && m_unblock.candidate_id == "thumbs_up");
+                auto m_fire = mtrig.update({tu1}, 1280, 720, 3300);
+                CHECK(m_fire.active && m_fire.reaction == ReactionKind::ThumbsUp && m_fire.trigger_id == 2);
+            }
+
+            // 3-hand detect_reaction_candidate() and ReactionTrigger::update()
+            {
+                CHECK(detect_reaction_candidate({tu1, tu2, pc1}) == ReactionKind::Fireworks);
+                CHECK(detect_reaction_candidate({hl, hr, pc1}) == ReactionKind::Hearts);
+
+                ReactionConfig c3;
+                c3.hold_ms = 300;
+                c3.cooldown_ms = 1000;
+                ReactionTrigger t3(c3);
+
+                auto s3_mix = t3.update({tu1, pc2, rk1}, 1280, 720, 1000);
+                CHECK(s3_mix.hands_detected == 3);
+                CHECK(s3_mix.hand_poses.size() == 3);
+                CHECK(s3_mix.hand_poses[0] == "thumbs_up" &&
+                      s3_mix.hand_poses[1] == "peace" &&
+                      s3_mix.hand_poses[2] == "rock_on");
+                CHECK(std::isfinite(s3_mix.anchor_x) && s3_mix.anchor_x >= 0.05f && s3_mix.anchor_x <= 0.95f);
+                CHECK(std::isfinite(s3_mix.anchor_y) && s3_mix.anchor_y >= 0.05f && s3_mix.anchor_y <= 0.95f);
+                const std::string j3 = reaction_state_to_json(s3_mix);
+                CHECK(j3.find("\"hands\":3") != std::string::npos);
+                CHECK(j3.find("\"poses\":[\"thumbs_up\",\"peace\",\"rock_on\"]") != std::string::npos);
+
+                // Holding 3 hands where first 2 are thumbs-up fires Fireworks cleanly
+                CHECK(t3.update({tu1, tu2, pc1}, 1280, 720, 2000).candidate_id == "fireworks");
+                auto s3_fire = t3.update({tu1, tu2, pc1}, 1280, 720, 2320);
+                CHECK(s3_fire.active && s3_fire.reaction == ReactionKind::Fireworks && s3_fire.hands_detected == 3);
+            }
+
+            // Collapsed hands (all 21 points identical) and huge coordinates (+/-3e38f) fail closed
+            {
+                HandLandmarks collapsed{};
+                collapsed.palm_score = 0.95f;
+                collapsed.landmark_score = 0.95f;
+                collapsed.cx = 400.0f;
+                collapsed.cy = 360.0f;
+                collapsed.size = 0.0f;
+                for (auto& p : collapsed.points) {
+                    p = {400.0f, 360.0f, 0.0f};
+                }
+                CHECK(classify_hand_pose(collapsed) == HandPose::Fist);
+                CHECK(detect_reaction_candidate({collapsed}) == ReactionKind::None);
+                HandLandmarks collapsed_r = collapsed;
+                for (auto& p : collapsed_r.points) p.x = 700.0f;
+                CHECK(!is_two_hand_heart(collapsed, collapsed_r));
+                CHECK(detect_reaction_candidate({collapsed, collapsed_r}) == ReactionKind::None);
+
+                HandLandmarks huge_h = make_peace(400.0f, 360.0f);
+                huge_h.cx = 3e38f;
+                huge_h.cy = -3e38f;
+                for (size_t i = 0; i < huge_h.points.size(); ++i) {
+                    huge_h.points[i].x = (i % 2 == 0) ? -3e38f : 3e38f;
+                    huge_h.points[i].y = (i % 3 == 0) ? 3e38f : -3e38f;
+                }
+                const HandPose hp = classify_hand_pose(huge_h);
+                CHECK(hp != HandPose::Peace && hp != HandPose::RockOn &&
+                      hp != HandPose::ThumbsUp && hp != HandPose::ThumbsDown);
+                CHECK(detect_reaction_candidate({huge_h}) == ReactionKind::None);
+                CHECK(!is_two_hand_heart(huge_h, huge_h));
+
+                ReactionTrigger t_fail;
+                auto sf = t_fail.update({collapsed, huge_h}, 1280, 720, 1000);
+                CHECK(!sf.active && sf.candidate_id == "none");
+                CHECK(std::isfinite(sf.anchor_x) && sf.anchor_x >= 0.05f && sf.anchor_x <= 0.95f);
+                CHECK(std::isfinite(sf.anchor_y) && sf.anchor_y >= 0.05f && sf.anchor_y <= 0.95f);
+                const std::string jf = reaction_state_to_json(sf);
+                CHECK(jf.find("nan") == std::string::npos && jf.find("inf") == std::string::npos);
+            }
+        }
     }
 
     std::cout << "All 8 Apple hand gesture reaction & server tests passed!\n";

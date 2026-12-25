@@ -11,10 +11,19 @@ endif()
 option(SMARTCAM_EMBED_MODELS "Embed ncnn AI models directly in .rodata for a single self-contained binary" ON)
 option(SMARTCAM_STATIC_TURBOJPEG "Statically link libturbojpeg.a when available for a self-contained binary" ON)
 option(SMARTCAM_SANITIZERS "Enable ASan+UBSan on obs-smartcam libraries, executable, and test targets" OFF)
+option(SMARTCAM_TSAN "Enable ThreadSanitizer on obs-smartcam libraries, executable, and test targets" OFF)
+
+if(SMARTCAM_SANITIZERS AND SMARTCAM_TSAN)
+    message(FATAL_ERROR "SMARTCAM_SANITIZERS and SMARTCAM_TSAN are mutually exclusive; enable only one at a time")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(CheckPIESupported)
+check_pie_supported()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -109,12 +118,24 @@ set(SMARTCAM_SAN_LINK_FLAGS
     -fsanitize=address,undefined
 )
 
+set(SMARTCAM_TSAN_COMPILE_FLAGS
+    "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=thread>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-g1>"
+)
+
+set(SMARTCAM_TSAN_LINK_FLAGS
+    -fsanitize=thread
+)
+
 add_library(obs_smartcam_core STATIC
     src/app_config.cpp
     src/features/auto_framer.cpp
     src/features/emotion_trigger.cpp
     src/features/gesture_reactions.cpp
+    src/server/http_protocol.cpp
     src/server/obs_server.cpp
+    src/server/svg_file_writer.cpp
 )
 target_include_directories(obs_smartcam_core PUBLIC src)
 target_link_libraries(obs_smartcam_core PUBLIC Threads::Threads)
@@ -153,7 +174,7 @@ target_link_options(obs-smartcam PRIVATE
     -Wl,-z,relro,-z,now
     -Wl,-z,noexecstack
 )
-if(NOT SMARTCAM_SANITIZERS)
+if(NOT SMARTCAM_SANITIZERS AND NOT SMARTCAM_TSAN)
     target_link_options(obs-smartcam PRIVATE
         -static-libstdc++
         -static-libgcc
@@ -162,17 +183,24 @@ endif()
 target_compile_definitions(obs-smartcam PRIVATE SMARTCAM_VERSION="${SMARTCAM_VERSION}")
 target_compile_options(obs-smartcam PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
-if(SMARTCAM_SANITIZERS)
+if(SMARTCAM_SANITIZERS OR SMARTCAM_TSAN)
+    if(SMARTCAM_SANITIZERS)
+        set(_active_san_compile_flags ${SMARTCAM_SAN_COMPILE_FLAGS})
+        set(_active_san_link_flags ${SMARTCAM_SAN_LINK_FLAGS})
+    else()
+        set(_active_san_compile_flags ${SMARTCAM_TSAN_COMPILE_FLAGS})
+        set(_active_san_link_flags ${SMARTCAM_TSAN_LINK_FLAGS})
+    endif()
     foreach(_san_lib IN ITEMS
         obs_smartcam_core
         obs_smartcam_capture
         obs_smartcam_vision
     )
-        target_compile_options(${_san_lib} PRIVATE ${SMARTCAM_SAN_COMPILE_FLAGS})
-        target_link_options(${_san_lib} INTERFACE ${SMARTCAM_SAN_LINK_FLAGS})
+        target_compile_options(${_san_lib} PRIVATE ${_active_san_compile_flags})
+        target_link_options(${_san_lib} INTERFACE ${_active_san_link_flags})
     endforeach()
-    target_compile_options(obs-smartcam PRIVATE ${SMARTCAM_SAN_COMPILE_FLAGS})
-    target_link_options(obs-smartcam PRIVATE ${SMARTCAM_SAN_LINK_FLAGS})
+    target_compile_options(obs-smartcam PRIVATE ${_active_san_compile_flags})
+    target_link_options(obs-smartcam PRIVATE ${_active_san_link_flags})
 endif()
 
 function(smartcam_add_test name)
@@ -195,12 +223,20 @@ function(smartcam_add_test name)
     if(SMARTCAM_SANITIZERS)
         target_compile_options(${name} PRIVATE ${SMARTCAM_SAN_COMPILE_FLAGS})
         target_link_options(${name} PRIVATE ${SMARTCAM_SAN_LINK_FLAGS})
+    elseif(SMARTCAM_TSAN)
+        target_compile_options(${name} PRIVATE ${SMARTCAM_TSAN_COMPILE_FLAGS})
+        target_link_options(${name} PRIVATE ${SMARTCAM_TSAN_LINK_FLAGS})
     endif()
     add_test(NAME ${name} COMMAND ${name} ${ARG_ARGS})
     if(SMARTCAM_SANITIZERS)
         set_tests_properties(${name} PROPERTIES
             TIMEOUT 180
-            ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+            ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+        )
+    elseif(SMARTCAM_TSAN)
+        set_tests_properties(${name} PROPERTIES
+            TIMEOUT 180
+            ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1"
         )
     else()
         set_tests_properties(${name} PROPERTIES

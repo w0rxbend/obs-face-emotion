@@ -24,6 +24,7 @@ jobs:
   build:
     name: Build & Verify (linux-${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +64,7 @@ jobs:
             ccache \
             dpkg-dev \
             file \
+            shellcheck \
             unzip \
             curl
 
@@ -81,7 +83,7 @@ jobs:
           TMP_ZIP="$(mktemp "${RUNNER_TEMP:-/tmp}/ncnn-20261020.XXXXXX.zip")"
           trap 'rm -f -- "${TMP_ZIP}"' EXIT
           mkdir -p third_party/ncnn
-          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
+          curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 5 \
             -o "${TMP_ZIP}" "${NCNN_URL}"
           printf '%s  %s\n' "${NCNN_SHA256}" "${TMP_ZIP}" | sha256sum -c -
           unzip -q "${TMP_ZIP}" -d third_party/ncnn
@@ -97,9 +99,7 @@ jobs:
       - name: Validate packaging script syntax
         run: |
           bash -n scripts/package.sh
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck scripts/package.sh
-          fi
+          shellcheck scripts/package.sh
 
       - name: Build, test, and package self-contained artifacts
         env:
@@ -183,7 +183,17 @@ jobs:
 
           echo "--- Verify .tar.gz and .deb packages ---"
           tar -tzf "${GITHUB_WORKSPACE}/dist/obs-smartcam-linux-${ARCH}.tar.gz"
-          DEB_FILE="$(ls "${GITHUB_WORKSPACE}"/dist/obs-smartcam_*_"${ARCH}".deb)"
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/obs-smartcam_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          if (( ${#DEB_FILES[@]} != 1 )); then
+            echo "ERROR: Expected exactly 1 .deb package for ARCH=${ARCH}, found ${#DEB_FILES[@]}" >&2
+            if (( ${#DEB_FILES[@]} > 0 )); then
+              printf '  - %s\n' "${DEB_FILES[@]}" >&2
+            fi
+            exit 1
+          fi
+          DEB_FILE="${DEB_FILES[0]}"
           dpkg-deb --info "${DEB_FILE}"
           dpkg-deb --contents "${DEB_FILE}"
 
@@ -211,6 +221,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write

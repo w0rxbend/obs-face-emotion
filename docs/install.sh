@@ -104,6 +104,9 @@ case "${TARGET_DIR}" in
   *) ;;
 esac
 TARGET_PREFIX="${TARGET_DIR%/}"
+if [ -e "${TARGET_DIR}" ] || [ -L "${TARGET_DIR}" ]; then
+  [ -d "${TARGET_DIR}" ] || err "Installation directory path exists and is not a directory: ${TARGET_DIR}"
+fi
 [ ! -d "${TARGET_PREFIX}/${BIN_NAME}" ] || err "Installation target is an existing directory: ${TARGET_PREFIX}/${BIN_NAME}"
 
 TMP_DIR=""
@@ -145,7 +148,7 @@ BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 TMP_DIR="$(mktemp -d)"
 
 log "Downloading ${ASSET} (${TAG})..."
-curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fL --progress-bar "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fL --progress-bar "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" || err "Failed to download ${ASSET} from ${BASE_URL}/${ASSET}"
 
 log "Verifying SHA-256 checksum..."
 if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
@@ -173,9 +176,9 @@ if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3
   fi
   validate_sha256 "${EXPECTED}" "SHA-256 entry in SHA256SUMS.txt"
   if [ "${SHA256_TOOL}" = "sha256sum" ]; then
-    HASH_LINE="$(sha256sum -- "${TMP_DIR}/${ASSET}")"
+    HASH_LINE="$(sha256sum < "${TMP_DIR}/${ASSET}")"
   else
-    HASH_LINE="$(shasum -a 256 -- "${TMP_DIR}/${ASSET}")"
+    HASH_LINE="$(shasum -a 256 < "${TMP_DIR}/${ASSET}")"
   fi
   ACTUAL="$(printf '%s\n' "${HASH_LINE}" | LC_ALL=C awk '{ sub(/\r$/, ""); print tolower($1); exit }')"
   validate_sha256 "${ACTUAL}" "computed SHA-256 checksum"
@@ -198,7 +201,7 @@ log "Installed to ${TARGET_PREFIX}/${BIN_NAME}"
 "${TARGET_PREFIX}/${BIN_NAME}" --version || true
 
 case ":${PATH:-}:" in
-  *":${TARGET_DIR}:"*) ;;
+  *":${TARGET_DIR}:"*|*":${TARGET_DIR}/:"*) ;;
   *)
     printf '\nNote: %s is not in your PATH. Add it with:\n' "${TARGET_DIR}"
     printf '  export PATH="%s:\044PATH"\n' "${TARGET_DIR}"

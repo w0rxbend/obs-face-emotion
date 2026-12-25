@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include "net.h"
 
 namespace ofe {
@@ -103,75 +104,408 @@ float normalize_radians(float angle) {
     return angle - kTwoPi * std::floor((angle + kPi) / kTwoPi);
 }
 
-// Pure C++ bilinear affine warp from oriented quad (p0=TL, p1=TR, p3=BL) directly into
-// a normalized planar float32 ncnn::Mat(dst_w, dst_h, 3) with pixel values in [0, 1].
-ncnn::Mat warp_quad_rgb_to_planar_f32(const uint8_t* src, int src_w, int src_h,
-                                      float p0x, float p0y,
-                                      float ux, float uy,
-                                      float vx, float vy,
+struct RgbImageView {
+    const uint8_t* data = nullptr;
+    int width = 0;
+    int height = 0;
+};
+
+struct OrientedQuad {
+    float p0x = 0.0f;
+    float p0y = 0.0f;
+    float ux = 0.0f;
+    float uy = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+};
+
+struct PalmLetterbox {
+    float scale = 1.0f;
+    float pad_x = 0.0f;
+    float pad_y = 0.0f;
+};
+
+struct HandLandmarkOutputs {
+    const ncnn::Mat& points;
+    const ncnn::Mat& score;
+};
+
+struct BilerpCoords {
+    int x0 = 0;
+    int y0 = 0;
+    float fx = 0.0f;
+    float fy = 0.0f;
+};
+
+struct BilerpRgb {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+};
+
+float compute_logit_threshold(float palm_thres) {
+    if (palm_thres <= 0.0f) {
+        return -std::numeric_limits<float>::infinity();
+    }
+    if (palm_thres >= 1.0f) {
+        // In float32, sigmoid(x) can only round to 1.0f for x > 16.
+        return 15.0f;
+    }
+    const double p = static_cast<double>(palm_thres);
+    return static_cast<float>(std::log(p / (1.0 - p)) - 1e-4);
+}
+
+bool is_valid_warp_inputs(const RgbImageView& src, const OrientedQuad& quad,
+                          int dst_w, int dst_h) {
+    return src.data != nullptr &&
+           src.width >= 2 && src.height >= 2 &&
+           src.width <= std::numeric_limits<int>::max() / 3 &&
+           dst_w > 0 && dst_h > 0 &&
+           dst_w <= 8192 && dst_h <= 8192 &&
+           std::isfinite(quad.p0x) && std::isfinite(quad.p0y) &&
+           std::isfinite(quad.ux) && std::isfinite(quad.uy) &&
+           std::isfinite(quad.vx) && std::isfinite(quad.vy);
+}
+
+inline BilerpRgb sample_bilinear_rgb(const RgbImageView& src, size_t src_stride,
+                                     const BilerpCoords& c) {
+    constexpr float kInv255 = 1.0f / 255.0f;
+    const float ifx = 1.0f - c.fx;
+    const float ify = 1.0f - c.fy;
+    const float ify_s = ify * kInv255;
+    const float fy_s = c.fy * kInv255;
+    const float w00 = ifx * ify_s;
+    const float w10 = c.fx * ify_s;
+    const float w01 = ifx * fy_s;
+    const float w11 = c.fx * fy_s;
+
+    const uint8_t* r0 = src.data + static_cast<size_t>(c.y0) * src_stride + static_cast<size_t>(c.x0) * 3;
+    const uint8_t* r1 = r0 + src_stride;
+    return {
+        r0[0] * w00 + r0[3] * w10 + r1[0] * w01 + r1[3] * w11,
+        r0[1] * w00 + r0[4] * w10 + r1[1] * w01 + r1[4] * w11,
+        r0[2] * w00 + r0[5] * w10 + r1[2] * w01 + r1[5] * w11,
+    };
+}
+
+// Pure C++ bilinear affine warp from oriented quad directly into a normalized planar
+// float32 ncnn::Mat(dst_w, dst_h, 3) with pixel values in [0, 1].
+ncnn::Mat warp_quad_rgb_to_planar_f32(const RgbImageView& src,
+                                      const OrientedQuad& quad,
                                       int dst_w, int dst_h) {
-    if (dst_w <= 0 || dst_h <= 0) return {};
+    if (!is_valid_warp_inputs(src, quad, dst_w, dst_h)) {
+        return {};
+    }
     ncnn::Mat dst(dst_w, dst_h, 3);
     if (dst.empty()) return {};
 
-    if (!src || src_w < 2 || src_h < 2 ||
-        src_w > std::numeric_limits<int>::max() / 3 ||
-        !std::isfinite(p0x) || !std::isfinite(p0y) ||
-        !std::isfinite(ux) || !std::isfinite(uy) ||
-        !std::isfinite(vx) || !std::isfinite(vy)) {
-        dst.fill(0.0f);
-        return dst;
-    }
+    const size_t src_stride = static_cast<size_t>(src.width) * 3;
+    const float max_sx = static_cast<float>(src.width - 1);
+    const float max_sy = static_cast<float>(src.height - 1);
 
-    const size_t src_stride = static_cast<size_t>(src_w) * 3;
-    const float max_x = static_cast<float>(src_w - 1);
-    const float max_y = static_cast<float>(src_h - 1);
-    constexpr float kInv255 = 1.0f / 255.0f;
+    const float max_dx = static_cast<float>(dst_w - 1);
+    const float max_dy = static_cast<float>(dst_h - 1);
+    const float c00_x = quad.p0x;
+    const float c10_x = quad.p0x + max_dx * quad.ux;
+    const float c01_x = quad.p0x + max_dy * quad.vx;
+    const float c11_x = c01_x + max_dx * quad.ux;
+    const float c00_y = quad.p0y;
+    const float c10_y = quad.p0y + max_dx * quad.uy;
+    const float c01_y = quad.p0y + max_dy * quad.vy;
+    const float c11_y = c01_y + max_dx * quad.uy;
+
+    const bool corners_finite =
+        std::isfinite(c00_x) && std::isfinite(c10_x) &&
+        std::isfinite(c01_x) && std::isfinite(c11_x) &&
+        std::isfinite(c00_y) && std::isfinite(c10_y) &&
+        std::isfinite(c01_y) && std::isfinite(c11_y);
+    const float min_x = std::min({c00_x, c10_x, c01_x, c11_x});
+    const float max_x = std::max({c00_x, c10_x, c01_x, c11_x});
+    const float min_y = std::min({c00_y, c10_y, c01_y, c11_y});
+    const float max_y = std::max({c00_y, c10_y, c01_y, c11_y});
+    const bool all_interior =
+        corners_finite &&
+        src.width <= (1 << 24) && src.height <= (1 << 24) &&
+        min_x >= 0.0f && max_x < max_sx &&
+        min_y >= 0.0f && max_y < max_sy;
 
     float* ch_r = dst.channel(0);
     float* ch_g = dst.channel(1);
     float* ch_b = dst.channel(2);
 
+    if (all_interior) {
+        for (int dy = 0; dy < dst_h; ++dy) {
+            const float row_x = quad.p0x + static_cast<float>(dy) * quad.vx;
+            const float row_y = quad.p0y + static_cast<float>(dy) * quad.vy;
+            float* row_r = ch_r + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
+            float* row_g = ch_g + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
+            float* row_b = ch_b + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
+
+            for (int dx = 0; dx < dst_w; ++dx) {
+                const float sx = row_x + static_cast<float>(dx) * quad.ux;
+                const float sy = row_y + static_cast<float>(dx) * quad.uy;
+                const int x0 = static_cast<int>(sx);
+                const int y0 = static_cast<int>(sy);
+                const BilerpRgb px = sample_bilinear_rgb(
+                    src, src_stride,
+                    {x0, y0, sx - static_cast<float>(x0), sy - static_cast<float>(y0)});
+                row_r[dx] = px.r;
+                row_g[dx] = px.g;
+                row_b[dx] = px.b;
+            }
+        }
+        return dst;
+    }
+
     for (int dy = 0; dy < dst_h; ++dy) {
-        const float row_x = p0x + static_cast<float>(dy) * vx;
-        const float row_y = p0y + static_cast<float>(dy) * vy;
+        const float row_x = quad.p0x + static_cast<float>(dy) * quad.vx;
+        const float row_y = quad.p0y + static_cast<float>(dy) * quad.vy;
         float* row_r = ch_r + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
         float* row_g = ch_g + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
         float* row_b = ch_b + static_cast<size_t>(dy) * static_cast<size_t>(dst_w);
 
         for (int dx = 0; dx < dst_w; ++dx) {
-            const float sx = row_x + static_cast<float>(dx) * ux;
-            const float sy = row_y + static_cast<float>(dx) * uy;
+            const float sx = row_x + static_cast<float>(dx) * quad.ux;
+            const float sy = row_y + static_cast<float>(dx) * quad.uy;
             // NaN-safe inverted bounds check: NaN fails >= / <= so !(...) is true and zeros the pixel.
-            if (!(sx >= 0.0f && sy >= 0.0f && sx <= max_x && sy <= max_y)) {
+            if (!(sx >= 0.0f && sy >= 0.0f && sx <= max_sx && sy <= max_sy)) {
                 row_r[dx] = 0.0f;
                 row_g[dx] = 0.0f;
                 row_b[dx] = 0.0f;
             } else {
-                const int x0 = std::clamp(static_cast<int>(sx), 0, src_w - 2);
-                const int y0 = std::clamp(static_cast<int>(sy), 0, src_h - 2);
+                const int x0 = std::clamp(static_cast<int>(sx), 0, src.width - 2);
+                const int y0 = std::clamp(static_cast<int>(sy), 0, src.height - 2);
                 const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
                 const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
-                const float ifx = 1.0f - fx;
-                const float ify = 1.0f - fy;
-
-                const float ify_s = ify * kInv255;
-                const float fy_s = fy * kInv255;
-                const float w00 = ifx * ify_s;
-                const float w10 = fx * ify_s;
-                const float w01 = ifx * fy_s;
-                const float w11 = fx * fy_s;
-
-                const uint8_t* r0 = src + static_cast<size_t>(y0) * src_stride + static_cast<size_t>(x0) * 3;
-                const uint8_t* r1 = r0 + src_stride;
-
-                row_r[dx] = r0[0] * w00 + r0[3] * w10 + r1[0] * w01 + r1[3] * w11;
-                row_g[dx] = r0[1] * w00 + r0[4] * w10 + r1[1] * w01 + r1[4] * w11;
-                row_b[dx] = r0[2] * w00 + r0[5] * w10 + r1[2] * w01 + r1[5] * w11;
+                const BilerpRgb px = sample_bilinear_rgb(src, src_stride, {x0, y0, fx, fy});
+                row_r[dx] = px.r;
+                row_g[dx] = px.g;
+                row_b[dx] = px.b;
             }
         }
     }
     return dst;
+}
+
+std::vector<PalmRegion> decode_palm_regions(const std::vector<Anchor>& anchors,
+                                            const ncnn::Mat& cls,
+                                            const ncnn::Mat& reg,
+                                            float palm_thres) {
+    if (!std::isfinite(palm_thres) || palm_thres > 1.0f) {
+        return {};
+    }
+    const size_t cls_elems = ncnn_flat_fp32_elements(cls);
+    const size_t reg_elems = ncnn_flat_fp32_elements(reg);
+    if (cls_elems == 0 || reg_elems < 18) {
+        return {};
+    }
+
+    const size_t num_anchors = std::min({anchors.size(), cls_elems, reg_elems / 18});
+    const float* scores_ptr = static_cast<const float*>(cls.data);
+    const float* bboxes_ptr = static_cast<const float*>(reg.data);
+    const float logit_thres = compute_logit_threshold(palm_thres);
+
+    std::vector<PalmRegion> candidates;
+    for (size_t i = 0; i < num_anchors; ++i) {
+        const float raw_score = scores_ptr[i];
+        if (!std::isfinite(raw_score) || raw_score < logit_thres) continue;
+        const float score = sigmoid(raw_score);
+        if (!std::isfinite(score) || !(score >= palm_thres)) continue;
+
+        const float* p = bboxes_ptr + i * 18;
+        bool reg_finite = true;
+        for (int k = 0; k < 18; ++k) {
+            if (!std::isfinite(p[k])) {
+                reg_finite = false;
+                break;
+            }
+        }
+        if (!reg_finite) continue;
+
+        const Anchor& anc = anchors[i];
+        const float cx = p[0] / kPalmSize + anc.cx;
+        const float cy = p[1] / kPalmSize + anc.cy;
+        const float bw = p[2] / kPalmSize;
+        const float bh = p[3] / kPalmSize;
+        if (!std::isfinite(cx) || !std::isfinite(cy) ||
+            !std::isfinite(bw) || !std::isfinite(bh) ||
+            bw <= 0.0f || bh <= 0.0f) {
+            continue;
+        }
+
+        PalmRegion r{};
+        r.score = score;
+        r.x1 = cx - bw * 0.5f;
+        r.y1 = cy - bh * 0.5f;
+        r.x2 = cx + bw * 0.5f;
+        r.y2 = cy + bh * 0.5f;
+        bool kps_finite = std::isfinite(r.x1) && std::isfinite(r.y1) &&
+                          std::isfinite(r.x2) && std::isfinite(r.y2);
+        for (int j = 0; j < 7 && kps_finite; ++j) {
+            const float lx = (p[4 + 2 * j] + anc.cx * kPalmSize) / kPalmSize;
+            const float ly = (p[4 + 2 * j + 1] + anc.cy * kPalmSize) / kPalmSize;
+            if (!std::isfinite(lx) || !std::isfinite(ly)) {
+                kps_finite = false;
+                break;
+            }
+            r.kps[j] = {lx, ly};
+        }
+        if (kps_finite) {
+            candidates.push_back(r);
+        }
+    }
+    return candidates;
+}
+
+std::vector<PalmRegion> nms_palm_regions(std::vector<PalmRegion> candidates, int max_hands) {
+    if (max_hands <= 0 || candidates.empty()) {
+        return {};
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const PalmRegion& a, const PalmRegion& b) { return a.score > b.score; });
+
+    std::vector<PalmRegion> kept;
+    kept.reserve(static_cast<size_t>(max_hands));
+    for (const auto& c : candidates) {
+        bool suppressed = false;
+        for (const auto& k : kept) {
+            if (region_iou(c, k) >= 0.45f) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) {
+            kept.push_back(c);
+            if (static_cast<int>(kept.size()) >= max_hands) break;
+        }
+    }
+    return kept;
+}
+
+std::optional<OrientedQuad> compute_hand_quad(const PalmRegion& reg_box,
+                                              const PalmLetterbox& letterbox,
+                                              int src_w, int src_h) {
+    // Compute hand rotation from wrist (kp 0) to middle MCP (kp 2)
+    const float kx0 = reg_box.kps[0].first;
+    const float ky0 = reg_box.kps[0].second;
+    const float kx1 = reg_box.kps[2].first;
+    const float ky1 = reg_box.kps[2].second;
+    const float rotation = normalize_radians(kPi * 0.5f - std::atan2(-(ky1 - ky0), kx1 - kx0));
+    if (!std::isfinite(rotation)) return std::nullopt;
+    const float cos_r = std::cos(rotation);
+    const float sin_r = std::sin(rotation);
+
+    const float bw = reg_box.x2 - reg_box.x1;
+    const float bh = reg_box.y2 - reg_box.y1;
+    const float palm_cx = reg_box.x1 + bw * 0.5f;
+    const float palm_cy = reg_box.y1 + bh * 0.5f;
+
+    // Shift ROI center along palm orientation (-0.5 * h) and expand 2.6x to cover all fingers
+    const float shift_y = -0.5f * bh;
+    const float hand_cx = palm_cx - shift_y * sin_r;
+    const float hand_cy = palm_cy + shift_y * cos_r;
+    const float hand_side = std::max(bw, bh) * 2.6f;
+    if (!std::isfinite(hand_cx) || !std::isfinite(hand_cy) ||
+        !std::isfinite(hand_side) || hand_side <= 1e-4f) {
+        return std::nullopt;
+    }
+    const float half = hand_side * 0.5f;
+
+    auto to_src_px = [&](float lx, float ly) -> std::pair<float, float> {
+        const float rx = lx * cos_r - ly * sin_r + hand_cx;
+        const float ry = lx * sin_r + ly * cos_r + hand_cy;
+        return {
+            (rx * kPalmSize - letterbox.pad_x) / letterbox.scale,
+            (ry * kPalmSize - letterbox.pad_y) / letterbox.scale,
+        };
+    };
+
+    const auto [p0x, p0y] = to_src_px(-half, -half);
+    const auto [p1x, p1y] = to_src_px(+half, -half);
+    const auto [p2x, p2y] = to_src_px(+half, +half);
+    const auto [p3x, p3y] = to_src_px(-half, +half);
+
+    const OrientedQuad quad{
+        p0x,
+        p0y,
+        (p1x - p0x) / static_cast<float>(kHandSize),
+        (p1y - p0y) / static_cast<float>(kHandSize),
+        (p3x - p0x) / static_cast<float>(kHandSize),
+        (p3y - p0y) / static_cast<float>(kHandSize),
+    };
+    if (!std::isfinite(p0x) || !std::isfinite(p0y) ||
+        !std::isfinite(p1x) || !std::isfinite(p1y) ||
+        !std::isfinite(p2x) || !std::isfinite(p2y) ||
+        !std::isfinite(p3x) || !std::isfinite(p3y) ||
+        !std::isfinite(quad.ux) || !std::isfinite(quad.uy) ||
+        !std::isfinite(quad.vx) || !std::isfinite(quad.vy)) {
+        return std::nullopt;
+    }
+
+    const float quad_min_x = std::min({p0x, p1x, p2x, p3x});
+    const float quad_max_x = std::max({p0x, p1x, p2x, p3x});
+    const float quad_min_y = std::min({p0y, p1y, p2y, p3y});
+    const float quad_max_y = std::max({p0y, p1y, p2y, p3y});
+    const float img_max_x = static_cast<float>(src_w - 1);
+    const float img_max_y = static_cast<float>(src_h - 1);
+    if (quad_max_x < 0.0f || quad_min_x > img_max_x ||
+        quad_max_y < 0.0f || quad_min_y > img_max_y) {
+        return std::nullopt;
+    }
+    return quad;
+}
+
+std::optional<HandLandmarks> decode_hand_landmarks(const HandLandmarkOutputs& outputs,
+                                                   const OrientedQuad& quad,
+                                                   float palm_score,
+                                                   float min_hand_px) {
+    if (ncnn_flat_fp32_elements(outputs.points) < 63) {
+        return std::nullopt;
+    }
+
+    const float* pdata = static_cast<const float*>(outputs.points.data);
+    float lm_score = 1.0f;
+    if (ncnn_flat_fp32_elements(outputs.score) >= 1) {
+        lm_score = static_cast<const float*>(outputs.score.data)[0];
+        if (!std::isfinite(lm_score)) {
+            return std::nullopt;
+        }
+    }
+
+    HandLandmarks hl{};
+    hl.palm_score = palm_score;
+    hl.landmark_score = lm_score;
+    float min_x = std::numeric_limits<float>::infinity();
+    float min_y = std::numeric_limits<float>::infinity();
+    float max_x = -std::numeric_limits<float>::infinity();
+    float max_y = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < 21; ++i) {
+        const float lx = pdata[i * 3 + 0];
+        const float ly = pdata[i * 3 + 1];
+        const float lz = pdata[i * 3 + 2];
+        if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz)) {
+            return std::nullopt;
+        }
+        const float ox = quad.p0x + lx * quad.ux + ly * quad.vx;
+        const float oy = quad.p0y + lx * quad.uy + ly * quad.vy;
+        if (!std::isfinite(ox) || !std::isfinite(oy)) {
+            return std::nullopt;
+        }
+        hl.points[i] = {ox, oy, lz};
+        min_x = std::min(min_x, ox);
+        min_y = std::min(min_y, oy);
+        max_x = std::max(max_x, ox);
+        max_y = std::max(max_y, oy);
+    }
+
+    hl.cx = 0.5f * (min_x + max_x);
+    hl.cy = 0.5f * (min_y + max_y);
+    hl.size = std::max(max_x - min_x, max_y - min_y);
+    if (!std::isfinite(hl.cx) || !std::isfinite(hl.cy) || !std::isfinite(hl.size) ||
+        hl.size < min_hand_px) {
+        return std::nullopt;
+    }
+    return hl;
 }
 
 } // namespace
@@ -180,6 +514,48 @@ struct HandDetector::Impl {
     ncnn::Net palm_net;
     ncnn::Net hand_net;
     std::vector<Anchor> anchors;
+
+    struct BackendParams {
+        bool use_vulkan = false;
+        int cpu_threads = 1;
+    };
+
+    template <typename LoadNetsFn, typename ProbeFn>
+    bool load_with_backend(const BackendParams& params,
+                           LoadNetsFn&& load_nets,
+                           ProbeFn&& probe,
+                           std::string& err) {
+        auto clear_all = [&]() {
+            palm_net.clear();
+            hand_net.clear();
+        };
+        return load_ncnn_with_fallback(
+            params.use_vulkan, params.cpu_threads,
+            [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
+                apply_ncnn_options(palm_net, cfg);
+                apply_ncnn_options(hand_net, cfg);
+                if (!load_nets(attempt_err)) {
+                    return false;
+                }
+                if (cfg.use_vulkan &&
+                    palm_net.opt.use_vulkan_compute != hand_net.opt.use_vulkan_compute) {
+                    attempt_err = "Hand detector Vulkan backend mismatch between palm and landmark nets";
+                    return false;
+                }
+                const int probe_passes =
+                    (palm_net.opt.use_vulkan_compute || hand_net.opt.use_vulkan_compute) ? 2 : 1;
+                for (int pass = 0; pass < probe_passes; ++pass) {
+                    if (!probe()) {
+                        attempt_err = (pass == 0 ? "Hand detector inference probe failed"
+                                                 : "Hand detector Vulkan warmup probe failed");
+                        return false;
+                    }
+                }
+                return true;
+            },
+            clear_all,
+            err);
+    }
 };
 
 HandDetector::HandDetector() : impl_(std::make_unique<Impl>()) {
@@ -226,68 +602,30 @@ bool HandDetector::probe_inference() const {
     return true;
 }
 
-void HandDetector::warmup() const {
-    // probe_inference() already ran one pass on both nets inside load_ncnn_with_fallback().
-    // Extra warmup passes are only needed when Vulkan compute is active to settle pipelines.
-    if (!impl_->palm_net.opt.use_vulkan_compute && !impl_->hand_net.opt.use_vulkan_compute) {
-        return;
-    }
-    (void)probe_inference();
-}
-
-bool HandDetector::load_with_backend(bool use_vulkan, int cpu_threads,
-                                     const std::function<bool(std::string&)>& load_nets,
-                                     std::string& err) {
+bool HandDetector::load(const std::string& palm_param, const std::string& palm_bin,
+                        const std::string& hand_param, const std::string& hand_bin,
+                        bool use_vulkan, int cpu_threads, std::string& err) {
     err.clear();
     loaded_ = false;
     backend_label_.clear();
 
-    auto clear_all = [&]() {
-        impl_->palm_net.clear();
-        impl_->hand_net.clear();
-    };
-
-    const bool ok = load_ncnn_with_fallback(
-        use_vulkan, cpu_threads,
-        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-            apply_ncnn_options(impl_->palm_net, cfg);
-            apply_ncnn_options(impl_->hand_net, cfg);
-            if (!load_nets(attempt_err)) {
-                return false;
-            }
-            if (!probe_inference()) {
-                attempt_err = "Hand detector inference probe failed";
-                return false;
-            }
-            return true;
-        },
-        clear_all,
-        err);
-
-    if (!ok) {
-        loaded_ = false;
-        backend_label_.clear();
-        return false;
-    }
-
-    loaded_ = true;
-    backend_label_ = format_ncnn_backend_label("MediaPipe Hands", impl_->palm_net);
-    warmup();
-    return true;
-}
-
-bool HandDetector::load(const std::string& palm_param, const std::string& palm_bin,
-                        const std::string& hand_param, const std::string& hand_bin,
-                        bool use_vulkan, int cpu_threads, std::string& err) {
-    return load_with_backend(
-        use_vulkan, cpu_threads,
+    const bool ok = impl_->load_with_backend(
+        {use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             if (!load_ncnn_net_files(impl_->palm_net, palm_param, palm_bin, "palm", attempt_err)) {
                 return false;
             }
             return load_ncnn_net_files(impl_->hand_net, hand_param, hand_bin, "hand landmark", attempt_err);
         },
+        [&]() { return probe_inference(); },
         err);
+    if (!ok) {
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label("MediaPipe Hands", impl_->palm_net);
+    return true;
 }
 
 bool HandDetector::load_from_memory(const EmbeddedModelData& palm_model,
@@ -304,8 +642,8 @@ bool HandDetector::load_from_memory(const EmbeddedModelData& palm_model,
         return false;
     }
 
-    return load_with_backend(
-        use_vulkan, cpu_threads,
+    const bool ok = impl_->load_with_backend(
+        {use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             if (!load_ncnn_net_memory(impl_->palm_net,
                                       reinterpret_cast<const char*>(palm_model.param_data), palm_model.param_size,
@@ -316,7 +654,15 @@ bool HandDetector::load_from_memory(const EmbeddedModelData& palm_model,
                                         reinterpret_cast<const char*>(hand_model.param_data), hand_model.param_size,
                                         hand_model.bin_data, hand_model.bin_size, "hand landmark", attempt_err);
         },
+        [&]() { return probe_inference(); },
         err);
+    if (!ok) {
+        return false;
+    }
+
+    loaded_ = true;
+    backend_label_ = format_ncnn_backend_label("MediaPipe Hands", impl_->palm_net);
+    return true;
 }
 
 bool HandDetector::load_from_memory(const char* palm_param_mem, const unsigned char* palm_bin_mem, size_t palm_bin_size,
@@ -356,7 +702,7 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
                                                     float palm_thres, int max_hands) const {
     std::vector<HandLandmarks> results;
     if (!loaded_ || !rgb || width < 2 || height < 2 || max_hands <= 0 ||
-        !std::isfinite(palm_thres)) {
+        !std::isfinite(palm_thres) || palm_thres > 1.0f) {
         return results;
     }
 
@@ -391,155 +737,21 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
         return results;
     }
 
-    const size_t cls_elems = ncnn_flat_fp32_elements(cls);
-    const size_t reg_elems = ncnn_flat_fp32_elements(reg);
-    if (cls_elems == 0 || reg_elems < 18) {
+    const auto kept = nms_palm_regions(
+        decode_palm_regions(impl_->anchors, cls, reg, palm_thres), max_hands);
+    if (kept.empty()) {
         return results;
     }
 
-    const size_t num_anchors = std::min({impl_->anchors.size(), cls_elems, reg_elems / 18});
-    const float* scores_ptr = static_cast<const float*>(cls.data);
-    const float* bboxes_ptr = static_cast<const float*>(reg.data);
-
-    std::vector<PalmRegion> candidates;
-    for (size_t i = 0; i < num_anchors; ++i) {
-        const float raw_score = scores_ptr[i];
-        if (!std::isfinite(raw_score)) continue;
-        const float score = sigmoid(raw_score);
-        if (!std::isfinite(score) || !(score >= palm_thres)) continue;
-
-        const float* p = bboxes_ptr + i * 18;
-        bool reg_finite = true;
-        for (int k = 0; k < 18; ++k) {
-            if (!std::isfinite(p[k])) {
-                reg_finite = false;
-                break;
-            }
-        }
-        if (!reg_finite) continue;
-
-        const Anchor& anc = impl_->anchors[i];
-        const float cx = p[0] / kPalmSize + anc.cx;
-        const float cy = p[1] / kPalmSize + anc.cy;
-        const float bw = p[2] / kPalmSize;
-        const float bh = p[3] / kPalmSize;
-        if (!std::isfinite(cx) || !std::isfinite(cy) ||
-            !std::isfinite(bw) || !std::isfinite(bh) ||
-            bw <= 0.0f || bh <= 0.0f) {
-            continue;
-        }
-
-        PalmRegion r{};
-        r.score = score;
-        r.x1 = cx - bw * 0.5f;
-        r.y1 = cy - bh * 0.5f;
-        r.x2 = cx + bw * 0.5f;
-        r.y2 = cy + bh * 0.5f;
-        bool kps_finite = std::isfinite(r.x1) && std::isfinite(r.y1) &&
-                          std::isfinite(r.x2) && std::isfinite(r.y2);
-        for (int j = 0; j < 7 && kps_finite; ++j) {
-            const float lx = (p[4 + 2 * j] + anc.cx * kPalmSize) / kPalmSize;
-            const float ly = (p[4 + 2 * j + 1] + anc.cy * kPalmSize) / kPalmSize;
-            if (!std::isfinite(lx) || !std::isfinite(ly)) {
-                kps_finite = false;
-                break;
-            }
-            r.kps[j] = {lx, ly};
-        }
-        if (kps_finite) {
-            candidates.push_back(r);
-        }
-    }
-
-    std::sort(candidates.begin(), candidates.end(),
-              [](const PalmRegion& a, const PalmRegion& b) { return a.score > b.score; });
-
-    std::vector<PalmRegion> kept;
-    for (const auto& c : candidates) {
-        bool suppressed = false;
-        for (const auto& k : kept) {
-            if (region_iou(c, k) >= 0.45f) {
-                suppressed = true;
-                break;
-            }
-        }
-        if (!suppressed) {
-            kept.push_back(c);
-            if (static_cast<int>(kept.size()) >= max_hands) break;
-        }
-    }
-
-    const float pad_x = static_cast<float>(wpad / 2);
-    const float pad_y = static_cast<float>(hpad / 2);
+    const RgbImageView src_view{rgb, width, height};
+    const PalmLetterbox letterbox{scale, static_cast<float>(wpad / 2), static_cast<float>(hpad / 2)};
+    const float min_hand_px = std::max(48.0f, static_cast<float>(std::min(width, height)) * 0.10f);
 
     for (const auto& reg_box : kept) {
-        // Compute hand rotation from wrist (kp 0) to middle MCP (kp 2)
-        const float kx0 = reg_box.kps[0].first;
-        const float ky0 = reg_box.kps[0].second;
-        const float kx1 = reg_box.kps[2].first;
-        const float ky1 = reg_box.kps[2].second;
-        const float rotation = normalize_radians(kPi * 0.5f - std::atan2(-(ky1 - ky0), kx1 - kx0));
-        if (!std::isfinite(rotation)) continue;
-        const float cos_r = std::cos(rotation);
-        const float sin_r = std::sin(rotation);
+        const auto quad = compute_hand_quad(reg_box, letterbox, width, height);
+        if (!quad) continue;
 
-        const float bw = reg_box.x2 - reg_box.x1;
-        const float bh = reg_box.y2 - reg_box.y1;
-        const float palm_cx = reg_box.x1 + bw * 0.5f;
-        const float palm_cy = reg_box.y1 + bh * 0.5f;
-
-        // Shift ROI center along palm orientation (-0.5 * h) and expand 2.6x to cover all fingers
-        const float shift_y = -0.5f * bh;
-        const float hand_cx = palm_cx - shift_y * sin_r;
-        const float hand_cy = palm_cy + shift_y * cos_r;
-        const float hand_side = std::max(bw, bh) * 2.6f;
-        if (!std::isfinite(hand_cx) || !std::isfinite(hand_cy) ||
-            !std::isfinite(hand_side) || hand_side <= 1e-4f) {
-            continue;
-        }
-        const float half = hand_side * 0.5f;
-
-        // Oriented ROI corners in normalized 192x192 space -> original pixel space
-        auto to_src_px = [&](float lx, float ly) -> std::pair<float, float> {
-            const float rx = lx * cos_r - ly * sin_r + hand_cx;
-            const float ry = lx * sin_r + ly * cos_r + hand_cy;
-            return {
-                (rx * kPalmSize - pad_x) / scale,
-                (ry * kPalmSize - pad_y) / scale,
-            };
-        };
-
-        const auto [p0x, p0y] = to_src_px(-half, -half); // top-left
-        const auto [p1x, p1y] = to_src_px(+half, -half); // top-right
-        const auto [p2x, p2y] = to_src_px(+half, +half); // bottom-right
-        const auto [p3x, p3y] = to_src_px(-half, +half); // bottom-left
-
-        const float ux = (p1x - p0x) / static_cast<float>(kHandSize);
-        const float uy = (p1y - p0y) / static_cast<float>(kHandSize);
-        const float vx = (p3x - p0x) / static_cast<float>(kHandSize);
-        const float vy = (p3y - p0y) / static_cast<float>(kHandSize);
-        if (!std::isfinite(p0x) || !std::isfinite(p0y) ||
-            !std::isfinite(p1x) || !std::isfinite(p1y) ||
-            !std::isfinite(p2x) || !std::isfinite(p2y) ||
-            !std::isfinite(p3x) || !std::isfinite(p3y) ||
-            !std::isfinite(ux) || !std::isfinite(uy) ||
-            !std::isfinite(vx) || !std::isfinite(vy)) {
-            continue;
-        }
-
-        const float quad_min_x = std::min({p0x, p1x, p2x, p3x});
-        const float quad_max_x = std::max({p0x, p1x, p2x, p3x});
-        const float quad_min_y = std::min({p0y, p1y, p2y, p3y});
-        const float quad_max_y = std::max({p0y, p1y, p2y, p3y});
-        const float img_max_x = static_cast<float>(width - 1);
-        const float img_max_y = static_cast<float>(height - 1);
-        if (quad_max_x < 0.0f || quad_min_x > img_max_x ||
-            quad_max_y < 0.0f || quad_min_y > img_max_y) {
-            continue;
-        }
-
-        ncnn::Mat hand_in = warp_quad_rgb_to_planar_f32(
-            rgb, width, height, p0x, p0y, ux, uy, vx, vy, kHandSize, kHandSize);
+        ncnn::Mat hand_in = warp_quad_rgb_to_planar_f32(src_view, *quad, kHandSize, kHandSize);
         if (hand_in.empty()) continue;
 
         ncnn::Mat pts, sc;
@@ -550,53 +762,9 @@ std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int widt
         if (!extract_ncnn_outputs(impl_->hand_net, "input", hand_in, hand_slots, 2)) {
             continue;
         }
-        if (ncnn_flat_fp32_elements(pts) < 63) continue;
 
-        const float* pdata = static_cast<const float*>(pts.data);
-        float lm_score = 1.0f;
-        if (ncnn_flat_fp32_elements(sc) >= 1) {
-            lm_score = static_cast<const float*>(sc.data)[0];
-            if (!std::isfinite(lm_score)) continue;
-        }
-
-        HandLandmarks hl{};
-        hl.palm_score = reg_box.score;
-        hl.landmark_score = lm_score;
-        float min_x = std::numeric_limits<float>::infinity();
-        float min_y = std::numeric_limits<float>::infinity();
-        float max_x = -std::numeric_limits<float>::infinity();
-        float max_y = -std::numeric_limits<float>::infinity();
-        bool landmarks_finite = true;
-        for (int i = 0; i < 21; ++i) {
-            const float lx = pdata[i * 3 + 0];
-            const float ly = pdata[i * 3 + 1];
-            const float lz = pdata[i * 3 + 2];
-            if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz)) {
-                landmarks_finite = false;
-                break;
-            }
-            const float ox = p0x + lx * ux + ly * vx;
-            const float oy = p0y + lx * uy + ly * vy;
-            if (!std::isfinite(ox) || !std::isfinite(oy)) {
-                landmarks_finite = false;
-                break;
-            }
-            hl.points[i] = {ox, oy, lz};
-            min_x = std::min(min_x, ox);
-            min_y = std::min(min_y, oy);
-            max_x = std::max(max_x, ox);
-            max_y = std::max(max_y, oy);
-        }
-        if (!landmarks_finite) continue;
-
-        hl.cx = 0.5f * (min_x + max_x);
-        hl.cy = 0.5f * (min_y + max_y);
-        hl.size = std::max(max_x - min_x, max_y - min_y);
-        if (!std::isfinite(hl.cx) || !std::isfinite(hl.cy) || !std::isfinite(hl.size)) continue;
-
-        const float min_hand_px = std::max(48.0f, static_cast<float>(std::min(width, height)) * 0.10f);
-        if (hl.size >= min_hand_px) {
-            results.push_back(hl);
+        if (auto hl = decode_hand_landmarks({pts, sc}, *quad, reg_box.score, min_hand_px)) {
+            results.push_back(*hl);
         }
     }
 

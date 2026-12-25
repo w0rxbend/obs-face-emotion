@@ -641,7 +641,15 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   function isSafeCssValue(cssText) {
     if (!cssText) return true;
     const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
-    if (/\\/.test(clean) || /@import\b/i.test(clean)) return false;
+    if (
+      /\\/.test(clean) ||
+      /@import\b/i.test(clean) ||
+      /@font-face\b/i.test(clean) ||
+      /(?:^|[^a-z0-9_-])(?:-webkit-)?image-set\s*\(/i.test(clean) ||
+      /(?:^|[^a-z0-9_-])src\s*\(/i.test(clean)
+    ) {
+      return false;
+    }
     CSS_URL_RE.lastIndex = 0;
     let m;
     while ((m = CSS_URL_RE.exec(clean)) !== null) {
@@ -661,7 +669,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     const nodes = [root, ...root.querySelectorAll("*")];
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
-      if (el.namespaceURI && el.namespaceURI !== SVG_NS) return null;
+      if (el.namespaceURI !== SVG_NS) return null;
       const tag = (el.localName || el.nodeName || "").toLowerCase();
       if (!SAFE_SVG_TAGS.has(tag)) return null;
       if (tag === "style" && !isSafeCssValue(el.textContent || "")) return null;
@@ -669,11 +677,16 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       for (let j = 0; j < attrs.length; j++) {
         const attrName = attrs[j].name.toLowerCase();
         const attrLocal = (attrs[j].localName || attrName).toLowerCase();
-        if (attrName.startsWith("on") || FORBIDDEN_SVG_ATTRS.has(attrName) || FORBIDDEN_SVG_ATTRS.has(attrLocal)) {
+        if (
+          attrName.startsWith("on") ||
+          attrLocal.startsWith("on") ||
+          FORBIDDEN_SVG_ATTRS.has(attrName) ||
+          FORBIDDEN_SVG_ATTRS.has(attrLocal)
+        ) {
           return null;
         }
         const attrVal = attrs[j].value || "";
-        if (attrName === "style" || /url\s*\(/i.test(attrVal)) {
+        if (attrName === "style" || /[\\]|url\s*\(|image-set\s*\(/i.test(attrVal)) {
           if (!isSafeCssValue(attrVal)) return null;
         }
       }
@@ -824,9 +837,13 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       if (!badge.classList.contains("positioned") && positionRafId === null) {
         positionRafId = requestAnimationFrame(() => {
           positionRafId = null;
-          if (!destroyed && !document.hidden && badge.classList.contains("visible")) {
-            badge.classList.add("positioned");
-          }
+          if (destroyed || document.hidden || !badge.classList.contains("visible")) return;
+          positionRafId = requestAnimationFrame(() => {
+            positionRafId = null;
+            if (!destroyed && !document.hidden && badge.classList.contains("visible")) {
+              badge.classList.add("positioned");
+            }
+          });
         });
       }
     }
@@ -908,7 +925,25 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     }
   });
 
-  window.addEventListener("pagehide", () => { destroyed = true; cancelPositionRaf(); disconnect(); });
+  window.addEventListener("pagehide", (ev) => {
+    if (!ev || !ev.persisted) destroyed = true;
+    cancelPositionRaf();
+    badge.classList.remove("visible", "positioned");
+    emojiStage.classList.remove("switching");
+    disconnect();
+  });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev && ev.persisted && !destroyed && !document.hidden) {
+      retryDelayMs = 500;
+      svgFailedUntil.clear();
+      if (!unicodeMode) {
+        EMOTIONS.forEach((e) => {
+          if (!svgCache.has(e)) ensureSvg(e);
+        });
+      }
+      connect();
+    }
+  });
   window.addEventListener("beforeunload", () => { destroyed = true; cancelPositionRaf(); disconnect(); });
 
   if (debugMode) {

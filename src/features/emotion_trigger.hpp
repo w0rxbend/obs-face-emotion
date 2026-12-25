@@ -54,6 +54,8 @@ public:
     bool is_calibrating() const { return calibrating_; }
     bool is_calibrated() const { return calibrated_; }
     int sample_count() const { return samples_; }
+    int64_t duration_ms() const { return duration_ms_; }
+    float neutral_bias() const { return neutral_bias_; }
     const std::array<float, kNumEmotions>& baseline() const { return baseline_; }
 
     // Accumulate a resting-face sample while calibrating; returns true on the exact frame calibration finishes.
@@ -83,7 +85,11 @@ public:
     // Feed a frame where no face was detected.
     EmotionState update_no_face(int64_t now_ms);
 
+    // Clear active emotion, hold window, and EMA history while preserving monotonic state_.seq.
+    void clear_active();
+
     const EmotionState& state() const { return state_; }
+    const TriggerConfig& config() const { return cfg_; }
 
 private:
     TriggerConfig cfg_;

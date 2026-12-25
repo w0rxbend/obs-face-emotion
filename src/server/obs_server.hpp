@@ -3,6 +3,8 @@
 #include "features/auto_framer.hpp"
 #include "features/emotion_trigger.hpp"
 #include "features/gesture_reactions.hpp"
+#include "server/http_protocol.hpp"
+#include "server/svg_file_writer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -12,32 +14,12 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 namespace ofe {
-
-struct HttpRequestLine {
-    std::string_view method;
-    std::string_view target;
-    std::string_view query;
-    std::string_view version;
-};
-
-struct HostHeader {
-    bool present = false;
-    bool duplicate = false;
-    std::string_view value{};
-};
-
-struct OriginHeader {
-    bool present = false;
-    bool ambiguous = false;
-    std::string_view value{};
-};
 
 struct ServerConfig {
     std::string host = "127.0.0.1";
@@ -49,17 +31,10 @@ struct ServerConfig {
     bool reactions_enabled = true;
 };
 
-// Pure HTTP parsing and validation helpers (exposed for unit testing).
-bool parse_http_request_line(std::string_view raw, HttpRequestLine& out);
-bool validate_http_header_block(std::string_view header_block);
-std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key);
-bool is_loopback_origin(std::string_view origin);
-HostHeader extract_host_header(std::string_view header_block);
-bool is_allowed_host(std::string_view host_header, std::string_view bind_host, int bind_port);
-OriginHeader extract_origin_header(std::string_view header_block);
-std::string_view extract_sec_fetch_site(std::string_view header_block);
-bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
-                                   std::string_view host_header, const ServerConfig& cfg);
+inline bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
+                                          std::string_view host_header, const ServerConfig& cfg) {
+    return is_allowed_origin_for_request(origin, sec_fetch_site, host_header, cfg.host, cfg.port);
+}
 
 class ObsServer {
 public:
@@ -180,17 +155,10 @@ private:
     RouteOutcome handle_emoji_route(int fd, const HttpRequestContext& req) const;
     void mjpeg_client_loop(MjpegClient* client);
     void reap_finished_mjpeg_clients();
-    void write_svg_file(const EmotionState& state);
     std::string status_json() const;
 
     ServerConfig cfg_{};
-    std::mutex svg_mu_;
-    std::string last_svg_emotion_ = "__init__";
-    std::string last_svg_fail_key_;
-    int svg_fail_streak_ = 0;
-    std::chrono::steady_clock::time_point last_svg_fail_{};
-    std::chrono::steady_clock::time_point last_svg_warn_{};
-    bool svg_warn_active_ = false;
+    SvgFileWriter svg_writer_;
 
     int listen_fd_ = -1;
     int wake_fd_ = -1;
@@ -219,6 +187,7 @@ private:
     std::mutex video_mu_;
     std::condition_variable video_cv_;
     std::shared_ptr<const std::vector<uint8_t>> latest_jpeg_;
+    std::chrono::steady_clock::time_point latest_jpeg_at_{};
     uint64_t jpeg_seq_ = 0;
     std::vector<std::unique_ptr<MjpegClient>> mjpeg_clients_;
 };

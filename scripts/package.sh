@@ -2,20 +2,35 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+CALLER_PWD="${PWD}"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR-${ROOT_DIR}/build}"
 DIST_DIR="${DIST_DIR-${ROOT_DIR}/dist}"
 
-validate_dir_var() {
+canonicalize_dir_var() {
     local var_name="$1"
     local var_value="$2"
     if [[ -z "${var_value}" || "${var_value}" == *$'\n'* ]]; then
         echo "ERROR: ${var_name} must be non-empty and contain no newlines" >&2
-        exit 1
+        return 1
     fi
+    if [[ "${var_value}" != /* ]]; then
+        var_value="${CALLER_PWD}/${var_value}"
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        var_value="$(realpath -m -- "${var_value}")"
+    fi
+    while [[ "${var_value}" == */ && "${var_value}" != "/" ]]; do
+        var_value="${var_value%/}"
+    done
+    if [[ -z "${var_value}" || "${var_value}" == "/" ]]; then
+        echo "ERROR: ${var_name} must not resolve to '/'" >&2
+        return 1
+    fi
+    printf '%s\n' "${var_value}"
 }
-validate_dir_var "BUILD_DIR" "${BUILD_DIR}"
-validate_dir_var "DIST_DIR" "${DIST_DIR}"
+BUILD_DIR="$(canonicalize_dir_var "BUILD_DIR" "${BUILD_DIR}")"
+DIST_DIR="$(canonicalize_dir_var "DIST_DIR" "${DIST_DIR}")"
 
 detect_arch() {
     local machine
@@ -99,7 +114,13 @@ cmake --build "${BUILD_DIR}" -j"${JOBS}"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
 mkdir -p -- "${DIST_DIR}"
-rm -rf -- "${STANDALONE_BIN}" "${ARCHIVE}" "${DEB_PKG}" "${CHECKSUMS_FILE}"
+rm -rf -- "${STANDALONE_BIN}" "${ARCHIVE}" "${CHECKSUMS_FILE}"
+shopt -s nullglob
+OLD_DEBS=("${DIST_DIR}/obs-smartcam_"*"_${ARCH}.deb")
+shopt -u nullglob
+if (( ${#OLD_DEBS[@]} > 0 )); then
+    rm -rf -- "${OLD_DEBS[@]}"
+fi
 
 # 1. Standalone single-file binary (zero external libs/models needed)
 cp -- "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
@@ -204,7 +225,7 @@ Quick Start:
 EOF
 chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/README.txt"
 
-tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" -- "${PKG_BASE}"
+tar --owner=0 --group=0 --numeric-owner --force-local -C "${STAGE_DIR}" -czf "${ARCHIVE}" -- "${PKG_BASE}"
 rm -rf -- "${STAGE_DIR}"
 STAGE_DIR=""
 

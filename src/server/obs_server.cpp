@@ -9,15 +9,13 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
+#include <exception>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/uio.h>
 #include <system_error>
 #include <unistd.h>
@@ -35,12 +33,13 @@ constexpr size_t kHttpWorkerCount = 4;
 constexpr size_t kMaxPendingHttpClients = 32;
 constexpr size_t kGracefulDrainMaxBytes = 16 * 1024;
 constexpr auto kSendTimeout = std::chrono::milliseconds(2000);
-constexpr auto kSvgWarnInterval = std::chrono::seconds(5);
-constexpr auto kSvgRetryBackoff = std::chrono::seconds(1);
+constexpr auto kSnapshotFreshnessWindow = std::chrono::milliseconds(500);
 constexpr std::string_view kCorpSameSite = "Cross-Origin-Resource-Policy: same-site\r\n";
 constexpr std::string_view kPageSecurityHeaders =
     "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'\r\n"
+    "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'self'\r\n"
+    "X-Frame-Options: SAMEORIGIN\r\n"
     "Referrer-Policy: no-referrer\r\n";
 constexpr std::string_view kSvgSecurityHeaders =
     "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n";
@@ -88,151 +87,6 @@ struct SendContext {
     std::chrono::steady_clock::time_point deadline;
 };
 
-struct ParsedAuthority {
-    std::string_view host;
-    std::optional<int> port;
-};
-
-char ascii_lower(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool ascii_iequals(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
-    }
-    return true;
-}
-
-std::string_view trim_ows(std::string_view s) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
-        s.remove_prefix(1);
-    }
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
-        s.remove_suffix(1);
-    }
-    return s;
-}
-
-std::optional<int> parse_http_port(std::string_view s) {
-    if (s.empty() || s.size() > 5 || s.front() == '0') return std::nullopt;
-    int port = 0;
-    for (char c : s) {
-        if (c < '0' || c > '9') return std::nullopt;
-        port = port * 10 + (c - '0');
-    }
-    if (port < 1 || port > 65535) return std::nullopt;
-    return port;
-}
-
-std::optional<ParsedAuthority> parse_host_authority(std::string_view authority) {
-    if (authority.empty()) return std::nullopt;
-    for (char c : authority) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7F || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#') {
-            return std::nullopt;
-        }
-    }
-
-    if (authority.front() == '[') {
-        const size_t rb = authority.find(']');
-        if (rb == std::string_view::npos) return std::nullopt;
-        const std::string_view host = authority.substr(0, rb + 1);
-        const std::string_view rest = authority.substr(rb + 1);
-        if (rest.empty()) {
-            return ParsedAuthority{host, std::nullopt};
-        }
-        if (rest.front() != ':') return std::nullopt;
-        const auto port = parse_http_port(rest.substr(1));
-        if (!port.has_value()) return std::nullopt;
-        return ParsedAuthority{host, port};
-    }
-
-    const size_t colon = authority.find(':');
-    if (colon == std::string_view::npos) {
-        return ParsedAuthority{authority, std::nullopt};
-    }
-    if (authority.find(':', colon + 1) != std::string_view::npos) {
-        return std::nullopt;
-    }
-    const std::string_view host = authority.substr(0, colon);
-    if (host.empty()) return std::nullopt;
-    const auto port = parse_http_port(authority.substr(colon + 1));
-    if (!port.has_value()) return std::nullopt;
-    return ParsedAuthority{host, port};
-}
-
-bool is_valid_wildcard_hostname(std::string_view host) {
-    if (host.empty()) return false;
-    if (host.front() == '[') {
-        if (host.back() != ']' || host.size() < 4) return false;
-        const std::string_view inner = host.substr(1, host.size() - 2);
-        bool has_colon = false;
-        for (char c : inner) {
-            const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (c == ':') {
-                has_colon = true;
-            } else if (!is_hex && c != '.') {
-                return false;
-            }
-        }
-        return has_colon;
-    }
-
-    if (host.size() > 253) return false;
-    if (host.front() == '.' || host.back() == '.' || host.front() == '-' || host.back() == '-') {
-        return false;
-    }
-    char prev = '\0';
-    for (char c : host) {
-        const bool is_alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-        if (!is_alnum && c != '-' && c != '.') return false;
-        if (c == '.' && prev == '.') return false;
-        prev = c;
-    }
-    return true;
-}
-
-template <typename Fn>
-void for_each_http_header(std::string_view header_block, Fn&& visitor) {
-    const size_t first_nl = header_block.find('\n');
-    if (first_nl == std::string_view::npos) return;
-
-    size_t pos = first_nl + 1;
-    while (pos < header_block.size()) {
-        const size_t nl = header_block.find('\n', pos);
-        const size_t end = (nl == std::string_view::npos) ? header_block.size() : nl;
-        std::string_view line = header_block.substr(pos, end - pos);
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
-        }
-        if (line.empty()) break;
-
-        const size_t colon = line.find(':');
-        if (colon != std::string_view::npos) {
-            const std::string_view name = line.substr(0, colon);
-            const std::string_view val = trim_ows(line.substr(colon + 1));
-            if (!visitor(name, val)) break;
-        }
-        if (nl == std::string_view::npos) break;
-        pos = nl + 1;
-    }
-}
-
-bool is_http_tchar(char c) {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-        return true;
-    }
-    switch (c) {
-        case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
-        case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
-            return true;
-        default:
-            return false;
-    }
-}
-
 void append_cors_origin_header(std::string& hdr, std::string_view origin) {
     if (is_loopback_origin(origin)) {
         hdr += "Access-Control-Allow-Origin: ";
@@ -272,36 +126,6 @@ bool wait_for_writable_until(int fd, const SendContext& ctx) {
     }
     if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
         return false;
-    }
-    return true;
-}
-
-bool send_all_until(int fd, std::string_view payload, const SendContext& ctx) {
-    if (payload.empty()) return true;
-    size_t sent = 0;
-
-    while (sent < payload.size()) {
-        if (!ctx.running.load(std::memory_order_acquire)) {
-            return false;
-        }
-        const ssize_t n = ::send(fd, payload.data() + sent, payload.size() - sent,
-                                 MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {
-            sent += static_cast<size_t>(n);
-            continue;
-        }
-        if (n == 0) {
-            return false;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return false;
-        }
-        if (!wait_for_writable_until(fd, ctx)) {
-            return false;
-        }
     }
     return true;
 }
@@ -350,6 +174,12 @@ bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext&
         }
     }
     return true;
+}
+
+bool send_all_until(int fd, std::string_view payload, const SendContext& ctx) {
+    if (payload.empty()) return true;
+    iovec iov{const_cast<char*>(payload.data()), payload.size()};
+    return send_iov_all_until(fd, &iov, 1, ctx);
 }
 
 bool send_all_cancellable(int fd, std::string_view payload,
@@ -412,267 +242,6 @@ bool peer_disconnected(int fd) {
 }
 
 } // namespace
-
-// --- Pure testable HTTP helpers ---
-
-bool parse_http_request_line(std::string_view raw, HttpRequestLine& out) {
-    out = HttpRequestLine{};
-    if (raw.empty()) return false;
-
-    const size_t lf = raw.find('\n');
-    std::string_view line = (lf == std::string_view::npos) ? raw : raw.substr(0, lf);
-    if (lf != std::string_view::npos && !line.empty() && line.back() == '\r') {
-        line.remove_suffix(1);
-    }
-    if (line.empty()) return false;
-
-    // Reject control chars (including bare CR, NUL, tabs, DEL) anywhere in the request line.
-    for (char c : line) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc < 0x20 || uc == 0x7F) return false;
-    }
-
-    const size_t sp1 = line.find(' ');
-    if (sp1 == std::string_view::npos || sp1 == 0) return false;
-    const size_t sp2 = line.find(' ', sp1 + 1);
-    if (sp2 == std::string_view::npos || sp2 == sp1 + 1) return false;
-
-    const std::string_view method = line.substr(0, sp1);
-    const std::string_view full_target = line.substr(sp1 + 1, sp2 - sp1 - 1);
-    const std::string_view version = line.substr(sp2 + 1);
-
-    if (method.size() > 16) return false;
-    for (char c : method) {
-        if (c < 'A' || c > 'Z') return false;
-    }
-
-    if (full_target.empty()) return false;
-    if (full_target[0] != '/' && full_target != "*") return false;
-    for (char c : full_target) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7F) return false;
-    }
-
-    if (version != "HTTP/1.1" && version != "HTTP/1.0") return false;
-
-    std::string_view target = full_target;
-    std::string_view query;
-    const size_t qpos = full_target.find('?');
-    if (qpos != std::string_view::npos) {
-        target = full_target.substr(0, qpos);
-        query = full_target.substr(qpos + 1);
-    }
-
-    out.method = method;
-    out.target = target;
-    out.query = query;
-    out.version = version;
-    return true;
-}
-
-bool validate_http_header_block(std::string_view header_block) {
-    if (header_block.empty()) return false;
-
-    const size_t first_lf = header_block.find('\n');
-    if (first_lf == std::string_view::npos || first_lf == 0 || header_block[first_lf - 1] != '\r') {
-        return false;
-    }
-    const std::string_view req_line = header_block.substr(0, first_lf - 1);
-    if (req_line.empty()) return false;
-    for (char c : req_line) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc < 0x20 || uc == 0x7F) return false;
-    }
-
-    size_t pos = first_lf + 1;
-    while (pos < header_block.size()) {
-        const size_t lf = header_block.find('\n', pos);
-        if (lf == std::string_view::npos || lf == pos || header_block[lf - 1] != '\r') {
-            return false;
-        }
-        const std::string_view line = header_block.substr(pos, (lf - 1) - pos);
-        pos = lf + 1;
-
-        if (line.empty()) {
-            return pos == header_block.size();
-        }
-        if (line.front() == ' ' || line.front() == '\t') {
-            return false;
-        }
-
-        const size_t colon = line.find(':');
-        if (colon == std::string_view::npos || colon == 0) {
-            return false;
-        }
-        const std::string_view name = line.substr(0, colon);
-        for (char c : name) {
-            if (!is_http_tchar(c)) return false;
-        }
-
-        const std::string_view val = line.substr(colon + 1);
-        for (char c : val) {
-            const unsigned char uc = static_cast<unsigned char>(c);
-            if ((uc < 0x20 && uc != 0x09) || uc == 0x7F) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key) {
-    if (key.empty() || query.empty()) return std::nullopt;
-    size_t pos = 0;
-    while (pos <= query.size()) {
-        const size_t amp = query.find('&', pos);
-        const std::string_view pair =
-            (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
-        const size_t eq = pair.find('=');
-        const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
-        if (k == key) {
-            return (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
-        }
-        if (amp == std::string_view::npos) break;
-        pos = amp + 1;
-    }
-    return std::nullopt;
-}
-
-bool is_loopback_origin(std::string_view origin) {
-    constexpr std::string_view kPrefixes[] = {
-        "http://127.0.0.1",
-        "http://localhost",
-        "http://[::1]",
-    };
-    std::string_view rest;
-    bool matched = false;
-    for (std::string_view prefix : kPrefixes) {
-        if (origin.size() >= prefix.size() && origin.substr(0, prefix.size()) == prefix) {
-            rest = origin.substr(prefix.size());
-            matched = true;
-            break;
-        }
-    }
-    if (!matched) return false;
-    if (rest.empty()) return true;
-    if (rest.front() != ':') return false;
-    return parse_http_port(rest.substr(1)).has_value();
-}
-
-HostHeader extract_host_header(std::string_view header_block) {
-    HostHeader out{};
-    for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {
-        if (!ascii_iequals(name, "host")) return true;
-        if (out.present) {
-            out.duplicate = true;
-            out.value = {};
-            return false;
-        }
-        out.present = true;
-        out.value = val;
-        return true;
-    });
-    return out;
-}
-
-bool is_allowed_host(std::string_view host_header, std::string_view bind_host, int bind_port) {
-    if (bind_port < 1 || bind_port > 65535) return false;
-    const auto parsed = parse_host_authority(host_header);
-    if (!parsed.has_value()) return false;
-
-    if (bind_host == "0.0.0.0") {
-        return is_valid_wildcard_hostname(parsed->host);
-    }
-
-    if (parsed->port.has_value() && *parsed->port != bind_port) {
-        return false;
-    }
-    if (parsed->host == "127.0.0.1" || parsed->host == "[::1]" || ascii_iequals(parsed->host, "localhost")) {
-        return true;
-    }
-    return !bind_host.empty() && ascii_iequals(parsed->host, bind_host);
-}
-
-OriginHeader extract_origin_header(std::string_view header_block) {
-    OriginHeader out{};
-    for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {
-        if (!ascii_iequals(name, "origin")) return true;
-        if (out.present) {
-            out.ambiguous = true;
-            out.value = {};
-            return false;
-        }
-        out.present = true;
-        out.value = val;
-        return true;
-    });
-    return out;
-}
-
-std::string_view extract_sec_fetch_site(std::string_view header_block) {
-    std::string_view found;
-    bool seen = false;
-    for_each_http_header(header_block, [&](std::string_view name, std::string_view val) {
-        if (!ascii_iequals(name, "sec-fetch-site")) return true;
-        if (val.empty()) {
-            found = "cross-site";
-            return false;
-        }
-        if (ascii_iequals(val, "cross-site")) {
-            found = val;
-            return false;
-        }
-        if (seen && !ascii_iequals(found, val)) {
-            found = "cross-site";
-            return false;
-        }
-        seen = true;
-        found = val;
-        return true;
-    });
-    return found;
-}
-
-bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
-                                   std::string_view host_header, const ServerConfig& cfg) {
-    if (!sec_fetch_site.empty() &&
-        !ascii_iequals(sec_fetch_site, "same-origin") &&
-        !ascii_iequals(sec_fetch_site, "same-site") &&
-        !ascii_iequals(sec_fetch_site, "none")) {
-        return false;
-    }
-    if (origin.ambiguous) {
-        return false;
-    }
-    if (!origin.present) {
-        return true;
-    }
-    if (is_loopback_origin(origin.value)) {
-        return true;
-    }
-
-    constexpr std::string_view kHttpPrefix = "http://";
-    if (origin.value.size() <= kHttpPrefix.size() ||
-        origin.value.substr(0, kHttpPrefix.size()) != kHttpPrefix) {
-        return false;
-    }
-    const std::string_view origin_authority = origin.value.substr(kHttpPrefix.size());
-
-    if (cfg.host == "0.0.0.0") {
-        return !host_header.empty() &&
-               is_allowed_host(host_header, cfg.host, cfg.port) &&
-               ascii_iequals(origin_authority, host_header);
-    }
-
-    const auto parsed = parse_host_authority(origin_authority);
-    if (!parsed.has_value()) {
-        return false;
-    }
-    if (parsed->port.has_value() && *parsed->port != cfg.port) {
-        return false;
-    }
-    return !cfg.host.empty() && ascii_iequals(parsed->host, cfg.host);
-}
 
 // --- ObsServer::SseChannel ---
 
@@ -857,6 +426,7 @@ bool ObsServer::SseChannel::attach(int client_fd, std::string_view origin, int w
 
     std::lock_guard<std::mutex> lk(mu_);
     if (closed_) return false;
+    if (peer_disconnected(client_fd)) return false;
 
     // Verify delta delivery for the incoming client before evicting an existing healthy slot.
     Client cli;
@@ -918,15 +488,7 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
     }
 
     cfg_ = cfg;
-    {
-        std::lock_guard<std::mutex> lk(svg_mu_);
-        last_svg_emotion_ = "__init__";
-        last_svg_fail_key_.clear();
-        svg_fail_streak_ = 0;
-        last_svg_fail_ = {};
-        last_svg_warn_ = {};
-        svg_warn_active_ = false;
-    }
+    svg_writer_.reset(cfg_.out_svg_path);
     calibrate_req_.store(false);
     calibrate_reset_req_.store(false);
     framing_reset_req_.store(false);
@@ -948,6 +510,7 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
     {
         std::lock_guard<std::mutex> lk(video_mu_);
         latest_jpeg_.reset();
+        latest_jpeg_at_ = {};
         jpeg_seq_ = 0;
         mjpeg_clients_.reserve(kMaxMjpegClients);
     }
@@ -992,7 +555,7 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
     wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     if (cfg_.emotion_enabled && !cfg_.out_svg_path.empty()) {
-        write_svg_file(init_emo);
+        svg_writer_.write(init_emo);
     }
 
     {
@@ -1010,7 +573,7 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
             http_workers_.emplace_back(&ObsServer::http_worker_loop, this);
         }
         accept_thread_ = std::thread(&ObsServer::accept_loop, this);
-    } catch (const std::system_error& e) {
+    } catch (const std::exception& e) {
         err = std::string("Failed to start server threads: ") + e.what();
         stop();
         return false;
@@ -1085,6 +648,7 @@ void ObsServer::stop() {
         }
         to_join.swap(mjpeg_clients_);
         latest_jpeg_.reset();
+        latest_jpeg_at_ = {};
         jpeg_seq_ = 0;
     }
     video_cv_.notify_all();
@@ -1117,11 +681,17 @@ size_t ObsServer::sse_client_count() const {
 }
 
 void ObsServer::publish_video(std::vector<uint8_t> jpeg) {
-    if (!cfg_.camera_enabled || jpeg.empty()) return;
+    if (!cfg_.camera_enabled || jpeg.empty() || !running_.load(std::memory_order_acquire)) {
+        return;
+    }
     auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(jpeg));
     {
         std::lock_guard<std::mutex> lk(video_mu_);
+        if (!running_.load(std::memory_order_acquire)) {
+            return;
+        }
         latest_jpeg_ = std::move(shared);
+        latest_jpeg_at_ = std::chrono::steady_clock::now();
         ++jpeg_seq_;
     }
     video_cv_.notify_all();
@@ -1130,7 +700,7 @@ void ObsServer::publish_video(std::vector<uint8_t> jpeg) {
 void ObsServer::publish_emotion(const EmotionState& state) {
     emotion_sse_.publish(emotion_state_to_json(state));
     if (cfg_.emotion_enabled && !cfg_.out_svg_path.empty()) {
-        write_svg_file(state);
+        svg_writer_.write(state);
     }
 }
 
@@ -1211,6 +781,7 @@ void ObsServer::mjpeg_client_loop(MjpegClient* client) {
                 std::lock_guard<std::mutex> lk(srv->video_mu_);
                 if (srv->active_mjpeg_clients_.load() == 0 && srv->pending_snapshots_.load() == 0) {
                     srv->latest_jpeg_.reset();
+                    srv->latest_jpeg_at_ = {};
                 }
             }
             cli->done.store(true, std::memory_order_release);
@@ -1281,6 +852,15 @@ void ObsServer::accept_loop() {
             emotion_sse_.prune_disconnected();
             framing_sse_.prune_disconnected();
             reaction_sse_.prune_disconnected();
+            if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
+                std::lock_guard<std::mutex> lk(video_mu_);
+                if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0 &&
+                    latest_jpeg_ &&
+                    (std::chrono::steady_clock::now() - latest_jpeg_at_) > kSnapshotFreshnessWindow) {
+                    latest_jpeg_.reset();
+                    latest_jpeg_at_ = {};
+                }
+            }
             last_maintenance = now;
         }
 
@@ -1466,11 +1046,12 @@ void ObsServer::send_http_response(int fd, const HttpResponseSpec& resp) const {
     hdr += "Connection: close\r\n\r\n";
 
     const SendContext ctx{wake_fd_, running_, std::chrono::steady_clock::now() + kSendTimeout};
-    bool ok = send_all_until(fd, hdr, ctx);
-    if (ok && !resp.head_only && !resp.body.empty()) {
-        ok = send_all_until(fd, resp.body, ctx);
-    }
-    if (ok) {
+    iovec iov[2]{
+        {const_cast<char*>(hdr.data()), hdr.size()},
+        {const_cast<char*>(resp.body.data()), (resp.head_only ? 0 : resp.body.size())},
+    };
+    const size_t iov_count = (!resp.head_only && !resp.body.empty()) ? 2 : 1;
+    if (send_iov_all_until(fd, iov, iov_count, ctx)) {
         graceful_close_http_socket(fd, running_);
     }
 }
@@ -1576,21 +1157,26 @@ ObsServer::RouteOutcome ObsServer::handle_video_route(int fd, const HttpRequestC
         } else if (mjpeg_clients_.size() >= kMaxMjpegClients) {
             too_many = true;
         } else {
-            auto client = std::make_unique<MjpegClient>();
-            client->fd = fd;
-            client->origin = std::string(req.origin.value);
-            MjpegClient* raw = client.get();
-            mjpeg_clients_.push_back(std::move(client));
-            active_mjpeg_clients_.fetch_add(1);
             try {
-                raw->worker = std::thread(&ObsServer::mjpeg_client_loop, this, raw);
-            } catch (const std::system_error&) {
-                active_mjpeg_clients_.fetch_sub(1);
-                raw->fd = -1;
-                mjpeg_clients_.pop_back();
-                if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
-                    latest_jpeg_.reset();
+                auto client = std::make_unique<MjpegClient>();
+                client->fd = fd;
+                client->origin = std::string(req.origin.value);
+                MjpegClient* raw = client.get();
+                mjpeg_clients_.push_back(std::move(client));
+                active_mjpeg_clients_.fetch_add(1);
+                try {
+                    raw->worker = std::thread(&ObsServer::mjpeg_client_loop, this, raw);
+                } catch (const std::exception&) {
+                    active_mjpeg_clients_.fetch_sub(1);
+                    raw->fd = -1;
+                    mjpeg_clients_.pop_back();
+                    if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
+                        latest_jpeg_.reset();
+                        latest_jpeg_at_ = {};
+                    }
+                    thread_failed = true;
                 }
+            } catch (const std::exception&) {
                 thread_failed = true;
             }
         }
@@ -1634,12 +1220,21 @@ ObsServer::RouteOutcome ObsServer::handle_snapshot_route(int fd, const HttpReque
     std::shared_ptr<const std::vector<uint8_t>> jpg;
     {
         std::unique_lock<std::mutex> lk(video_mu_);
-        if (latest_jpeg_ && !latest_jpeg_->empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool can_reuse =
+            latest_jpeg_ && !latest_jpeg_->empty() &&
+            (active_mjpeg_clients_.load() > 0 ||
+             (latest_jpeg_at_ != std::chrono::steady_clock::time_point{} &&
+              (now - latest_jpeg_at_) <= kSnapshotFreshnessWindow));
+        if (can_reuse) {
             jpg = latest_jpeg_;
             if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
                 latest_jpeg_.reset();
+                latest_jpeg_at_ = {};
             }
         } else {
+            latest_jpeg_.reset();
+            latest_jpeg_at_ = {};
             {
                 struct PendingGuard {
                     std::atomic<int>& counter;
@@ -1658,6 +1253,7 @@ ObsServer::RouteOutcome ObsServer::handle_snapshot_route(int fd, const HttpReque
             }
             if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
                 latest_jpeg_.reset();
+                latest_jpeg_at_ = {};
             }
             if (!running_.load()) {
                 return RouteOutcome::Responded;
@@ -1691,7 +1287,7 @@ ObsServer::RouteOutcome ObsServer::handle_sse_route(int fd, const HttpRequestCon
         return RouteOutcome::Responded;
     }
     if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-        send_cross_origin_forbidden(fd, req.origin.value, {}, false);
+        send_cross_origin_forbidden(fd, req.origin.value, kCorpSameSite, false);
         return RouteOutcome::Responded;
     }
     return channel.attach(fd, req.origin.value, wake_fd_, running_)
@@ -1702,9 +1298,15 @@ ObsServer::RouteOutcome ObsServer::handle_sse_route(int fd, const HttpRequestCon
 ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestContext& req) {
     const std::string_view target = req.line.target;
 
-    auto respond_json_read = [&](std::string_view body, std::string_view extra_headers = {}) -> RouteOutcome {
+    auto respond_json_read = [&](std::string_view body, std::string_view extra_headers = {},
+                                 bool require_allowed_origin = false) -> RouteOutcome {
         if (!req.is_get && !req.is_head) {
             send_method_not_allowed(fd, "GET, HEAD", req.origin.value, req.is_head);
+            return RouteOutcome::Responded;
+        }
+        if (require_allowed_origin &&
+            !is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
+            send_cross_origin_forbidden(fd, req.origin.value, kCorpSameSite, req.is_head);
             return RouteOutcome::Responded;
         }
         send_http_response(fd, {.status = "200 OK",
@@ -1717,16 +1319,16 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
     };
 
     if (target == "/health" || target == "/api/status") {
-        return respond_json_read(status_json());
+        return respond_json_read(status_json(), {}, false);
     }
     if (target == "/api/framing/state") {
-        return respond_json_read(framing_sse_.snapshot(), kCorpSameSite);
+        return respond_json_read(framing_sse_.snapshot(), kCorpSameSite, true);
     }
     if (target == "/api/reactions/state") {
-        return respond_json_read(reaction_sse_.snapshot(), kCorpSameSite);
+        return respond_json_read(reaction_sse_.snapshot(), kCorpSameSite, true);
     }
     if (target == "/api/emotion/state" || target == "/api/state") {
-        return respond_json_read(emotion_sse_.snapshot(), kCorpSameSite);
+        return respond_json_read(emotion_sse_.snapshot(), kCorpSameSite, true);
     }
 
     if (target == "/api/framing/events") {
@@ -1930,108 +1532,6 @@ void ObsServer::handle_client(int client_fd) {
                                   .body = "Not Found",
                                   .origin = req.origin.value,
                                   .head_only = req.is_head});
-}
-
-void ObsServer::write_svg_file(const EmotionState& state) {
-    if (cfg_.out_svg_path.empty()) return;
-
-    std::lock_guard<std::mutex> lk(svg_mu_);
-    const std::string key = (state.enabled && state.visible) ? state.emotion : "";
-    if (key == last_svg_emotion_) return;
-
-    const auto now_check = std::chrono::steady_clock::now();
-    if (svg_fail_streak_ >= 2 && key == last_svg_fail_key_ &&
-        (now_check - last_svg_fail_) < kSvgRetryBackoff) {
-        return;
-    }
-
-    auto record_svg_failure = [&](const char* op, int err_no) {
-        const auto now = std::chrono::steady_clock::now();
-        if (key == last_svg_fail_key_) {
-            if (svg_fail_streak_ < 2) ++svg_fail_streak_;
-        } else {
-            last_svg_fail_key_ = key;
-            svg_fail_streak_ = 1;
-        }
-        last_svg_fail_ = now;
-        if (!svg_warn_active_ || (now - last_svg_warn_) >= kSvgWarnInterval) {
-            const std::string err_msg = std::generic_category().message(err_no);
-            std::fprintf(stderr, "[obs-smartcam] Warning: failed to write --out-svg '%s' (%s: %s)\n",
-                         cfg_.out_svg_path.c_str(), op, err_msg.c_str());
-            last_svg_warn_ = now;
-            svg_warn_active_ = true;
-        }
-    };
-
-    struct stat st{};
-    if (::lstat(cfg_.out_svg_path.c_str(), &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            record_svg_failure("lstat", EISDIR);
-            return;
-        }
-        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-            record_svg_failure("lstat", EINVAL);
-            return;
-        }
-    } else if (errno != ENOENT) {
-        record_svg_failure("lstat", errno);
-        return;
-    }
-
-    const size_t slash = cfg_.out_svg_path.find_last_of('/');
-    const std::string parent = (slash == std::string::npos) ? "" : cfg_.out_svg_path.substr(0, slash + 1);
-    std::string tmpl = parent + ".obs_smartcam_svg_XXXXXX";
-
-    UniqueFd tmp_fd(::mkostemp(tmpl.data(), O_CLOEXEC));
-    if (!tmp_fd.valid()) {
-        record_svg_failure("mkostemp", errno);
-        return;
-    }
-
-    auto fail_and_cleanup = [&](const char* op, int err_no) {
-        tmp_fd.reset();
-        ::unlink(tmpl.c_str());
-        record_svg_failure(op, err_no);
-    };
-
-    const std::string_view svg = emotion_svg(key);
-    size_t written = 0;
-    while (written < svg.size()) {
-        const ssize_t n = ::write(tmp_fd.get(), svg.data() + written, svg.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            fail_and_cleanup("write", errno);
-            return;
-        }
-        if (n == 0) {
-            fail_and_cleanup("write", EIO);
-            return;
-        }
-        written += static_cast<size_t>(n);
-    }
-
-    if (::fchmod(tmp_fd.get(), S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH) != 0) {
-        fail_and_cleanup("fchmod", errno);
-        return;
-    }
-
-    const int fd_to_close = tmp_fd.release();
-    if (::close(fd_to_close) != 0) {
-        fail_and_cleanup("close", errno);
-        return;
-    }
-
-    if (::rename(tmpl.c_str(), cfg_.out_svg_path.c_str()) != 0) {
-        fail_and_cleanup("rename", errno);
-        return;
-    }
-
-    last_svg_emotion_ = key;
-    last_svg_fail_key_.clear();
-    svg_fail_streak_ = 0;
-    last_svg_fail_ = {};
-    svg_warn_active_ = false;
-    last_svg_warn_ = {};
 }
 
 } // namespace ofe

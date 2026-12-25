@@ -1,4 +1,5 @@
 #include "server/obs_server.hpp"
+#include "server/svg_file_writer.hpp"
 #include "test_http_helpers.hpp"
 
 #include <chrono>
@@ -9,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/ioctl.h>
@@ -259,6 +262,8 @@ int main() {
             any_cfg.port = 8787;
             CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50:8787"}, "",
                                                 "192.168.1.50:8787", any_cfg));
+            CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50:8787"}, "",
+                                                "192.168.1.50:8787", "0.0.0.0", 8787));
             CHECK(!is_allowed_origin_for_request(OriginHeader{true, false, "http://evil.example:8787"}, "",
                                                  "192.168.1.50:8787", any_cfg));
             CHECK(!is_allowed_origin_for_request(OriginHeader{true, false, "http://evil.example"}, "", "", any_cfg));
@@ -525,15 +530,17 @@ int main() {
             CHECK(srv.sse_client_count() == 0);
         }
 
-        // /emoji/<name>.svg for all 8 emotions + unknown fallback + 404 routes + CSP/Referrer/CORP headers
+        // /emoji/<name>.svg for all 8 emotions + unknown fallback + 404 routes + CSP/XFO/Referrer/CORP headers
         {
             const std::string expected_page_csp =
                 "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'\r\n";
+                "img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'self'\r\n";
             for (const char* page : {"/", "/emotion", "/camera", "/reactions", "/mask"}) {
                 const std::string p = http_request(port, "HEAD", page);
                 CHECK(p.find("200 OK") != std::string::npos);
                 CHECK(p.find(expected_page_csp) != std::string::npos);
+                CHECK(p.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
                 CHECK(p.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
             }
             for (const char* state_path : {"/api/framing/state", "/api/reactions/state",
@@ -897,6 +904,19 @@ int main() {
         CHECK(stale_snap.find("503 Service Unavailable") != std::string::npos);
         CHECK(!srv.wants_video_frame());
 
+        // Idle publish_video() freshness window: fresh (<500ms) serves 200 OK, stale (>500ms) expires to 503
+        {
+            srv.publish_video(fake_jpg);
+            const std::string fresh_snap = http_request(port, "GET", "/snapshot.jpg");
+            CHECK(fresh_snap.find("200 OK") != std::string::npos);
+            CHECK(fresh_snap.find("Content-Type: image/jpeg\r\n") != std::string::npos);
+
+            srv.publish_video(fake_jpg);
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string expired_snap = http_request(port, "GET", "/snapshot.jpg");
+            CHECK(expired_snap.find("503 Service Unavailable") != std::string::npos);
+        }
+
         // New /video client succeeds with 200 OK after live slot reaping
         {
             int fresh_fd = connect_local(port);
@@ -911,6 +931,8 @@ int main() {
             srv.publish_video(fake_jpg);
             srv.stop();
             ::close(fresh_fd);
+            // publish_video() while stopped must be ignored and not leak into next start
+            srv.publish_video(fake_jpg);
         }
         CHECK(srv.video_client_count() == 0);
 
@@ -1101,6 +1123,13 @@ int main() {
         CHECK(react_html.find("Number.isFinite(st.progress) ? clamp(st.progress, 0, 1) : 0") != std::string::npos);
         CHECK(react_html.find("window.addEventListener(\"online\"") != std::string::npos);
         CHECK(react_html.find("} else {\n      retryDelayMs = 500;\n      connect();") != std::string::npos);
+        CHECK(react_html.find("Math.max(0, r - ctx.lineWidth * 0.35)") != std::string::npos);
+        CHECK(react_html.find("if (r <= 0.5) return;") != std::string::npos);
+        CHECK(react_html.find("function draw(now) {\n    rafId = null;") != std::string::npos);
+        CHECK(react_html.find("const prevAlpha = c.globalAlpha;") != std::string::npos);
+        CHECK(react_html.find("c.globalAlpha = prevAlpha;") != std::string::npos);
+        CHECK(react_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
+        CHECK(react_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
 
         const std::string mask_html = http_request(port, "GET", "/mask");
         CHECK(mask_html.find("200 OK") != std::string::npos);
@@ -1127,6 +1156,13 @@ int main() {
         CHECK(mask_html.find("ctx.shadowBlur = 0;") != std::string::npos);
         CHECK(mask_html.find("window.addEventListener(\"online\"") != std::string::npos);
         CHECK(mask_html.find("frameDelayMs = 500;\n      emoDelayMs = 500;") != std::string::npos);
+        CHECK(mask_html.find("function draw(now) {\n    rafId = null;") != std::string::npos);
+        CHECK(mask_html.find("function resetPhysicsState()") != std::string::npos);
+        CHECK(mask_html.find("function drawFireTongues(targetCtx, pts, r0, t, act, speed, pal)") != std::string::npos);
+        CHECK(mask_html.find("function updateAndDrawParticles(targetCtx, pts, r0, dt, t, act, pal, isWhiteMask, canSpawn = true)") !=
+              std::string::npos);
+        CHECK(mask_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
+        CHECK(mask_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
 
         for (const char* cam_path : {"/camera", "/frame", "/cam"}) {
             const std::string cam_html = http_request(port, "GET", cam_path);
@@ -1153,6 +1189,14 @@ int main() {
             CHECK(cam_html.find("phys.rawVx = -phys.rawVx;") != std::string::npos);
             CHECK(cam_html.find("shadowColor") == std::string::npos);
             CHECK(cam_html.find("frontCtx.shadowBlur = 0;") != std::string::npos);
+            CHECK(cam_html.find("function drawDynamicMask(now) {\n    fxRaf = null;") != std::string::npos);
+            CHECK(cam_html.find("let cameraEnabled = true;") != std::string::npos);
+            CHECK(cam_html.find("let sawCameraStatus = false;") != std::string::npos);
+            CHECK(cam_html.find("miniCtx.clearRect(0, 0, minimap.width, minimap.height);") != std::string::npos);
+            CHECK(cam_html.find("function resetPhysicsState()") != std::string::npos);
+            CHECK(cam_html.find("const canvasPts = showBorder ? new Array(steps) : null;") != std::string::npos);
+            CHECK(cam_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
+            CHECK(cam_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
         }
 
         const std::string emo_html = http_request(port, "GET", "/emotion");
@@ -1176,6 +1220,16 @@ int main() {
         CHECK(emo_html.find("Number.isFinite(trackBox.h)") != std::string::npos);
         CHECK(emo_html.find("window.addEventListener(\"online\"") != std::string::npos);
         CHECK(emo_html.find("} else {\n      retryDelayMs = 500;\n      connect();") != std::string::npos);
+        CHECK(emo_html.find("@font-face\\b") != std::string::npos);
+        CHECK(emo_html.find("image-set\\s*\\(") != std::string::npos);
+        CHECK(emo_html.find("src\\s*\\(") != std::string::npos);
+        CHECK(emo_html.find("if (el.namespaceURI !== SVG_NS) return null;") != std::string::npos);
+        CHECK(emo_html.find("attrLocal.startsWith(\"on\")") != std::string::npos);
+        CHECK(emo_html.find("/[\\\\]|url\\s*\\(|image-set\\s*\\(/i.test(attrVal)") != std::string::npos);
+        CHECK(emo_html.find("if (destroyed || document.hidden || !badge.classList.contains(\"visible\")) return;\n          positionRafId = requestAnimationFrame") !=
+              std::string::npos);
+        CHECK(emo_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
+        CHECK(emo_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
 
         srv.stop();
     }
@@ -1282,10 +1336,35 @@ int main() {
             for (const char* hdr : forbidden_headers) {
                 const std::string r = http_request(port, "GET", sse_path, hdr);
                 CHECK(r.find("403 Forbidden") != std::string::npos);
+                CHECK(r.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
                 CHECK(r.find(R"({"ok":false,"error":"cross_origin_forbidden"})") != std::string::npos);
             }
         }
         CHECK(srv.sse_client_count() == 0);
+
+        // Cross-origin read hardening on state endpoints (GET + bodyless HEAD -> 403 + CORP),
+        // while /health and /api/status remain open for local health probes.
+        for (const char* state_path : {"/api/framing/state", "/api/reactions/state",
+                                       "/api/emotion/state", "/api/state"}) {
+            for (const char* hdr : forbidden_headers) {
+                const std::string r = http_request(port, "GET", state_path, hdr);
+                CHECK(r.find("403 Forbidden") != std::string::npos);
+                CHECK(r.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                CHECK(r.find(R"({"ok":false,"error":"cross_origin_forbidden"})") != std::string::npos);
+            }
+            const std::string rh = http_request(port, "HEAD", state_path, "Origin: http://evil.example\r\n");
+            CHECK(rh.find("403 Forbidden") != std::string::npos);
+            CHECK(rh.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            const size_t rh_sep = rh.find("\r\n\r\n");
+            CHECK(rh_sep != std::string::npos && rh_sep + 4 == rh.size());
+        }
+        for (const char* open_path : {"/health", "/api/status"}) {
+            const std::string r1 = http_request(port, "GET", open_path, "Origin: http://evil.example\r\n");
+            CHECK(r1.find("200 OK") != std::string::npos);
+            CHECK(r1.find("Access-Control-Allow-Origin:") == std::string::npos);
+            const std::string r2 = http_request(port, "GET", open_path, "Sec-Fetch-Site: cross-site\r\n");
+            CHECK(r2.find("200 OK") != std::string::npos);
+        }
 
         // Graceful HTTP teardown (RFC 9112 §9.6): POST with unread >4 KiB (8192B) body receives clean 200 OK without ECONNRESET
         {
@@ -1462,6 +1541,453 @@ int main() {
         CHECK(http_request(dis_port, "GET", "/snapshot.jpg").find("503 Service Unavailable") != std::string::npos);
         CHECK(http_request(dis_port, "HEAD", "/snapshot.jpg").find("503 Service Unavailable") != std::string::npos);
         dis_srv.stop();
+    }
+
+    // 10. B07 regression & coverage expansion:
+    //     (a) SvgFileWriter direct socket-free unit tests (FIFO EINVAL without unlink, symlink safety, 2-failure backoff & recovery)
+    //     (b) Concurrent /snapshot.jpg waiters sharing one publish_video() wakeup + post-stop publish rejection
+    //     (c) SSE attach delta delivery + legacy /events live broadcast + already-disconnected incoming peer at 32-client cap
+    //     (d) HTTP accept-queue saturation (>36 simultaneous idle sockets) + clean FD closure + immediate /health recovery
+    //     (e) Live OPTIONS *, /emoji/../../../etc/passwd.svg traversal & /emoji/Happiness.svg?v=1 query stripping,
+    //         /api/reactions/trigger missing/empty/duplicate/mixed-case name params
+    //     (f) Positive same-origin/same-site/none checks on state endpoints (with CORP)
+    {
+        // (a) SvgFileWriter direct socket-free unit tests
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_svg_unit_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            std::error_code ec;
+
+            EmotionState happy{};
+            happy.enabled = true;
+            happy.visible = true;
+            happy.emotion = "Happiness";
+
+            EmotionState surprise{};
+            surprise.enabled = true;
+            surprise.visible = true;
+            surprise.emotion = "Surprise";
+
+            EmotionState hidden{};
+            hidden.enabled = true;
+            hidden.visible = false;
+
+            // Empty path is a safe no-op
+            SvgFileWriter writer;
+            writer.reset("");
+            writer.write(happy);
+
+            // FIFO target fails with EINVAL without unlinking or replacing the FIFO and without staging temp files
+            const std::string fifo_path = base_dir + "/target.fifo";
+            CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+            writer.reset(fifo_path);
+            writer.write(happy);
+            writer.write(surprise);
+            struct stat st{};
+            CHECK(::lstat(fifo_path.c_str(), &st) == 0 && S_ISFIFO(st.st_mode));
+            {
+                DIR* dp = ::opendir(base_dir.c_str());
+                CHECK(dp != nullptr);
+                while (dirent* ent = ::readdir(dp)) {
+                    CHECK(std::string(ent->d_name).rfind(".obs_smartcam_svg_", 0) != 0);
+                }
+                ::closedir(dp);
+            }
+
+            // Symlink safety + 0644 permissions + dedup + reset() rewrite
+            const std::string victim = base_dir + "/victim.txt";
+            const std::string out_svg = base_dir + "/out.svg";
+            {
+                std::ofstream ofs(victim, std::ios::binary | std::ios::trunc);
+                ofs << "KEEP_INTACT";
+            }
+            CHECK(::symlink(victim.c_str(), out_svg.c_str()) == 0);
+            CHECK(::symlink(victim.c_str(), (out_svg + ".tmp").c_str()) == 0);
+
+            writer.reset(out_svg);
+            writer.write(happy);
+            CHECK(read_file_all(victim) == "KEEP_INTACT");
+            CHECK(::lstat(out_svg.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+            CHECK((st.st_mode & 0777) == 0644);
+            const std::string happy_body = read_file_all(out_svg);
+            CHECK(happy_body.find("<svg") != std::string::npos);
+
+            // Dedup: deleting out_svg and writing the same Happiness key does not rewrite until key changes or reset()
+            CHECK(::unlink(out_svg.c_str()) == 0);
+            writer.write(happy);
+            CHECK(!std::filesystem::exists(out_svg));
+            writer.write(hidden);
+            CHECK(std::filesystem::exists(out_svg));
+            CHECK(read_file_all(out_svg) != happy_body);
+
+            // Single failure (fail_streak_ == 1) allows immediate retry without waiting 1s
+            const std::string retry1_dir = base_dir + "/retry1";
+            const std::string retry1_svg = retry1_dir + "/e.svg";
+            writer.reset(retry1_svg);
+            writer.write(happy); // failure #1
+            CHECK(!std::filesystem::exists(retry1_svg));
+            CHECK(std::filesystem::create_directory(retry1_dir, ec));
+            writer.write(happy); // immediate retry succeeds
+            CHECK(std::filesystem::exists(retry1_svg));
+            CHECK(read_file_all(retry1_svg).find("<svg") != std::string::npos);
+
+            // 2-failure backoff: 2 consecutive failures on same key suppress writes for 1s, then recover
+            const std::string bo_dir = base_dir + "/backoff";
+            const std::string bo_svg = bo_dir + "/e.svg";
+            writer.reset(bo_svg);
+            writer.write(happy); // failure #1 (fail_streak_ = 1)
+            writer.write(happy); // failure #2 (fail_streak_ = 2, activates 1s backoff)
+            CHECK(std::filesystem::create_directory(bo_dir, ec));
+            writer.write(happy); // suppressed during <1s backoff window
+            CHECK(!std::filesystem::exists(bo_svg));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+            writer.write(happy); // backoff elapsed -> recovers and writes cleanly
+            CHECK(::lstat(bo_svg.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
+            CHECK(read_file_all(bo_svg).find("<svg") != std::string::npos);
+
+            std::filesystem::remove_all(base_dir, ec);
+        }
+
+        // (b) Concurrent /snapshot.jpg waiters sharing ONE publish_video() wakeup + post-stop publish rejection
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.camera_enabled = true;
+            const int port = start_test_server(srv, scfg, 19510);
+
+            const std::vector<uint8_t> shared_jpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x42, 0x43, 0xFF, 0xD9};
+            const std::string expected_body(reinterpret_cast<const char*>(shared_jpg.data()), shared_jpg.size());
+
+            // Launch 3 concurrent /snapshot.jpg waiters (within 4-worker pool) so all park on video_cv_
+            std::string resps[3];
+            std::thread waiters[3];
+            for (int i = 0; i < 3; ++i) {
+                waiters[i] = std::thread([&, i]() {
+                    resps[i] = http_request(port, "GET", "/snapshot.jpg");
+                });
+            }
+            for (int i = 0; i < 50 && !srv.wants_video_frame(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(srv.wants_video_frame());
+            // Give all 3 worker threads time to enter video_cv_.wait_for before single wakeup
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            srv.publish_video(shared_jpg);
+
+            for (auto& t : waiters) t.join();
+            for (int i = 0; i < 3; ++i) {
+                CHECK(resps[i].find("200 OK") != std::string::npos);
+                CHECK(resps[i].find("Content-Type: image/jpeg\r\n") != std::string::npos);
+                const size_t sep = resps[i].find("\r\n\r\n");
+                CHECK(sep != std::string::npos && resps[i].substr(sep + 4) == expected_body);
+            }
+            CHECK(!srv.wants_video_frame());
+
+            // Idle latest_jpeg_ was released once all waiters completed -> next snapshot without publish times out to 503
+            CHECK(http_request(port, "GET", "/snapshot.jpg").find("503 Service Unavailable") != std::string::npos);
+
+            // Post-stop publish_video() must be rejected and never leak into a subsequent start()
+            srv.stop();
+            srv.publish_video(shared_jpg);
+            const int port2 = start_test_server(srv, scfg, 19530);
+            CHECK(http_request(port2, "GET", "/snapshot.jpg").find("503 Service Unavailable") != std::string::npos);
+            srv.stop();
+        }
+
+        // (c) SSE attach delta delivery + legacy /events live broadcast +
+        //     already-disconnected incoming peer not evicting healthy client at 32-client cap
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            const int port = start_test_server(srv, scfg, 19560);
+
+            auto open_sse = [&](const std::string& path) -> int {
+                int fd = connect_local(port);
+                CHECK(fd >= 0);
+                const std::string r = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                CHECK(::send(fd, r.data(), r.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(r.size()));
+                return fd;
+            };
+
+            // Legacy /events live broadcast
+            {
+                int leg_fd = open_sse("/events");
+                const std::string init = recv_until_double_lf(leg_fd);
+                CHECK(init.find("200 OK") != std::string::npos);
+                CHECK(init.find("text/event-stream") != std::string::npos);
+                CHECK(init.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                CHECK(init.find("data: {") != std::string::npos);
+
+                EmotionState emo{};
+                emo.enabled = true;
+                emo.visible = true;
+                emo.emotion = "LEGACY_EVENTS_OK";
+                emo.confidence = 0.88f;
+                srv.publish_emotion(emo);
+
+                const std::string live = recv_until_double_lf(leg_fd);
+                CHECK(live.find("\"emotion\":\"LEGACY_EVENTS_OK\"") != std::string::npos);
+                ::close(leg_fd);
+                for (int i = 0; i < 40 && srv.sse_client_count() > 0; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                CHECK(srv.sse_client_count() == 0);
+            }
+
+            // SSE attach delta delivery: state mutates while attach() is mid-send of large initial snapshot;
+            // client must receive BOTH the initial snapshot AND the delta state with zero further publishes.
+            {
+                EmotionState huge_init{};
+                huge_init.enabled = true;
+                huge_init.visible = true;
+                huge_init.emotion = std::string(6 * 1024 * 1024, 'A');
+                huge_init.confidence = 0.50f;
+                srv.publish_emotion(huge_init);
+
+                // Set small SO_RCVBUF BEFORE connect() so TCP advertises a tiny initial window and
+                // attach()'s send_all_cancellable() deterministically pauses mid-send (> tcp_wmem max).
+                int dfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                CHECK(dfd >= 0);
+                int tiny_rcv = 4096;
+                ::setsockopt(dfd, SOL_SOCKET, SO_RCVBUF, &tiny_rcv, sizeof(tiny_rcv));
+                timeval tv_init{2, 0};
+                ::setsockopt(dfd, SOL_SOCKET, SO_RCVTIMEO, &tv_init, sizeof(tv_init));
+                ::setsockopt(dfd, SOL_SOCKET, SO_SNDTIMEO, &tv_init, sizeof(tv_init));
+                sockaddr_in daddr{};
+                daddr.sin_family = AF_INET;
+                daddr.sin_port = htons(static_cast<uint16_t>(port));
+                ::inet_pton(AF_INET, "127.0.0.1", &daddr.sin_addr);
+                CHECK(::connect(dfd, reinterpret_cast<sockaddr*>(&daddr), sizeof(daddr)) == 0);
+
+                const std::string req = "GET /api/emotion/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                CHECK(::send(dfd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
+
+                // Wait until initial bytes arrive in kernel buffer while attach() is still mid-send (count == 0)
+                int avail = 0;
+                for (int i = 0; i < 100 && avail == 0; ++i) {
+                    ::ioctl(dfd, FIONREAD, &avail);
+                    if (avail == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                CHECK(avail > 0);
+                CHECK(srv.sse_client_count() == 0);
+
+                EmotionState delta_st{};
+                delta_st.enabled = true;
+                delta_st.visible = true;
+                delta_st.emotion = "ATTACH_DELTA_OK";
+                delta_st.confidence = 0.97f;
+                srv.publish_emotion(delta_st);
+
+                // Drain quickly (with enlarged SO_RCVBUF + TCP_QUICKACK) and zero further publishes:
+                // must receive both initial huge payload AND ATTACH_DELTA_OK from attach()'s delta branch.
+                int big_rcv = 2 * 1024 * 1024;
+                ::setsockopt(dfd, SOL_SOCKET, SO_RCVBUF, &big_rcv, sizeof(big_rcv));
+                timeval tv{0, 200000};
+                ::setsockopt(dfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                std::string window;
+                std::vector<char> buf(65536);
+                bool saw_init = false;
+                bool found_delta = false;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+                while (std::chrono::steady_clock::now() < deadline && !found_delta) {
+                    int qa = 1;
+                    ::setsockopt(dfd, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa));
+                    const ssize_t n = ::recv(dfd, buf.data(), buf.size(), 0);
+                    if (n > 0) {
+                        window.append(buf.data(), static_cast<size_t>(n));
+                        if (!saw_init && window.find("AAAAAAAAAAAAAAAA") != std::string::npos) {
+                            saw_init = true;
+                        }
+                        if (window.find("\"emotion\":\"ATTACH_DELTA_OK\"") != std::string::npos) {
+                            found_delta = true;
+                        }
+                        if (window.size() > 128) {
+                            window.erase(0, window.size() - 128);
+                        }
+                    } else if (n == 0) {
+                        break;
+                    }
+                }
+                CHECK(saw_init);
+                CHECK(found_delta);
+                ::close(dfd);
+                for (int i = 0; i < 40 && srv.sse_client_count() > 0; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                CHECK(srv.sse_client_count() == 0);
+            }
+
+            // Already-disconnected incoming peer must NOT evict healthy oldest client at 32-client cap
+            {
+                std::vector<int> healthy;
+                healthy.reserve(32);
+                for (int i = 0; i < 32; ++i) {
+                    int fd = open_sse("/api/framing/events");
+                    CHECK(recv_until_double_lf(fd).find("text/event-stream") != std::string::npos);
+                    healthy.push_back(fd);
+                }
+                for (int i = 0; i < 40 && srv.sse_client_count() < 32; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                CHECK(srv.sse_client_count() == 32);
+
+                // 33rd incoming peer sends request then immediately closes write half (FIN) before attach completes
+                int dead_in = connect_local(port);
+                CHECK(dead_in >= 0);
+                const std::string req = "GET /api/framing/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                CHECK(::send(dead_in, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
+                CHECK(::shutdown(dead_in, SHUT_WR) == 0);
+
+                // Wait until server rejects and closes dead_in (EOF on recv)
+                char drain[1024];
+                while (::recv(dead_in, drain, sizeof(drain), 0) > 0) {
+                }
+                ::close(dead_in);
+
+                CHECK(srv.sse_client_count() == 32);
+                // Oldest healthy client (healthy[0]) must still be alive and receive the next broadcast!
+                FramingState f_check{};
+                f_check.zoom = 1.88f;
+                srv.publish_framing(f_check);
+                CHECK(recv_until_double_lf(healthy[0]).find("\"zoom\":1.8800") != std::string::npos);
+                CHECK(recv_until_double_lf(healthy[31]).find("\"zoom\":1.8800") != std::string::npos);
+
+                for (int fd : healthy) ::close(fd);
+            }
+
+            srv.stop();
+        }
+
+        // (d) HTTP accept-queue saturation (>36 simultaneous idle sockets) -> clean FD closure & /health recovery
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            const int port = start_test_server(srv, scfg, 19610);
+
+            constexpr int kTotalIdle = 44; // exceeds 4 workers + 32 queue = 36
+            std::vector<int> idle_fds;
+            idle_fds.reserve(kTotalIdle);
+            for (int i = 0; i < kTotalIdle; ++i) {
+                int fd = connect_local(port, 1);
+                if (fd >= 0) {
+                    idle_fds.push_back(fd);
+                }
+            }
+            CHECK(idle_fds.size() >= 40);
+
+            // Wait briefly for accept_loop to accept and close overflow sockets beyond 36
+            int closed_overflow = 0;
+            const auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (std::chrono::steady_clock::now() < poll_deadline && closed_overflow == 0) {
+                for (int fd : idle_fds) {
+                    pollfd pfd{fd, POLLIN | POLLHUP | POLLERR, 0};
+                    if (::poll(&pfd, 1, 0) > 0) {
+                        char b = 0;
+                        const ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                        if (n == 0 || (pfd.revents & (POLLHUP | POLLERR))) {
+                            ++closed_overflow;
+                        }
+                    }
+                }
+                if (closed_overflow == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            CHECK(closed_overflow >= 1);
+
+            // Close all idle sockets -> workers drain immediately and /health recovers right away
+            for (int fd : idle_fds) ::close(fd);
+            idle_fds.clear();
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string health = http_request(port, "GET", "/health");
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            CHECK(health.find("200 OK") != std::string::npos);
+            CHECK(ms < 500);
+            srv.stop();
+        }
+
+        // (e) Live OPTIONS *, /emoji traversal & query stripping, /api/reactions/trigger query edge cases,
+        //     and (f) positive same-origin/same-site/none checks on state endpoints
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 19660);
+
+            // Live OPTIONS *
+            const std::string opt_star = raw_http_request(
+                port, "OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:8787\r\nConnection: close\r\n\r\n");
+            CHECK(opt_star.find("204 No Content") != std::string::npos);
+            CHECK(opt_star.find("Allow: GET, POST, OPTIONS\r\n") != std::string::npos);
+            CHECK(opt_star.find("Access-Control-Allow-Origin: http://127.0.0.1:8787\r\n") != std::string::npos);
+
+            // /emoji/../../../etc/passwd.svg path traversal stays strictly in-memory (fallback empty SVG, zero FS access)
+            const std::string trav = http_request(port, "GET", "/emoji/../../../etc/passwd.svg");
+            CHECK(trav.find("200 OK") != std::string::npos);
+            CHECK(trav.find("Content-Type: image/svg+xml") != std::string::npos);
+            CHECK(trav.find("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n") !=
+                  std::string::npos);
+            CHECK(trav.find("root:") == std::string::npos);
+            CHECK(trav.find("/bin/") == std::string::npos);
+            const size_t trav_sep = trav.find("\r\n\r\n");
+            CHECK(trav_sep != std::string::npos);
+            CHECK(trav.substr(trav_sep + 4) ==
+                  R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"></svg>)");
+
+            // /emoji/Happiness.svg?v=1 strips query string cleanly and returns exact Happiness SVG
+            const std::string hap_plain = http_request(port, "GET", "/emoji/Happiness.svg");
+            const std::string hap_query = http_request(port, "GET", "/emoji/Happiness.svg?v=1");
+            const size_t p_sep = hap_plain.find("\r\n\r\n");
+            const size_t q_sep = hap_query.find("\r\n\r\n");
+            CHECK(hap_query.find("200 OK") != std::string::npos);
+            CHECK(p_sep != std::string::npos && q_sep != std::string::npos);
+            CHECK(hap_query.substr(q_sep + 4) == hap_plain.substr(p_sep + 4));
+            CHECK(hap_query.find("hap-bg") != std::string::npos);
+
+            // /api/reactions/trigger missing, empty, duplicate, and mixed-case name params
+            CHECK(http_request(port, "POST", "/api/reactions/trigger")
+                      .find("400 Bad Request") != std::string::npos);
+            CHECK(srv.take_manual_reaction_request() == ReactionKind::None);
+
+            CHECK(http_request(port, "POST", "/api/reactions/trigger?name=")
+                      .find("400 Bad Request") != std::string::npos);
+            CHECK(srv.take_manual_reaction_request() == ReactionKind::None);
+
+            CHECK(http_request(port, "POST", "/api/reactions/trigger?name=&name=hearts")
+                      .find("400 Bad Request") != std::string::npos);
+            CHECK(srv.take_manual_reaction_request() == ReactionKind::None);
+
+            const std::string dup_ok = http_request(port, "POST", "/api/reactions/trigger?name=lasers&name=hearts");
+            CHECK(dup_ok.find("200 OK") != std::string::npos);
+            CHECK(dup_ok.find("\"reaction\":\"lasers\"") != std::string::npos);
+            CHECK(srv.take_manual_reaction_request() == ReactionKind::Lasers);
+
+            const std::string mixed_ok = http_request(port, "POST", "/api/reactions/trigger?name=FiReWoRkS");
+            CHECK(mixed_ok.find("200 OK") != std::string::npos);
+            CHECK(mixed_ok.find("\"reaction\":\"fireworks\"") != std::string::npos);
+            CHECK(srv.take_manual_reaction_request() == ReactionKind::Fireworks);
+
+            // Positive same-origin/same-site/none enforcement on all 4 state endpoints (with CORP)
+            for (const char* sp : {"/api/framing/state", "/api/reactions/state",
+                                   "/api/emotion/state", "/api/state"}) {
+                for (const char* ok_hdr : {"Origin: http://localhost:8787\r\nSec-Fetch-Site: same-origin\r\n",
+                                           "Sec-Fetch-Site: same-site\r\n",
+                                           "Sec-Fetch-Site: none\r\n"}) {
+                    const std::string r = http_request(port, "GET", sp, ok_hdr);
+                    CHECK(r.find("200 OK") != std::string::npos);
+                    CHECK(r.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+                }
+            }
+
+            srv.stop();
+        }
     }
 
     std::cout << "All ObsServer concurrency, HTTP/SSE/CORS, and SVG security tests passed!\n";

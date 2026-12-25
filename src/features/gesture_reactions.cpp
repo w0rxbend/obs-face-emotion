@@ -31,8 +31,8 @@ float joint_straightness(const HandPoint& a, const HandPoint& b, const HandPoint
     const float v2y = c.y - b.y;
     const float l1 = std::hypot(v1x, v1y);
     const float l2 = std::hypot(v2x, v2y);
-    if (l1 < 1e-4f || l2 < 1e-4f) return 0.0f;
-    return (v1x * v2x + v1y * v2y) / (l1 * l2);
+    if (!std::isfinite(l1) || !std::isfinite(l2) || l1 < 1e-4f || l2 < 1e-4f) return 0.0f;
+    return (v1x / l1) * (v2x / l2) + (v1y / l1) * (v2y / l2);
 }
 
 struct FingerState {
@@ -176,7 +176,8 @@ HandPose classify_hand_pose(const HandLandmarks& h) {
     const FingerState pnk = evaluate_finger(h, 17, 18, 20);
 
     // 1. Peace / Victory: index + middle extended and separated, ring + pinky curled, upright
-    if (idx.extended && mid.extended && rng.curled && pnk.curled) {
+    if (idx.extended && mid.extended && rng.curled && pnk.curled &&
+        !rng.extended && !pnk.extended) {
         const float tip_sep = dist2d(h.points[8], h.points[12]);
         const bool upright = (h.points[8].y < h.points[5].y) && (h.points[12].y < h.points[9].y);
         if (upright && tip_sep > palm * 0.18f) {
@@ -185,7 +186,8 @@ HandPose classify_hand_pose(const HandLandmarks& h) {
     }
 
     // 2. Rock-On / Horns: index + pinky extended, middle + ring curled, upright
-    if (idx.extended && pnk.extended && mid.curled && rng.curled) {
+    if (idx.extended && pnk.extended && mid.curled && rng.curled &&
+        !mid.extended && !rng.extended) {
         const bool upright = (h.points[8].y < h.points[5].y) && (h.points[20].y < h.points[17].y);
         if (upright) {
             return HandPose::RockOn;
@@ -231,7 +233,7 @@ bool is_two_hand_heart(const HandLandmarks& a, const HandLandmarks& b) {
 
     const float palm_a = std::max(1.0f, dist2d(a.points[0], a.points[9]));
     const float palm_b = std::max(1.0f, dist2d(b.points[0], b.points[9]));
-    const float avg_palm = 0.5f * (palm_a + palm_b);
+    const float avg_palm = 0.5f * palm_a + 0.5f * palm_b;
     if (!std::isfinite(avg_palm)) {
         return false;
     }
@@ -250,9 +252,10 @@ bool is_two_hand_heart(const HandLandmarks& a, const HandLandmarks& b) {
     }
 
     // Index tips above thumb tips
-    const float idx_mid_y = 0.5f * (a.points[8].y + b.points[8].y);
-    const float thumb_mid_y = 0.5f * (a.points[4].y + b.points[4].y);
-    if (!((thumb_mid_y - idx_mid_y) >= avg_palm * 0.10f)) {
+    const float idx_mid_y = 0.5f * a.points[8].y + 0.5f * b.points[8].y;
+    const float thumb_mid_y = 0.5f * a.points[4].y + 0.5f * b.points[4].y;
+    const float vertical_gap = thumb_mid_y - idx_mid_y;
+    if (!std::isfinite(vertical_gap) || !(vertical_gap >= avg_palm * 0.10f)) {
         return false;
     }
 
@@ -430,6 +433,7 @@ ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms)
         state_.emoji = reaction_emoji_str(ReactionKind::None);
         return state_;
     }
+    const bool had_prev = (state_.trigger_id > 0);
     state_.active = true;
     state_.reaction = kind;
     state_.reaction_id = reaction_id_str(kind);
@@ -437,7 +441,8 @@ ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms)
     state_.emoji = reaction_emoji_str(kind);
     ++state_.trigger_id;
     active_until_ms_ = saturating_add_i64(now_ms, cfg_.duration_ms);
-    cooldown_until_ms_ = saturating_add_i64(now_ms, cfg_.cooldown_ms / 2);
+    const int64_t next_cd = saturating_add_i64(now_ms, cfg_.cooldown_ms / 2);
+    cooldown_until_ms_ = had_prev ? std::max(cooldown_until_ms_, next_cd) : next_cd;
     return state_;
 }
 

@@ -315,6 +315,10 @@ code, pre {
   padding: 56px 0;
 }
 
+.section[id] {
+  scroll-margin-top: 76px;
+}
+
 .section-header {
   display: flex;
   flex-direction: column;
@@ -470,7 +474,7 @@ code, pre {
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 20px;
+  padding: 56px 20px 20px;
   pointer-events: none;
   transition: opacity 260ms ease;
 }
@@ -1052,6 +1056,11 @@ code, pre {
   accent-color: var(--cyan);
 }
 
+.opt-check.is-disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 .opt-select {
   padding: 7px 10px;
   border-radius: 9px;
@@ -1060,6 +1069,10 @@ code, pre {
   border: 1px solid var(--border);
   font-size: 0.8rem;
   font-family: var(--font-mono);
+}
+
+.opt-select:disabled {
+  cursor: not-allowed;
 }
 
 .builder-output {
@@ -1284,6 +1297,14 @@ code, pre {
 
   .hero {
     padding: 46px 0 32px;
+  }
+
+  .vfx-stage-wrap {
+    min-height: 260px;
+  }
+
+  .stage-prompt {
+    padding: 64px 16px 20px;
   }
 
   .cards-grid-4,

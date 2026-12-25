@@ -265,15 +265,6 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
     if (!parse_frame_size(frame_size, cfg.req_frame_width, cfg.req_frame_height, err)) {
         return false;
     }
-    if (cfg.req_frame_width > 0 && cfg.req_frame_height > 0 && cfg.framing.target_aspect <= 0.0f) {
-        const float derived_aspect =
-            static_cast<float>(cfg.req_frame_width) / static_cast<float>(cfg.req_frame_height);
-        if (!std::isfinite(derived_aspect) || derived_aspect < 0.2f || derived_aspect > 5.0f) {
-            err = "Derived aspect ratio from --frame-size is out of supported range [0.2, 5.0]: " + frame_size;
-            return false;
-        }
-        cfg.framing.target_aspect = derived_aspect;
-    }
 
     return validate_app_config(cfg, err);
 }
@@ -301,9 +292,15 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
             return false;
         }
         struct stat st{};
-        if (::lstat(cfg.out_svg.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            err = "Invalid --out-svg path (target is an existing directory): '" + cfg.out_svg + "'";
-            return false;
+        if (::lstat(cfg.out_svg.c_str(), &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                err = "Invalid --out-svg path (target is an existing directory): '" + cfg.out_svg + "'";
+                return false;
+            }
+            if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+                err = "Invalid --out-svg path (target must be a regular file or symlink): '" + cfg.out_svg + "'";
+                return false;
+            }
         }
     }
 
@@ -367,8 +364,8 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
         err = "Invalid --calibrate-ms (expected 0..60000)";
         return false;
     }
-    if (!std::isfinite(cfg.neutral_bias) || cfg.neutral_bias < 0.0f) {
-        err = "Invalid --neutral-bias (must be >= 0)";
+    if (!(cfg.neutral_bias >= 0.0f && cfg.neutral_bias <= 6.0f)) {
+        err = "Invalid --neutral-bias (expected 0..6)";
         return false;
     }
     if (!std::isfinite(cfg.framing.target_aspect) ||
@@ -390,6 +387,7 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
                 err = "Derived aspect ratio from --frame-size is out of supported range [0.2, 5.0]";
                 return false;
             }
+            cfg.framing.target_aspect = derived_aspect;
         }
     }
     if (!(cfg.framing.face_fill >= 0.12f && cfg.framing.face_fill <= 0.85f)) {
@@ -412,8 +410,8 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
         err = "Invalid zoom range (--frame-min-zoom must be <= --frame-max-zoom)";
         return false;
     }
-    if (!std::isfinite(cfg.framing.smooth_tau_sec) || cfg.framing.smooth_tau_sec < 0.0f) {
-        err = "Invalid --frame-smooth (must be >= 0)";
+    if (!(cfg.framing.smooth_tau_sec >= 0.0f && cfg.framing.smooth_tau_sec <= 3.0f)) {
+        err = "Invalid --frame-smooth (expected 0..3)";
         return false;
     }
     if (!(cfg.framing.deadzone >= 0.0f && cfg.framing.deadzone <= 0.35f)) {

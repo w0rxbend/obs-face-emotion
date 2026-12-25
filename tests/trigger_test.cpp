@@ -654,6 +654,246 @@ int main() {
         CHECK(!st_nf.visible);
     }
 
+    // 14. update_no_face valence/arousal clearing, clear_active(), and clamped config getters
+    {
+        TriggerConfig cfg_va;
+        cfg_va.threshold = 0.65f;
+        cfg_va.hysteresis = 0.10f;
+        cfg_va.smooth_alpha = 0.50f;
+        cfg_va.hold_ms = 500;
+        EmotionTrigger trig_va(cfg_va);
+
+        // Verify clamped config getters on EmotionTrigger and NeutralCalibrator
+        {
+            TriggerConfig extreme_tc;
+            extreme_tc.threshold = 0.0f;
+            extreme_tc.hysteresis = 5.0f;
+            extreme_tc.smooth_alpha = 2.0f;
+            extreme_tc.hold_ms = -10;
+            EmotionTrigger clamped_t(extreme_tc);
+            CHECK(std::abs(clamped_t.config().threshold - 0.01f) < 1e-6f);
+            CHECK(clamped_t.config().hysteresis <= clamped_t.config().threshold * 0.9f + 1e-6f);
+            CHECK(std::abs(clamped_t.config().smooth_alpha - 0.95f) < 1e-6f);
+            CHECK(clamped_t.config().hold_ms == 0);
+
+            NeutralCalibrator clamped_cal(50, 12.0f);
+            CHECK(clamped_cal.duration_ms() == 200);
+            CHECK(std::abs(clamped_cal.neutral_bias() - 6.0f) < 1e-6f);
+        }
+
+        // Trigger happy with non-zero valence/arousal
+        auto s_on = trig_va.update(happy, box, 1000);
+        CHECK(s_on.visible && std::abs(s_on.valence - 0.75f) < 1e-5f && std::abs(s_on.arousal - 0.40f) < 1e-5f);
+
+        // During hold window, update_no_face keeps emotion + valence/arousal visible
+        auto s_hold = trig_va.update_no_face(1200);
+        CHECK(s_hold.visible && std::abs(s_hold.valence - 0.75f) < 1e-5f && std::abs(s_hold.arousal - 0.40f) < 1e-5f);
+
+        // After hold expires, update_no_face clears valence and arousal to 0.0f
+        auto s_exp = trig_va.update_no_face(1600);
+        CHECK(!s_exp.visible);
+        CHECK(s_exp.valence == 0.0f && s_exp.arousal == 0.0f);
+        CHECK(s_exp.confidence == 0.0f && s_exp.emotion_index == 5);
+
+        // Also clears valence/arousal when !visible before update_no_face
+        EmotionPrediction mild_va{};
+        mild_va.probs[4] = 0.25f;
+        mild_va.has_va = true;
+        mild_va.valence = -0.60f;
+        mild_va.arousal = 0.85f;
+        auto s_sub = trig_va.update(mild_va, box, 1700);
+        CHECK(!s_sub.visible && std::abs(s_sub.valence - (-0.60f)) < 1e-5f);
+        auto s_sub_nf = trig_va.update_no_face(1733);
+        CHECK(!s_sub_nf.visible && s_sub_nf.valence == 0.0f && s_sub_nf.arousal == 0.0f);
+
+        // clear_active() resets active emotion, hold, EMA, VA, and boxes while preserving monotonic seq
+        auto s_act = trig_va.update(happy, box, 2000);
+        CHECK(s_act.visible && s_act.face_box.valid && s_act.valence > 0.5f);
+        const uint64_t seq_before = s_act.seq;
+        trig_va.clear_active();
+        const auto& st_cleared = trig_va.state();
+        CHECK(!st_cleared.visible);
+        CHECK(st_cleared.emotion_index == 5 && st_cleared.emotion == "Neutral" && st_cleared.emoji == "😐");
+        CHECK(st_cleared.confidence == 0.0f && st_cleared.valence == 0.0f && st_cleared.arousal == 0.0f);
+        CHECK(!st_cleared.face_box.valid && !st_cleared.framed_box.valid);
+        CHECK(st_cleared.seq == seq_before);
+
+        // Next update_no_face at t=2100 (within old hold 2500) must NOT remain visible
+        auto s_after_clear_nf = trig_va.update_no_face(2100);
+        CHECK(!s_after_clear_nf.visible && s_after_clear_nf.seq == seq_before + 1);
+
+        // Next update() starts EMA fresh (no stale blending with prior happy=0.80)
+        EmotionPrediction low_p{};
+        low_p.probs[4] = 0.20f;
+        low_p.has_va = true;
+        low_p.valence = 0.10f;
+        low_p.arousal = -0.10f;
+        auto s_fresh = trig_va.update(low_p, box, 2133);
+        CHECK(!s_fresh.visible && std::abs(s_fresh.confidence - 0.20f) < 1e-5f);
+        CHECK(std::abs(s_fresh.valence - 0.10f) < 1e-5f && std::abs(s_fresh.arousal - (-0.10f)) < 1e-5f);
+        CHECK(s_fresh.seq == seq_before + 2);
+    }
+
+    // 15. B07 coverage expansion: TriggerConfig clamps, Neutral enabled (--include-neutral),
+    //     hold_ms==0 / hysteresis==0 exact boundaries, and compute_emotion_roi 1x1 / inverted / +/-3e38f
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // (a) TriggerConfig constructor clamps (low, high, proportional hysteresis cap, NaN/Inf defaults)
+        {
+            TriggerConfig lo;
+            lo.threshold = -1.0f;
+            lo.hysteresis = -0.5f;
+            lo.smooth_alpha = -0.2f;
+            lo.hold_ms = -500;
+            EmotionTrigger t_lo(lo);
+            CHECK(std::abs(t_lo.config().threshold - 0.01f) < 1e-6f);
+            CHECK(t_lo.config().hysteresis == 0.0f);
+            CHECK(t_lo.config().smooth_alpha == 0.0f);
+            CHECK(t_lo.config().hold_ms == 0);
+
+            TriggerConfig hi;
+            hi.threshold = 5.0f;
+            hi.hysteresis = 5.0f;
+            hi.smooth_alpha = 5.0f;
+            hi.hold_ms = 9999999;
+            EmotionTrigger t_hi(hi);
+            CHECK(std::abs(t_hi.config().threshold - 0.99f) < 1e-6f);
+            CHECK(std::abs(t_hi.config().hysteresis - (0.99f * 0.9f)) < 1e-5f);
+            CHECK(std::abs(t_hi.config().smooth_alpha - 0.95f) < 1e-6f);
+            CHECK(t_hi.config().hold_ms == 600000);
+
+            TriggerConfig bad;
+            bad.threshold = kNaN;
+            bad.hysteresis = kNaN;
+            bad.smooth_alpha = kInf;
+            EmotionTrigger t_bad(bad);
+            CHECK(std::abs(t_bad.config().threshold - 0.65f) < 1e-6f);
+            CHECK(std::abs(t_bad.config().hysteresis - 0.10f) < 1e-6f);
+            CHECK(std::abs(t_bad.config().smooth_alpha - 0.45f) < 1e-6f);
+        }
+
+        // (b) Neutral enabled (--include-neutral) triggers, holds, and releases cleanly
+        {
+            TriggerConfig neu_cfg;
+            neu_cfg.enabled[5] = true;
+            neu_cfg.threshold = 0.70f;
+            neu_cfg.hysteresis = 0.10f;
+            neu_cfg.smooth_alpha = 0.0f;
+            neu_cfg.hold_ms = 600;
+            EmotionTrigger t_neu(neu_cfg);
+
+            EmotionPrediction p_neu{};
+            p_neu.probs[5] = 0.85f;
+            auto sn1 = t_neu.update(p_neu, box, 1000);
+            CHECK(sn1.visible && sn1.emotion_index == 5 && sn1.emotion == "Neutral" && sn1.emoji == "😐");
+            CHECK(std::abs(sn1.confidence - 0.85f) < 1e-5f);
+
+            // Hysteresis keeps Neutral visible at 0.65 (>= 0.60)
+            EmotionPrediction p_neu_mid{};
+            p_neu_mid.probs[5] = 0.65f;
+            auto sn2 = t_neu.update(p_neu_mid, box, 1200);
+            CHECK(sn2.visible && sn2.emotion_index == 5 && std::abs(sn2.confidence - 0.65f) < 1e-5f);
+
+            // Below hysteresis and after hold expires -> hides
+            EmotionPrediction p_low{};
+            p_low.probs[5] = 0.20f;
+            auto sn3 = t_neu.update(p_low, box, 2200);
+            CHECK(!sn3.visible);
+        }
+
+        // (c) hold_ms == 0 and hysteresis == 0 exact boundaries
+        {
+            TriggerConfig zcfg;
+            zcfg.threshold = 0.70f;
+            zcfg.hysteresis = 0.0f;
+            zcfg.smooth_alpha = 0.0f;
+            zcfg.hold_ms = 0;
+            EmotionTrigger tz(zcfg);
+
+            EmotionPrediction p_just_below{};
+            p_just_below.probs[4] = 0.6999f;
+            CHECK(!tz.update(p_just_below, box, 1000).visible);
+
+            EmotionPrediction p_exact{};
+            p_exact.probs[4] = 0.70f;
+            auto z_on = tz.update(p_exact, box, 1010);
+            CHECK(z_on.visible && z_on.emotion == "Happiness");
+
+            // Drop barely below threshold at t=1011 with hold_ms==0 & hysteresis==0 -> hides immediately
+            auto z_off = tz.update(p_just_below, box, 1011);
+            CHECK(!z_off.visible);
+
+            // Re-trigger at t=1020 and call update_no_face at exact same timestamp (1020 >= 1020+0) -> hides immediately
+            CHECK(tz.update(p_exact, box, 1020).visible);
+            CHECK(!tz.update_no_face(1020).visible);
+
+            // hold_ms == 500, hysteresis == 0: held at t+499, hidden at exact t+500
+            TriggerConfig h500_cfg = zcfg;
+            h500_cfg.hold_ms = 500;
+            EmotionTrigger th500(h500_cfg);
+            CHECK(th500.update(p_exact, box, 2000).visible);
+            CHECK(th500.update(p_just_below, box, 2499).visible);
+            CHECK(!th500.update(p_just_below, box, 2500).visible);
+
+            // hold_ms == 0, hysteresis == 0.10 (release_thres == 0.60 exact)
+            TriggerConfig h0_hyst = zcfg;
+            h0_hyst.hysteresis = 0.10f;
+            EmotionTrigger th0(h0_hyst);
+            CHECK(th0.update(p_exact, box, 3000).visible);
+            EmotionPrediction p_rel_exact{};
+            p_rel_exact.probs[4] = 0.60f;
+            CHECK(th0.update(p_rel_exact, box, 3010).visible);
+            EmotionPrediction p_rel_below{};
+            p_rel_below.probs[4] = 0.599f;
+            CHECK(!th0.update(p_rel_below, box, 3020).visible);
+        }
+
+        // (d) compute_emotion_roi: 1x1 frame, inverted boxes, and +/-3e38f extreme coordinates
+        {
+            int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+
+            // 1x1 frame always produces [0, 1) x [0, 1) for both SCRFD and non-SCRFD
+            for (bool is_scrfd : {false, true}) {
+                for (const FaceBox& fb : {
+                         FaceBox{0.0f, 0.0f, 1.0f, 1.0f, 0.9f, false, {}},
+                         FaceBox{-50.0f, -50.0f, 50.0f, 50.0f, 0.9f, false, {}},
+                         FaceBox{10.0f, 10.0f, 20.0f, 20.0f, 0.9f, false, {}},
+                     }) {
+                    compute_emotion_roi(fb, is_scrfd, 1, 1, rx1, ry1, rx2, ry2);
+                    CHECK(rx1 == 0 && ry1 == 0 && rx2 == 1 && ry2 == 1);
+                }
+            }
+
+            // Inverted boxes (x1 > x2, y1 > y2) yield valid >=1px ROIs inside frame
+            for (bool is_scrfd : {false, true}) {
+                for (const FaceBox& inv : {
+                         FaceBox{300.0f, 300.0f, 100.0f, 100.0f, 0.9f, false, {}},
+                         FaceBox{640.0f, 480.0f, 0.0f, 0.0f, 0.9f, false, {}},
+                     }) {
+                    compute_emotion_roi(inv, is_scrfd, 640, 480, rx1, ry1, rx2, ry2);
+                    CHECK(rx1 >= 0 && rx1 < rx2 && rx2 <= 640);
+                    CHECK(ry1 >= 0 && ry1 < ry2 && ry2 <= 480);
+                }
+            }
+
+            // Extreme +/-3e38f finite coordinates stay strictly in-bounds without UB/NaN
+            for (bool is_scrfd : {false, true}) {
+                for (const FaceBox& huge : {
+                         FaceBox{-3e38f, -3e38f, 3e38f, 3e38f, 0.9f, false, {}},
+                         FaceBox{3e38f, 3e38f, 3e38f, 3e38f, 0.9f, false, {}},
+                         FaceBox{-3e38f, -3e38f, -3e38f, -3e38f, 0.9f, false, {}},
+                         FaceBox{3e38f, -3e38f, -3e38f, 3e38f, 0.9f, false, {}},
+                     }) {
+                    compute_emotion_roi(huge, is_scrfd, 640, 480, rx1, ry1, rx2, ry2);
+                    CHECK(rx1 >= 0 && rx1 < rx2 && rx2 <= 640);
+                    CHECK(ry1 >= 0 && ry1 < ry2 && ry2 <= 480);
+                }
+            }
+        }
+    }
+
     std::cout << "All trigger & calibration tests passed!\n";
     return 0;
 }

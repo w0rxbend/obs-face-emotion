@@ -10,6 +10,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -559,6 +560,32 @@ int main() {
             const float kNaN = std::numeric_limits<float>::quiet_NaN();
             const float kInf = std::numeric_limits<float>::infinity();
 
+            // --neutral-bias (0..6) and --frame-smooth (0..3) upper bounds (including extreme values)
+            AppConfig ok_bounds{};
+            CHECK(parse_args({"--neutral-bias", "6.0", "--frame-smooth", "3.0"}, ok_bounds, err));
+            CHECK(std::abs(ok_bounds.neutral_bias - 6.0f) < 1e-5f);
+            CHECK(std::abs(ok_bounds.framing.smooth_tau_sec - 3.0f) < 1e-5f);
+
+            expect_fail({"--neutral-bias", "6.01"});
+            expect_fail({"--neutral-bias", "100"});
+            expect_fail({"--neutral-bias", "1e30"});
+            expect_fail({"--frame-smooth", "3.01"});
+            expect_fail({"--frame-smooth", "10"});
+            expect_fail({"--frame-smooth", "1e30"});
+
+            for (float bad_bias : {-0.01f, 6.01f, 1e30f, std::numeric_limits<float>::max(), kNaN, kInf}) {
+                AppConfig direct_bias{};
+                direct_bias.neutral_bias = bad_bias;
+                CHECK(!validate_app_config(direct_bias, err));
+                CHECK(!err.empty());
+            }
+            for (float bad_smooth : {-0.01f, 3.01f, 1e30f, std::numeric_limits<float>::max(), kNaN, kInf}) {
+                AppConfig direct_smooth{};
+                direct_smooth.framing.smooth_tau_sec = bad_smooth;
+                CHECK(!validate_app_config(direct_smooth, err));
+                CHECK(!err.empty());
+            }
+
             for (float bad_ar : {-1.0f, -0.01f, 0.19f, 5.01f, kNaN, kInf, -kInf}) {
                 AppConfig c{};
                 c.framing.target_aspect = bad_ar;
@@ -571,29 +598,35 @@ int main() {
             }
 
             // req_frame_width / req_frame_height: both 0, or both in [64..3840]x[64..2160]
+            // Direct validate_app_config() normalizes framing.target_aspect from req_frame_width/height when 0.
             struct SizeCase {
                 int w;
                 int h;
                 float ar;
                 bool ok;
+                float expected_ar;
             };
             const SizeCase size_cases[] = {
-                {0, 0, 0.0f, true},
-                {720, 720, 0.0f, true},
-                {1280, 720, 0.0f, true},
-                {3840, 2160, 0.0f, true},
-                {64, 64, 0.0f, true},
-                {1280, 0, 0.0f, false},
-                {0, 720, 0.0f, false},
-                {-64, 720, 0.0f, false},
-                {63, 720, 0.0f, false},
-                {3841, 720, 0.0f, false},
-                {1280, 63, 0.0f, false},
-                {1280, 2161, 0.0f, false},
-                {3840, 64, 0.0f, false},  // derived aspect 60.0 > 5.0
-                {64, 1000, 0.0f, false},  // derived aspect 0.064 < 0.2
-                {3840, 64, 1.0f, true},   // explicit target_aspect overrides derived aspect
-                {64, 1000, 0.5f, true},   // explicit target_aspect overrides derived aspect
+                {0, 0, 0.0f, true, 0.0f},
+                {720, 720, 0.0f, true, 1.0f},
+                {720, 1280, 0.0f, true, 9.0f / 16.0f},
+                {1280, 720, 0.0f, true, 1280.0f / 720.0f},
+                {320, 1600, 0.0f, true, 0.2f},
+                {1600, 320, 0.0f, true, 5.0f},
+                {3840, 2160, 0.0f, true, 3840.0f / 2160.0f},
+                {64, 64, 0.0f, true, 1.0f},
+                {1280, 0, 0.0f, false, 0.0f},
+                {0, 720, 0.0f, false, 0.0f},
+                {-64, 720, 0.0f, false, 0.0f},
+                {63, 720, 0.0f, false, 0.0f},
+                {3841, 720, 0.0f, false, 0.0f},
+                {1280, 63, 0.0f, false, 0.0f},
+                {1280, 2161, 0.0f, false, 0.0f},
+                {3840, 64, 0.0f, false, 0.0f},  // derived aspect 60.0 > 5.0
+                {64, 1000, 0.0f, false, 0.0f},  // derived aspect 0.064 < 0.2
+                {3840, 64, 1.0f, true, 1.0f},   // explicit target_aspect overrides derived aspect
+                {64, 1000, 0.5f, true, 0.5f},   // explicit target_aspect overrides derived aspect
+                {720, 720, 16.0f / 9.0f, true, 16.0f / 9.0f},
             };
             for (const auto& sc : size_cases) {
                 AppConfig c{};
@@ -601,12 +634,22 @@ int main() {
                 c.req_frame_height = sc.h;
                 c.framing.target_aspect = sc.ar;
                 CHECK(validate_app_config(c, err) == sc.ok);
+                if (sc.ok) {
+                    CHECK(std::abs(c.framing.target_aspect - sc.expected_ar) < 1e-4f);
+                }
             }
         }
 
-        // Existing directory (without trailing slash) rejected for --out-svg; regular file accepted
+        // Existing directory, character device (/dev/null), and FIFO rejected for --out-svg;
+        // regular file, symlink, and non-existent path accepted
         {
             expect_fail({"--out-svg", "/tmp"});
+            expect_fail({"--out-svg", "/dev/null"});
+            {
+                AppConfig c_devnull{};
+                c_devnull.out_svg = "/dev/null";
+                CHECK(!validate_app_config(c_devnull, err));
+            }
 
             const std::filesystem::path tmp_dir =
                 std::filesystem::temp_directory_path() /
@@ -624,6 +667,20 @@ int main() {
             c_dir_direct.out_svg = dir_str;
             CHECK(!validate_app_config(c_dir_direct, err));
 
+            // Named pipe (FIFO) rejected without modifying or unlinking the FIFO
+            const std::filesystem::path fifo_path = tmp_dir / "out.fifo";
+            CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+            const std::string fifo_str = fifo_path.string();
+            AppConfig c_fifo_cli{};
+            CHECK(!parse_args({"--out-svg", fifo_str.c_str()}, c_fifo_cli, err));
+            CHECK(!err.empty());
+            AppConfig c_fifo_direct{};
+            c_fifo_direct.out_svg = fifo_str;
+            CHECK(!validate_app_config(c_fifo_direct, err));
+            CHECK(!err.empty());
+            struct stat fifo_st{};
+            CHECK(::lstat(fifo_path.c_str(), &fifo_st) == 0 && S_ISFIFO(fifo_st.st_mode));
+
             // Regular file inside the directory is accepted
             const std::filesystem::path reg_file = tmp_dir / "out.svg";
             {
@@ -634,6 +691,17 @@ int main() {
             AppConfig c_file_cli{};
             CHECK(parse_args({"--out-svg", file_str.c_str()}, c_file_cli, err));
             CHECK(c_file_cli.out_svg == file_str);
+
+            // Symlink (to regular file and dangling) accepted
+            const std::filesystem::path sym_valid = tmp_dir / "link_valid.svg";
+            const std::filesystem::path sym_dangling = tmp_dir / "link_dangling.svg";
+            std::filesystem::create_symlink(reg_file, sym_valid, ec);
+            CHECK(!ec);
+            std::filesystem::create_symlink(tmp_dir / "missing_target.svg", sym_dangling, ec);
+            CHECK(!ec);
+            AppConfig c_sym1{}, c_sym2{};
+            CHECK(parse_args({"--out-svg", sym_valid.c_str()}, c_sym1, err));
+            CHECK(parse_args({"--out-svg", sym_dangling.c_str()}, c_sym2, err));
 
             std::filesystem::remove_all(tmp_dir, ec);
         }

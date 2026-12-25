@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -133,6 +134,20 @@ public:
     }
 
 private:
+    bool is_identity_full_frame(int sw, int sh, const CropRect& crop) const {
+        if (sw != out_w_ || sh != out_h_) {
+            return false;
+        }
+        if (!std::isfinite(crop.x) || !std::isfinite(crop.y) ||
+            !std::isfinite(crop.w) || !std::isfinite(crop.h)) {
+            return false;
+        }
+        return std::abs(crop.x) < 1e-3f &&
+               std::abs(crop.y) < 1e-3f &&
+               std::abs(crop.w - static_cast<float>(sw)) < 1e-3f &&
+               std::abs(crop.h - static_cast<float>(sh)) < 1e-3f;
+    }
+
     void loop() {
         std::vector<uint8_t> work_rgb;
         while (running_.load(std::memory_order_acquire)) {
@@ -154,11 +169,17 @@ private:
             if (usw > std::numeric_limits<size_t>::max() / 3 / ush) continue;
             if (work_rgb.size() < usw * ush * 3) continue;
 
-            crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
+            const uint8_t* encode_src = nullptr;
+            if (is_identity_full_frame(sw, sh, crop)) {
+                encode_src = work_rgb.data();
+            } else {
+                crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
+                encode_src = framed_rgb_.data();
+            }
             if (!running_.load(std::memory_order_acquire)) break;
             std::vector<uint8_t> jpeg_bytes;
             std::string jerr;
-            if (encoder_.encode_rgb(framed_rgb_.data(), out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
+            if (encoder_.encode_rgb(encode_src, out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
                 if (!running_.load(std::memory_order_acquire)) break;
                 server_->publish_video(std::move(jpeg_bytes));
             } else {
