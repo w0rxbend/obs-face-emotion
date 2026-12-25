@@ -57,6 +57,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            g++-12 \
             cmake \
             ninja-build \
             pkg-config \
@@ -148,7 +149,10 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
+          # GCC 12 ships libtsan2, avoiding GCC 11 libtsan0's glibc 2.35 pthread_mutex_unlock interception bug on Ubuntu 22.04.
           cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSMARTCAM_TSAN=ON \
             -DSMARTCAM_EMBED_MODELS=OFF \
