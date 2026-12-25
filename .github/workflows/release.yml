@@ -106,7 +106,10 @@ jobs:
       - name: Validate packaging script syntax
         run: |
           bash -n scripts/package.sh
-          shellcheck scripts/package.sh
+          shellcheck scripts/package.sh scripts/check_web_js.sh
+
+      - name: Check overlay page JavaScript
+        run: ./scripts/check_web_js.sh
 
       - name: Build, test, and package self-contained artifacts
         env:

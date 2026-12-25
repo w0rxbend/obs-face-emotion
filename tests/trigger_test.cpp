@@ -465,6 +465,14 @@ void test_calibrator_reset_min_samples_and_extreme_logits() {
     CHECK(cal.feed_sample(resting_angry, 3200));
     CHECK(!cal.is_calibrating() && cal.is_calibrated() && cal.sample_count() == 5);
 
+    // A face that turns up late still gets the full duration of samples
+    NeutralCalibrator late(500, 2.5f);
+    late.start(1000);
+    for (int k = 0; k < 10; ++k) {
+        CHECK(!late.feed_sample(resting_angry, 9000 + k * 50));
+    }
+    CHECK(late.feed_sample(resting_angry, 9500));
+
     // Extreme negative asymmetric logits (< -1e30f) produce finite normalized softmax
     EmotionPrediction asym_neg;
     asym_neg.logits.fill(-1e35f);

@@ -1,0 +1,81 @@
+#include "vision/analysis_worker.hpp"
+#include "test_macros.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <stdexcept>
+
+using namespace ofe;
+
+namespace {
+
+template <typename Pred>
+bool wait_for(Pred pred) {
+    // Evaluated once per attempt: some predicates consume the result.
+    for (int i = 0; i < 500; ++i) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    return false;
+}
+
+FrameRGB make_frame(uint8_t v) {
+    return FrameRGB{4, 4, std::vector<uint8_t>(48, v)};
+}
+
+} // namespace
+
+int main() {
+    std::atomic<bool> gate{false};
+    std::atomic<bool> fail{false};
+    std::atomic<int> runs{0};
+    AnalysisWorker w([&](const FrameRGB& frame, const AnalysisRequest& req) {
+        while (!gate) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ++runs;
+        if (fail) throw std::runtime_error("test failure");
+        AnalysisResult r;
+        r.emotion_ms = frame.data[0]; // proves which frame was analyzed
+        if (req.hands) r.hands.emplace();
+        return r;
+    });
+
+    // Busy: not ready, caller never blocks, and a second submit cannot replace the frame in use.
+    CHECK(w.ready(0));
+    FrameRGB frame = make_frame(7);
+    w.submit(frame, {std::nullopt, true}, 0);
+    frame.data.assign(48, 9); // the worker has its own copy
+    CHECK(!w.ready(1000) && !w.take_result());
+    w.submit(frame, {}, 1000);
+    gate = true;
+    CHECK(wait_for([&] { return runs == 1; }));
+    std::optional<AnalysisResult> r;
+    CHECK(wait_for([&] { r = w.take_result(); return r.has_value(); }));
+    CHECK(r->emotion_ms == 7.0 && r->hands && !r->emotion);
+    CHECK(!w.take_result());
+
+    // Rate cap.
+    CHECK(!w.ready(AnalysisWorker::kMinIntervalMs - 1));
+    CHECK(w.ready(AnalysisWorker::kMinIntervalMs));
+
+    // An in-flight result is dropped by discard(), and the worker is usable afterwards.
+    gate = false;
+    w.submit(frame, {}, 100);
+    w.discard();
+    gate = true;
+    CHECK(wait_for([&] { return w.ready(1000); }));
+    CHECK(runs == 2 && !w.take_result());
+
+    // A throwing model loses one frame, not the session.
+    fail = true;
+    w.submit(frame, {}, 1000);
+    CHECK(wait_for([&] { return w.ready(2000); }));
+    CHECK(!w.take_result());
+    fail = false;
+    w.submit(frame, {}, 2000);
+    CHECK(wait_for([&] { return w.take_result().has_value(); }));
+
+    // Destruction while a job is running joins cleanly.
+    w.submit(frame, {}, 3000);
+    std::cout << "All analysis worker tests passed!\n";
+    return 0;
+}

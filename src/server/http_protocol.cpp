@@ -112,6 +112,23 @@ bool is_valid_wildcard_hostname(std::string_view host) {
     return true;
 }
 
+// A web page can point its own public domain at a LAN address (DNS rebinding) and then read the
+// webcam feed as same-origin. Names that only resolve locally cannot be used that way.
+bool is_local_network_host(std::string_view host) {
+    if (!is_valid_wildcard_hostname(host)) return false;
+    if (host.front() == '[') return true; // IPv6 literal
+    const size_t dot = host.rfind('.');
+    if (dot == std::string_view::npos) return true; // single-label machine name
+    const std::string_view tld = host.substr(dot + 1);
+    if (tld.find_first_not_of("0123456789") == std::string_view::npos) return true; // IPv4 literal
+    for (std::string_view local : {"lan", "local", "home", "internal", "localdomain", "localhost"}) {
+        if (ascii_iequals(tld, local)) return true;
+    }
+    constexpr std::string_view kHomeArpa = ".home.arpa";
+    return host.size() > kHomeArpa.size() &&
+           ascii_iequals(host.substr(host.size() - kHomeArpa.size()), kHomeArpa);
+}
+
 template <typename Fn>
 void for_each_http_header(std::string_view header_block, Fn&& visitor) {
     const size_t first_nl = header_block.find('\n');
@@ -327,7 +344,7 @@ bool is_allowed_host(std::string_view host_header, std::string_view bind_host, i
     if (!parsed.has_value()) return false;
 
     if (bind_host == "0.0.0.0") {
-        return is_valid_wildcard_hostname(parsed->host);
+        return is_local_network_host(parsed->host);
     }
 
     if (parsed->port.has_value() && *parsed->port != bind_port) {

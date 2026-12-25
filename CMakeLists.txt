@@ -159,6 +159,8 @@ add_library(obs_smartcam_core STATIC
     src/features/auto_framer.cpp
     src/features/emotion_trigger.cpp
     src/features/gesture_reactions.cpp
+    src/overlay/canvas.cpp
+    src/overlay/overlay_renderer.cpp
     src/server/http_protocol.cpp
     src/server/mjpeg_channel.cpp
     src/server/obs_server.cpp
@@ -167,15 +169,17 @@ add_library(obs_smartcam_core STATIC
     src/server/svg_file_writer.cpp
 )
 target_include_directories(obs_smartcam_core PUBLIC src)
+target_include_directories(obs_smartcam_core SYSTEM PRIVATE third_party/nanosvg)
 target_link_libraries(obs_smartcam_core PUBLIC Threads::Threads)
 target_compile_options(obs_smartcam_core PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
 add_library(obs_smartcam_capture STATIC
     src/capture/v4l2_camera.cpp
     src/capture/jpeg_encoder.cpp
+    src/capture/virtual_camera.cpp
 )
 target_include_directories(obs_smartcam_capture PUBLIC src)
-target_link_libraries(obs_smartcam_capture PUBLIC Threads::Threads PRIVATE ${SMARTCAM_TURBOJPEG_TARGET})
+target_link_libraries(obs_smartcam_capture PUBLIC obs_smartcam_core Threads::Threads PRIVATE ${SMARTCAM_TURBOJPEG_TARGET})
 target_compile_options(obs_smartcam_capture PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
 add_library(obs_smartcam_vision STATIC
@@ -188,6 +192,8 @@ target_link_libraries(obs_smartcam_vision PUBLIC ncnn Threads::Threads)
 target_compile_options(obs_smartcam_vision PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
 add_executable(obs-smartcam
+    src/app_runtime.cpp
+    src/live_session.cpp
     src/main.cpp
 )
 smartcam_configure_embedded_models(obs-smartcam)
@@ -290,6 +296,18 @@ smartcam_add_test(trigger_test
 smartcam_add_test(auto_framer_test
     LIBS obs_smartcam_core obs_smartcam_capture
     LABELS core capture tsan_safe
+)
+smartcam_add_test(virtual_camera_test
+    LIBS obs_smartcam_core obs_smartcam_capture
+    LABELS capture tsan_safe
+)
+smartcam_add_test(overlay_test
+    LIBS obs_smartcam_core
+    LABELS core tsan_safe
+)
+smartcam_add_test(analysis_worker_test
+    LIBS obs_smartcam_core
+    LABELS core tsan_safe
 )
 smartcam_add_test(reactions_test
     LIBS obs_smartcam_core

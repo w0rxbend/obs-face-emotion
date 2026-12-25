@@ -27,6 +27,7 @@ On Linux, opening a V4L2 webcam from an AI tool normally locks OBS Studio out of
 |---|---|---|---|
 | **Gimbal Auto-Framing** | `/camera`, `/video` | **SCRFD_10G_KPS** 5-point landmark face tracking + 1-Euro filter + 2nd-order critically-damped gimbal spring + async TurboJPEG MJPEG streaming. Zero mouth-movement zoom pump, circle/rounded/fluid shapes, mirror mode, debug minimap. | `--camera` / `--no-camera`<br>`--auto-frame` / `--no-auto-frame` |
 | **Apple-Style Gesture Reactions** | `/reactions` | **MediaPipe Hands** (BlazePalm + 21-point 3D landmarks for up to 2 hands) driving **8 cinema-HQ 60 FPS Canvas VFX** (hearts, balloons, confetti cannons, chrysanthemum/willow fireworks, storm rain + lightning, volumetric concert lasers, frosted glass thumbs bubbles). | `--reactions` / `--no-reactions` |
+| **Virtual Camera** | V4L2 device | Sends the auto-framed video to a `v4l2loopback` device, so Zoom, Meet, Discord and OBS see it as a normal webcam. Best-effort: if the device is missing or busy, everything else keeps running and it reconnects by itself. | `--virtual-cam` / `--no-virtual-cam` (off by default) |
 | **Animated Emotion Overlays** | `/emotion` *(alias `/`)* | **EmotiEffLib** 8-class facial expression classifier with neutral baseline calibration, hysteresis + hold smoothing, and **custom glossy 3D animated vector SVGs** with ambient aura halos and glassmorphic label pills. | `--emotion` / `--no-emotion` |
 | **Fluid, Flame & Fireball Masks** | `/mask`, `/camera` | Movement-reactive **Fluid Organic**, **Flame**, and **360° Comet Fireball** masks driven at 30 FPS by real-time face velocity + body motion — sloshing liquid ripples, wind-sheared flames, trailing meteor sparks, and 5 color palettes (`fire`, `blue`, `plasma`, `emerald`, `void`). | Always available |
 
@@ -130,6 +131,8 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 
 ---
 
+> **Using many sources?** Browsers allow only 6 open connections per address, shared by all browser sources, and `/camera` alone needs 2. If an extra source stays blank, use `http://localhost:8787/...` instead of `127.0.0.1` for some of them.
+
 ## 🙌 Hand Gesture Reactions
 
 Hold any gesture clearly in frame for **~0.75 s** (configurable via `--reaction-hold-ms`) to fire full-screen transparent 60 FPS animations — with automatic 1-hand→2-hand promotion, flicker tolerance, and 4 s cooldown + release debounce to prevent accidental triggers:
@@ -168,7 +171,7 @@ flowchart LR
     SRV --> P4["/mask\n(Fluid Mask)"]
 ```
 
-- `src/capture/` — single V4L2 camera owner (`v4l2_camera`), reusable TurboJPEG compressor (`jpeg_encoder`), and single-slot latest-frame `AsyncVideoWorker` thread so encoding never stalls capture.
+- `src/capture/` — single V4L2 camera owner (`v4l2_camera`), reusable TurboJPEG compressor (`jpeg_encoder`), and single-slot latest-frame `AsyncVideoWorker` thread so encoding never stalls capture. `AnalysisWorker` (`src/vision/`) likewise runs emotion and hand inference off the capture thread.
 - `src/vision/` — unified `FaceDetector` (`scrfd_10g_kps`, `scrfd_2.5g_kps`, `RetinaFace_mobile320`), `HandDetector` (MediaPipe BlazePalm + upright pure-C++ bilinear affine warp + 21-point landmarks), and optional `EmotionClassifier`.
 - `src/features/` — pure-C++ zero-dependency feature logic (`AutoFramer`, `EmotionTrigger` / `NeutralCalibrator`, `ReactionTrigger`) compiled into `obs_smartcam_core` for fast millisecond unit testing.
 - `src/server/` — `ObsServer` with isolated SSE channels, threaded MJPEG broadcaster (0% encoding overhead when idle), REST control API, and split inline web assets under `src/server/web/`.
@@ -207,6 +210,15 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `--reactions` / `--no-reactions` | on | Enable/disable MediaPipe hand gesture `/reactions` (`--no-reactions` skips loading hand models) |
 | `--emotion` / `--no-emotion` | on | Enable/disable emotion model & `/emotion` overlay (`--no-emotion` skips loading emotion model) |
 
+### Virtual Camera
+| Flag | Default | Description |
+|---|---|---|
+| `--virtual-cam` / `--no-virtual-cam` | off | Also send the auto-framed video to a `v4l2loopback` virtual camera. The web feed stays on; add `--no-camera` to turn it off |
+| `--virtual-cam-reactions` | off | Draw gesture reactions into the virtual camera video (implies `--virtual-cam`) |
+| `--virtual-cam-emotion` | off | Draw the emotion emoji into the virtual camera video (implies `--virtual-cam`) |
+| `--virtual-cam-name <name>` | `Worxbend Camera (<your camera>)` | Name shown in other apps, up to 31 bytes (implies `--virtual-cam`) |
+| `--virtual-cam-device </dev/...>` | auto | Use this existing device as is, with its own name (implies `--virtual-cam`) |
+
 ### Camera & Face Detection
 | Flag | Default | Description |
 |---|---|---|
@@ -237,7 +249,7 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `--reaction-hold-ms <ms>` | `750` | Steady gesture hold duration before firing |
 | `--reaction-cooldown-ms <ms>` | `4000` | Minimum cooldown between triggers |
 | `--hand-conf <0..1>` | `0.42` | BlazePalm palm detection threshold |
-| `--hand-skip <n>` | `1` | Run hand detection every N frames (`2` halves hand GPU cost) |
+| `--hand-skip <n>` | `1` | Run hand detection at most every N frames. Emotion and hands run on their own thread, up to ~15 times per second, so values above `2` are needed to lower GPU cost further |
 
 ### Emotion Overlay (`/emotion`)
 | Flag | Default | Description |
@@ -256,13 +268,45 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 ### Server & Runtime
 | Flag | Default | Description |
 |---|---|---|
-| `--host` / `-p, --port` | `127.0.0.1` / `8787` | HTTP / SSE / MJPEG server bind address |
+| `--host` / `-p, --port` | `127.0.0.1` / `8787` | HTTP / SSE / MJPEG server bind address. **`0.0.0.0` lets anyone on your network watch the webcam, with no login**; open it by IP address, machine name or a local name such as `obs.lan` (public domain names are refused) |
 | `--models-dir <dir>` | auto-detected | Directory containing `.ncnn.param` / `.ncnn.bin` files |
 | `--cpu` / `--threads <n>` | Vulkan GPU / `8` | Force CPU inference (Vulkan auto-falls back if unavailable) |
 | `--max-frames <n>` | `0` (unlimited) | Stop after N frames |
 | `-q, --quiet` | off | Suppress live terminal status line |
 
 </details>
+
+---
+
+## 📹 Virtual Camera
+
+```bash
+# Virtual camera + web feed
+obs-smartcam --device 0 --virtual-cam
+
+# ...with gesture reactions and the emotion emoji drawn into the video
+obs-smartcam --device 0 --virtual-cam-reactions --virtual-cam-emotion
+
+# Virtual camera only (no /camera, /video or /snapshot.jpg)
+obs-smartcam --device 0 --virtual-cam --no-camera
+```
+
+The camera shows up in Zoom, Meet, Discord and OBS as **Worxbend Camera (_your camera_)**; change it with `--virtual-cam-name`. The driver allows 31 bytes, so long camera names are shortened.
+
+**One-time setup.** Install the `v4l2loopback` package for your distro (0.13 or newer), then load it at every boot and let the logged-in user create virtual cameras, so that `obs-smartcam` can add its own next to any you already have:
+
+```bash
+sudo modprobe v4l2loopback
+echo v4l2loopback | sudo tee /etc/modules-load.d/v4l2loopback.conf
+echo 'KERNEL=="v4l2loopback", GROUP="video", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/60-v4l2loopback.rules
+sudo udevadm control --reload && sudo udevadm trigger --name-match=v4l2loopback
+```
+
+- Without that permission, `obs-smartcam` uses any free loopback device, which keeps its existing name.
+- Over SSH or in a service there is no desktop login to grant access to: run `sudo usermod -aG video "$USER"`, then log in again.
+- The camera it creates stays until you reboot or unload the module, so apps remember it. After a reboot, `obs-smartcam` creates it again.
+- Reactions and emotions in the virtual camera are drawn natively: the emoji artwork is the same as in the browser overlays, the effects are close but simpler. The web feed is unchanged. In OBS, use either the browser overlays or a virtual camera with these flags, or you will see both.
+- If the device is missing, busy or fails mid-stream, `obs-smartcam` prints a warning, keeps running and retries every 1–10 seconds.
 
 ---
 
@@ -306,6 +350,7 @@ ctest --test-dir build --output-on-failure
 - **Hand gesture tracking:** [MediaPipe Hands](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (`palm_full`, `hand_full`) via [FeiGeChuanShu/ncnn-Android-mediapipe_hand](https://github.com/FeiGeChuanShu/ncnn-Android-mediapipe_hand)
 - **Emotion recognition:** [EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib) (`enet_b0_8_best_vgaf`, `mbf_va_mtl`)
 - **Inference engine:** [Tencent/ncnn](https://github.com/Tencent/ncnn) (Vulkan GPU + x86 SIMD)
+- **SVG rasterizer:** [nanosvg](https://github.com/memononen/nanosvg) (zlib license)
 - **Graphics & VFX:** Custom inline animated 3D vector SVGs & 60 FPS HTML5 Canvas particle engine
 
-Released under the **[MIT License](LICENSE)**.
+The source code is released under the **[MIT License](LICENSE)**. The pretrained models have their own terms: the default SCRFD face models are for **non-commercial research only**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

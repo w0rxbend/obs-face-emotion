@@ -3,6 +3,7 @@
 #include "features/format_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <sstream>
@@ -812,36 +813,43 @@ void crop_and_resize_rgb(const uint8_t* src_rgb, int src_w, int src_h,
     const size_t src_stride = static_cast<size_t>(src_w) * 3;
     const size_t dst_stride = dst_w_sz * 3;
 
+    // Horizontal pass, cached per source row: when zoomed in, neighbouring output rows share source
+    // rows. Values are at most 255 * 256, so they fit 16 bits without losing precision.
+    thread_local std::array<std::vector<uint16_t>, 2> rows;
+    std::array<int, 2> cached_y{-1, -1};
+    for (auto& row : rows) {
+        row.resize(dst_stride);
+    }
+    const auto scaled_row = [&](int y, int keep_y) -> size_t {
+        for (size_t slot = 0; slot < rows.size(); ++slot) {
+            if (cached_y[slot] == y) return slot;
+        }
+        const size_t slot = (cached_y[0] == keep_y) ? 1 : 0;
+        const uint8_t* src = src_rgb + static_cast<size_t>(y) * src_stride;
+        uint16_t* out = rows[slot].data();
+        for (const BilinearTapX& tap : x_taps) {
+            const int ifx = 256 - tap.fx;
+            for (size_t c = 0; c < 3; ++c) {
+                *out++ = static_cast<uint16_t>(src[tap.o0 + c] * ifx + src[tap.o1 + c] * tap.fx);
+            }
+        }
+        cached_y[slot] = y;
+        return slot;
+    };
+
     for (int oy = 0; oy < dst_h; ++oy) {
         const float sy = std::clamp(cy + (static_cast<float>(oy) + 0.5f) * scale_y - 0.5f, 0.0f, max_sy);
         const int y0 = static_cast<int>(sy);
         const int y1 = std::min(y0 + 1, src_h - 1);
-        const int fy = std::clamp(static_cast<int>((sy - static_cast<float>(y0)) * 256.0f + 0.5f), 0, 256);
-        const int ify = 256 - fy;
+        const uint32_t fy = static_cast<uint32_t>(
+            std::clamp(static_cast<int>((sy - static_cast<float>(y0)) * 256.0f + 0.5f), 0, 256));
+        const uint32_t ify = 256 - fy;
 
-        const uint8_t* row0 = src_rgb + static_cast<size_t>(y0) * src_stride;
-        const uint8_t* row1 = src_rgb + static_cast<size_t>(y1) * src_stride;
+        const uint16_t* top = rows[scaled_row(y0, y1)].data();
+        const uint16_t* bottom = rows[scaled_row(y1, y0)].data();
         uint8_t* dst = dst_rgb + static_cast<size_t>(oy) * dst_stride;
-
-        for (size_t ox = 0; ox < dst_w_sz; ++ox) {
-            const BilinearTapX& tap = x_taps[ox];
-            const int fx = tap.fx;
-            const int ifx = 256 - fx;
-
-            const int w00 = ifx * ify;
-            const int w10 = fx * ify;
-            const int w01 = ifx * fy;
-            const int w11 = fx * fy;
-
-            const uint8_t* p00 = row0 + tap.o0;
-            const uint8_t* p10 = row0 + tap.o1;
-            const uint8_t* p01 = row1 + tap.o0;
-            const uint8_t* p11 = row1 + tap.o1;
-
-            dst[0] = static_cast<uint8_t>((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768) >> 16);
-            dst[1] = static_cast<uint8_t>((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768) >> 16);
-            dst[2] = static_cast<uint8_t>((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768) >> 16);
-            dst += 3;
+        for (size_t i = 0; i < dst_stride; ++i) {
+            dst[i] = static_cast<uint8_t>((top[i] * ify + bottom[i] * fy + 32768u) >> 16);
         }
     }
 }

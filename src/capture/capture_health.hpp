@@ -30,7 +30,8 @@ struct ReopenDecision {
 // Pure failure-classification and reopen-budget state machine for V4L2 capture loops.
 class CaptureHealth {
 public:
-    static constexpr int kMaxReopenAttempts = 15;
+    // Enough 1 s retries to fill kMaxFatalWindowMs, so an unplugged camera gets the whole window.
+    static constexpr int kMaxReopenAttempts = 40;
     static constexpr int64_t kMaxFatalWindowMs = 30000;
     static constexpr int64_t kFastFailThresholdMs = 5;
     static constexpr int64_t kGrabStallSettleMs = 350;

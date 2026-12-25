@@ -657,6 +657,12 @@ int main() {
                                       true, 2, err));
             CHECK(hd.is_loaded());
             (void)hd.detect_rgb(rgb64.data(), 64, 64);
+
+            // Loading falls back to the CPU when GPU landmarks do not repeat (fp16 made them random on
+            // some GPUs), so a usable GPU must still be in use here.
+            const bool on_gpu = hd.backend_label().find("Vulkan") != std::string::npos;
+            CHECK(on_gpu == resolve_ncnn_backend(true, 2).use_vulkan);
+            std::cout << "Hand backend: " << hd.backend_label() << "\n";
         }
     }
 

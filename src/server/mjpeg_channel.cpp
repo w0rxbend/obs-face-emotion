@@ -218,6 +218,16 @@ void MjpegChannel::client_loop(Client* client) {
         }
     } guard{this, client};
 
+    // A browser that hangs for a few seconds must find its stream still open: the page gets no event
+    // when it closes, so it would stay frozen. Closed peers and shutdown are still noticed at once.
+    static constexpr auto kStalledViewerTimeout = std::chrono::seconds(60);
+
+    // Chromium (and so OBS) only displays a part once the next part's headers arrive. Sending those
+    // right behind each JPEG shows it at once instead of one frame late. The next size is not known
+    // yet, so parts carry no Content-Length.
+    static constexpr std::string_view kPartEnd = "\r\n";
+    static constexpr std::string_view kPartOpening = "--frame\r\nContent-Type: image/jpeg\r\n\r\n";
+
     try {
         std::string mjpeg_hdr;
         mjpeg_hdr.reserve(384);
@@ -230,6 +240,7 @@ void MjpegChannel::client_loop(Client* client) {
         mjpeg_hdr += kVaryOriginHeader;
         append_loopback_cors_header(mjpeg_hdr, client->origin);
         mjpeg_hdr += "Connection: close\r\n\r\n";
+        mjpeg_hdr += kPartOpening;
 
         if (!send_all_cancellable(client->fd.get(), mjpeg_hdr, client->wake_fd, open_)) {
             return;
@@ -254,22 +265,12 @@ void MjpegChannel::client_loop(Client* client) {
                 jpg = latest_jpeg_;
             }
 
-            char part_hdr[128];
-            const int hdr_len = std::snprintf(
-                part_hdr, sizeof(part_hdr),
-                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",
-                jpg->size());
-            if (hdr_len <= 0 || static_cast<size_t>(hdr_len) >= sizeof(part_hdr)) {
-                break;
-            }
-
-            static constexpr std::string_view kPartTrailer = "\r\n";
             const SendContext frame_ctx{client->wake_fd, open_,
-                                        std::chrono::steady_clock::now() + kSocketSendTimeout};
+                                        std::chrono::steady_clock::now() + kStalledViewerTimeout};
             iovec iov[3]{
-                {part_hdr, static_cast<size_t>(hdr_len)},
                 {const_cast<uint8_t*>(jpg->data()), jpg->size()},
-                {const_cast<char*>(kPartTrailer.data()), kPartTrailer.size()},
+                {const_cast<char*>(kPartEnd.data()), kPartEnd.size()},
+                {const_cast<char*>(kPartOpening.data()), kPartOpening.size()},
             };
             if (!send_iov_all_until(client->fd.get(), iov, 3, frame_ctx)) break;
         }

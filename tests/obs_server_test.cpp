@@ -653,8 +653,8 @@ void test_mjpeg_live_cap_reaping_and_restart_stress() {
         std::string received;
         char buf[1024];
         const std::string expected_part =
-            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 8\r\n\r\n" +
-            std::string(reinterpret_cast<const char*>(fake_jpg.data()), fake_jpg.size()) + "\r\n";
+            "--frame\r\nContent-Type: image/jpeg\r\n\r\n" +
+            std::string(reinterpret_cast<const char*>(fake_jpg.data()), fake_jpg.size()) + "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n";
         for (int i = 0; i < 16 && received.find(expected_part) == std::string::npos; ++i) {
             const ssize_t n = ::recv(clients[0], buf, sizeof(buf), 0);
             if (n <= 0) break;
@@ -1356,7 +1356,8 @@ void test_snapshot_concurrency_sse_delta_and_route_edge_cases() {
             int dead_in = connect_local(port);
             CHECK(dead_in >= 0);
             const std::string req = "GET /api/framing/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-            CHECK(::send(dead_in, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size()));
+            // MSG_MORE holds the request back so it arrives together with the hang-up below.
+            CHECK(::send(dead_in, req.data(), req.size(), MSG_NOSIGNAL | MSG_MORE) == static_cast<ssize_t>(req.size()));
             CHECK(::shutdown(dead_in, SHUT_WR) == 0);
 
             char drain[1024];
@@ -1831,8 +1832,8 @@ void test_head_errors_route_aliases_eaddrinuse_and_stress() {
         const std::vector<uint8_t> mjpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x55, 0xFF, 0xD9};
         srv.publish_video(mjpg);
         const std::string expected_part =
-            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 9\r\n\r\n" +
-            std::string(reinterpret_cast<const char*>(mjpg.data()), mjpg.size()) + "\r\n";
+            "--frame\r\nContent-Type: image/jpeg\r\n\r\n" +
+            std::string(reinterpret_cast<const char*>(mjpg.data()), mjpg.size()) + "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n";
         std::string mrecv;
         char mbuf[1024];
         for (int i = 0; i < 16 && mrecv.find(expected_part) == std::string::npos; ++i) {
@@ -2418,12 +2419,15 @@ void test_burst_saturation_and_stop_drain() {
     }
 
     size_t dropped_early = 0;
-    for (int iter = 0; iter < 50 && dropped_early < 12; ++iter) {
+    // poll() returns at once while any socket is ready, so wait by the clock, not by iterations.
+    const auto drop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (dropped_early < 12 && std::chrono::steady_clock::now() < drop_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         std::vector<pollfd> pfds(burst_fds.size());
         for (size_t i = 0; i < burst_fds.size(); ++i) {
             pfds[i] = {burst_fds[i], POLLIN, 0};
         }
-        (void)::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 10);
+        (void)::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 0);
         dropped_early = 0;
         for (const auto& p : pfds) {
             if ((p.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {

@@ -325,6 +325,16 @@ bool parse_module_flag(const std::string& flag, AppConfig& cfg) {
         cfg.enable_reactions = true;
     } else if (flag == "--no-reactions") {
         cfg.enable_reactions = false;
+    } else if (flag == "--virtual-cam") {
+        cfg.virtual_cam = true;
+    } else if (flag == "--virtual-cam-reactions") {
+        cfg.virtual_cam = true;
+        cfg.virtual_cam_reactions = true;
+    } else if (flag == "--virtual-cam-emotion") {
+        cfg.virtual_cam = true;
+        cfg.virtual_cam_emotion = true;
+    } else if (flag == "--no-virtual-cam") {
+        cfg.virtual_cam = false;
     } else if (flag == "--auto-frame") {
         cfg.framing.enabled = true;
     } else if (flag == "--no-auto-frame") {
@@ -338,6 +348,16 @@ bool parse_module_flag(const std::string& flag, AppConfig& cfg) {
 FlagParseStatus parse_capture_flag(const std::string& flag, CliArgCursor& cursor, AppConfig& cfg) {
     if (flag == "-d" || flag == "--device") {
         return from_parse_ok(cursor.need_non_empty_val(flag, cfg.device));
+    }
+    if (flag == "--virtual-cam-device") {
+        if (!cursor.need_non_empty_val(flag, cfg.virtual_cam_device)) return FlagParseStatus::Error;
+        cfg.virtual_cam = true;
+        return FlagParseStatus::Matched;
+    }
+    if (flag == "--virtual-cam-name") {
+        if (!cursor.need_non_blank_val(flag, cfg.virtual_cam_name)) return FlagParseStatus::Error;
+        cfg.virtual_cam = true;
+        return FlagParseStatus::Matched;
     }
     if (flag == "--image") {
         return from_parse_ok(cursor.need_non_empty_val(flag, cfg.image_path));
@@ -511,7 +531,17 @@ void print_cli_help(const char* argv0) {
               << "      --camera  / --no-camera      Enable or disable /camera & /video auto-framed camera stream\n"
               << "      --reactions / --no-reactions Enable or disable Apple-style hand gesture /reactions overlay\n"
               << "      --auto-frame / --no-auto-frame\n"
-              << "                                   Enable or disable dynamic face-tracking crop/zoom on /camera\n\n"
+              << "                                   Enable or disable dynamic face-tracking crop/zoom on /camera\n"
+              << "      --virtual-cam / --no-virtual-cam\n"
+              << "                                   Also send the auto-framed video to a v4l2loopback virtual camera\n"
+              << "                                   (default: off; retries if unavailable; add --no-camera to turn\n"
+              << "                                   off the /camera & /video web feed)\n"
+              << "      --virtual-cam-reactions      Draw gesture reactions into the virtual camera (implies --virtual-cam)\n"
+              << "      --virtual-cam-emotion        Draw the emotion emoji into the virtual camera (implies --virtual-cam)\n"
+              << "      --virtual-cam-name <name>    Virtual camera name, up to 31 bytes (implies --virtual-cam;\n"
+              << "                                   default: \"Worxbend Camera (<your camera>)\")\n"
+              << "      --virtual-cam-device </dev/...>\n"
+              << "                                   Use this existing device as is (implies --virtual-cam)\n\n"
               << "Device Selection:\n"
               << "  -l, --list-devices            List available V4L2 video capture devices and exit\n"
               << "  -d, --device <idx|/dev/...>   Select camera by index (0, 1, ...) or path (/dev/video1)\n"
@@ -623,8 +653,24 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
 }
 
 bool validate_app_config(AppConfig& cfg, std::string& err) {
-    if (!cfg.enable_emotion && !cfg.enable_camera && !cfg.enable_reactions) {
+    if (!cfg.enable_emotion && !cfg.video_output_enabled() && !cfg.enable_reactions) {
         err = "Cannot disable all modules (--no-emotion --no-camera --no-reactions)";
+        return false;
+    }
+    if (cfg.virtual_cam_name.size() > 31) { // driver limit, see kMaxVirtualCameraName
+        err = "Invalid --virtual-cam-name (at most 31 bytes): '" + cfg.virtual_cam_name + "'";
+        return false;
+    }
+    if (cfg.virtual_cam && cfg.virtual_cam_reactions && !cfg.enable_reactions) {
+        err = "--virtual-cam-reactions needs the reactions module (remove --no-reactions)";
+        return false;
+    }
+    if (cfg.virtual_cam && cfg.virtual_cam_emotion && !cfg.enable_emotion) {
+        err = "--virtual-cam-emotion needs the emotion module (remove --no-emotion)";
+        return false;
+    }
+    if (!cfg.virtual_cam_device.empty() && !cfg.virtual_cam_device.starts_with("/dev/")) {
+        err = "Invalid --virtual-cam-device (expected a /dev/... path): '" + cfg.virtual_cam_device + "'";
         return false;
     }
     if (!validate_server_and_runtime(cfg, err)) {

@@ -787,7 +787,7 @@ ObsServer::RouteOutcome ObsServer::handle_control_api_route(int fd, const HttpRe
     };
 
     if (target == "/api/framing/reset") {
-        return respond_post_flag(cfg_.camera_enabled,
+        return respond_post_flag(cfg_.camera_enabled || cfg_.virtual_camera_enabled,
                                  R"({"ok":false,"error":"camera_disabled"})",
                                  framing_reset_req_,
                                  R"({"ok":true,"action":"framing_reset"})");

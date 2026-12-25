@@ -290,6 +290,8 @@ if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
     cp -- "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/${PKG_BASE}/LICENSE"
     chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/LICENSE"
 fi
+cp -- "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${STAGE_DIR}/${PKG_BASE}/THIRD_PARTY_NOTICES.md"
+chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/THIRD_PARTY_NOTICES.md"
 
 cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
 obs-smartcam v${VERSION} (Linux ${ARCH} self-contained single binary)
@@ -348,6 +350,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         cp -- "${ROOT_DIR}/LICENSE" "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam/copyright"
         chmod 0644 -- "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam/copyright"
     fi
+    cp -- "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam/THIRD_PARTY_NOTICES.md"
+    chmod 0644 -- "${DEB_PKG_ROOT}/usr/share/doc/obs-smartcam/THIRD_PARTY_NOTICES.md"
 
     DU_OUT="$(du -sk -- "${DEB_PKG_ROOT}/usr")"
     INSTALLED_KB="$(awk '{ print $1 }' <<< "${DU_OUT}")"

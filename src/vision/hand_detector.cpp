@@ -511,6 +511,22 @@ std::optional<HandLandmarks> decode_hand_landmarks(const HandLandmarkOutputs& ou
     return hl;
 }
 
+// With fp16 on Vulkan, hand_full returns different, mostly garbage landmarks on every run (seen on RADV
+// POLARIS10, ncnn 20261020); with fp32 it matches the CPU exactly at similar speed. Call before loading.
+void use_full_precision(ncnn::Net& net) {
+    net.opt.use_fp16_packed = false;
+    net.opt.use_fp16_storage = false;
+}
+
+// Largest difference between two landmark outputs already validated as 63 finite values.
+float max_landmark_difference(const ncnn::Mat& a, const ncnn::Mat& b) {
+    float worst = 0.0f;
+    for (int i = 0; i < 63; ++i) {
+        worst = std::max(worst, std::abs(a[i] - b[i]));
+    }
+    return worst;
+}
+
 } // namespace
 
 struct HandDetector::Impl {
@@ -544,21 +560,38 @@ bool HandDetector::probe_inference() const {
 
     ncnn::Mat hand_in(kHandSize, kHandSize, 3);
     if (hand_in.empty()) return false;
-    hand_in.fill(0.0f);
+    for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < kHandSize; ++y) {
+            float* row = hand_in.channel(c).row(y);
+            for (int x = 0; x < kHandSize; ++x) {
+                row[x] = static_cast<float>((x * (c + 3) + y * 5) % 256) / 255.0f;
+            }
+        }
+    }
 
-    ncnn::Mat pts, sc;
-    const NcnnOutputSlot hand_slots[2] = {
-        {"points", &pts, true},
-        {"score", &sc, false},
-    };
-    if (!extract_ncnn_outputs(impl_->hand_net, "input", hand_in, hand_slots, 2)) {
-        return false;
-    }
-    if (!is_flat_fp32_finite(pts, 63)) {
-        return false;
-    }
-    if (!sc.empty() && !is_flat_fp32_finite(sc, 1)) {
-        return false;
+    // A driver bug can yield finite but random landmarks, so the same input must also repeat.
+    constexpr float kMaxDriftPx = 2.0f;
+    ncnn::Mat first;
+    for (int run = 0; run < 2; ++run) {
+        ncnn::Mat pts, sc;
+        const NcnnOutputSlot hand_slots[2] = {
+            {"points", &pts, true},
+            {"score", &sc, false},
+        };
+        if (!extract_ncnn_outputs(impl_->hand_net, "input", hand_in, hand_slots, 2)) {
+            return false;
+        }
+        if (!is_flat_fp32_finite(pts, 63)) {
+            return false;
+        }
+        if (!sc.empty() && !is_flat_fp32_finite(sc, 1)) {
+            return false;
+        }
+        if (run == 0) {
+            first = pts;
+        } else if (max_landmark_difference(first, pts) > kMaxDriftPx) {
+            return false;
+        }
     }
     return true;
 }
@@ -577,6 +610,7 @@ bool HandDetector::load(const std::string& palm_param, const std::string& palm_b
             if (!load_ncnn_net_files(impl_->palm_net, palm_param, palm_bin, "palm", attempt_err)) {
                 return false;
             }
+            use_full_precision(impl_->hand_net);
             return load_ncnn_net_files(impl_->hand_net, hand_param, hand_bin, "hand landmark", attempt_err);
         },
         [&]() { return probe_inference(); },
@@ -613,6 +647,7 @@ bool HandDetector::load_from_memory(const EmbeddedModelData& palm_model,
                                       palm_model.bin_data, palm_model.bin_size, "palm", attempt_err)) {
                 return false;
             }
+            use_full_precision(impl_->hand_net);
             return load_ncnn_net_memory(impl_->hand_net,
                                         reinterpret_cast<const char*>(hand_model.param_data), hand_model.param_size,
                                         hand_model.bin_data, hand_model.bin_size, "hand landmark", attempt_err);

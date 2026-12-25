@@ -325,6 +325,13 @@ void test_http_protocol_helpers() {
     CHECK(is_allowed_host("192.168.1.50", "0.0.0.0", 8787));
     CHECK(is_allowed_host("obs.lan:9000", "0.0.0.0", 8787));
     CHECK(is_allowed_host("[fe80::1]:8787", "0.0.0.0", 8787));
+    for (const char* local : {"obs-pc:8787", "OBS-PC.Local", "cam.home.arpa", "localhost:8787", "10.0.0.2"}) {
+        CHECK(is_allowed_host(local, "0.0.0.0", 8787));
+    }
+    // DNS rebinding: a public name pointing at this machine must not reach the webcam.
+    for (const char* rebound : {"evil.example:8787", "192.168.1.50.evil.com", "lan.evil.com", "evilhome.arpa"}) {
+        CHECK(!is_allowed_host(rebound, "0.0.0.0", 8787));
+    }
     CHECK(!is_allowed_host("", "0.0.0.0", 8787));
     CHECK(!is_allowed_host("bad/host", "0.0.0.0", 8787));
     CHECK(!is_allowed_host("user@host", "0.0.0.0", 8787));
@@ -1987,11 +1994,11 @@ void test_mjpeg_channel_unit() {
         const std::vector<uint8_t> jpg1 = {0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9};
         const std::vector<uint8_t> jpg2 = {0xFF, 0xD8, 0x33, 0x44, 0x55, 0xFF, 0xD9};
         const std::string exp1 =
-            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\n" +
-            std::string(reinterpret_cast<const char*>(jpg1.data()), jpg1.size()) + "\r\n";
+            "--frame\r\nContent-Type: image/jpeg\r\n\r\n" +
+            std::string(reinterpret_cast<const char*>(jpg1.data()), jpg1.size()) + "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n";
         const std::string exp2 =
-            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 7\r\n\r\n" +
-            std::string(reinterpret_cast<const char*>(jpg2.data()), jpg2.size()) + "\r\n";
+            "--frame\r\nContent-Type: image/jpeg\r\n\r\n" +
+            std::string(reinterpret_cast<const char*>(jpg2.data()), jpg2.size()) + "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n";
 
         ch.publish(jpg1);
         for (int i = 0; i < 32 && stream_data.find(exp1) == std::string::npos; ++i) {
@@ -2188,8 +2195,8 @@ void test_mjpeg_channel_unit() {
 
         const std::vector<uint8_t> valid_jpg = {0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9};
         const std::string exp_valid =
-            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\n" +
-            std::string(reinterpret_cast<const char*>(valid_jpg.data()), valid_jpg.size()) + "\r\n";
+            "--frame\r\nContent-Type: image/jpeg\r\n\r\n" +
+            std::string(reinterpret_cast<const char*>(valid_jpg.data()), valid_jpg.size()) + "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\n";
         ch.publish(valid_jpg);
         for (int i = 0; i < 32 && stream_data.find(exp_valid) == std::string::npos; ++i) {
             const ssize_t n = ::recv(peer_fd.get(), buf, sizeof(buf), 0);

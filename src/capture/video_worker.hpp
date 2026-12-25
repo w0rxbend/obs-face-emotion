@@ -1,9 +1,11 @@
 #pragma once
 
 #include "capture/jpeg_encoder.hpp"
+#include "capture/virtual_camera.hpp"
 #include "features/auto_framer.hpp"
 #include "server/obs_server.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,7 +22,8 @@
 
 namespace ofe {
 
-// Single-slot latest-frame async crop + resize + JPEG encoder thread.
+// Single-slot latest-frame async crop + resize + JPEG encoder thread, optionally also feeding a
+// virtual camera (which must outlive this worker).
 // Keeps V4L2 capture & face detection at rock-steady camera FPS with zero queue latency.
 class AsyncVideoWorker {
 public:
@@ -32,7 +35,8 @@ public:
 
     static constexpr int kMaxFrameDim = 8192;
 
-    bool start(ObsServer* server, int out_w, int out_h, int jpeg_quality) {
+    bool start(ObsServer* server, int out_w, int out_h, int jpeg_quality,
+               VirtualCamera* virtual_cam = nullptr) {
         stop();
         if (!server || out_w <= 0 || out_h <= 0 ||
             out_w > kMaxFrameDim || out_h > kMaxFrameDim) {
@@ -56,6 +60,7 @@ public:
             out_w_ = out_w;
             out_h_ = out_h;
             quality_ = jpeg_quality;
+            virtual_cam_ = virtual_cam;
             staging_rgb_.clear();
             framed_rgb_.clear();
             encode_error_count_.store(0, std::memory_order_relaxed);
@@ -152,6 +157,12 @@ public:
     }
 
 private:
+    static int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
     bool is_identity_full_frame(int sw, int sh, const CropRect& crop) const {
         if (sw != out_w_ || sh != out_h_) {
             return false;
@@ -193,13 +204,31 @@ private:
 
     void loop() {
         std::vector<uint8_t> work_rgb;
+        const uint8_t* last_src = nullptr; // latest framed image, in work_rgb or framed_rgb_
+        int64_t last_frame_ms = 0;
+        int64_t last_write_ms = 0;
         for (;;) {
             int sw = 0, sh = 0;
             CropRect crop{};
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return !running_.load(std::memory_order_acquire) || has_pending_; });
+                const auto wake = [&] { return !running_.load(std::memory_order_acquire) || has_pending_; };
+                // Webcams often drop to ~15 FPS in dim light. While an overlay is on screen, redraw it
+                // over the latest frame so animations stay smooth; stop if the camera stalls.
+                const int64_t now = now_ms();
+                if (last_src && now - last_frame_ms < kRepeatLimitMs && virtual_cam_->animating(now)) {
+                    const int64_t wait_ms = std::max<int64_t>(0, last_write_ms + kRepeatIntervalMs - now);
+                    if (!cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), wake)) {
+                        lk.unlock();
+                        last_write_ms = now_ms();
+                        virtual_cam_->write_rgb(last_src, out_w_, out_h_, last_write_ms);
+                        continue;
+                    }
+                } else {
+                    cv_.wait(lk, wake);
+                }
                 if (!running_.load(std::memory_order_acquire)) break;
+                last_src = nullptr;
                 work_rgb.swap(pending_rgb_);
                 sw = pending_w_;
                 sh = pending_h_;
@@ -226,6 +255,13 @@ private:
                     encode_src = framed_rgb_.data();
                 }
                 if (!running_.load(std::memory_order_acquire)) break;
+                if (virtual_cam_) {
+                    last_src = encode_src;
+                    last_frame_ms = last_write_ms = now_ms();
+                    virtual_cam_->write_rgb(encode_src, out_w_, out_h_, last_write_ms);
+                    // The virtual camera needs every frame; skip JPEG work when no web client does.
+                    if (!server_->wants_video_frame()) continue;
+                }
                 std::vector<uint8_t> jpeg_bytes;
                 std::string jerr;
                 if (encoder_.encode_rgb(encode_src, out_w_, out_h_, quality_, jpeg_bytes, jerr)) {
@@ -240,11 +276,14 @@ private:
         }
     }
 
+    static constexpr int64_t kRepeatIntervalMs = 33;
+    static constexpr int64_t kRepeatLimitMs = 500;
     static constexpr int64_t kErrLogUnsetNs = std::numeric_limits<int64_t>::min();
     static constexpr int64_t kErrLogIntervalNs =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(5)).count();
 
     ObsServer* server_ = nullptr;
+    VirtualCamera* virtual_cam_ = nullptr;
     int out_w_ = 0;
     int out_h_ = 0;
     int quality_ = 85;

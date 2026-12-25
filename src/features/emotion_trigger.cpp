@@ -174,6 +174,9 @@ bool NeutralCalibrator::feed_sample(const EmotionPrediction& pred, int64_t now_m
             return false;
         }
     }
+    if (samples_ == 0) {
+        start_ms_ = now_ms; // time the face, not the wait for one
+    }
     for (int i = 0; i < kNumEmotions; ++i) {
         sum_[i] += static_cast<double>(pred.logits[i]);
     }

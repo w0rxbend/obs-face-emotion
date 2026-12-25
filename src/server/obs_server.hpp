@@ -30,6 +30,7 @@ struct ServerConfig {
     bool camera_enabled = true;
     bool auto_frame_enabled = true;
     bool reactions_enabled = true;
+    bool virtual_camera_enabled = false; // keeps /api/framing/reset available without the web feed
 };
 
 inline bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,

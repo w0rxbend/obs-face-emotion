@@ -115,6 +115,34 @@ int main() {
         AppConfig c_react_only;
         CHECK(parse_args({"--no-emotion", "--no-camera"}, c_react_only, err));
         CHECK(!c_react_only.enable_emotion && !c_react_only.enable_camera && c_react_only.enable_reactions);
+        CHECK(!c_react_only.virtual_cam && !c_react_only.video_output_enabled());
+
+        // --virtual-cam keeps the web feed on unless --no-camera is given, and counts as a module
+        AppConfig c_vcam;
+        CHECK(parse_args({"--virtual-cam"}, c_vcam, err));
+        CHECK(c_vcam.virtual_cam && c_vcam.enable_camera && c_vcam.virtual_cam_device.empty());
+        AppConfig c_vcam_only;
+        CHECK(parse_args({"--virtual-cam", "--no-camera", "--no-emotion", "--no-reactions"}, c_vcam_only, err));
+        CHECK(c_vcam_only.video_output_enabled() && !c_vcam_only.enable_camera);
+        AppConfig c_vcam_dev;
+        CHECK(parse_args({"--virtual-cam-device", "/dev/video9"}, c_vcam_dev, err));
+        CHECK(c_vcam_dev.virtual_cam && c_vcam_dev.virtual_cam_device == "/dev/video9");
+        AppConfig c_vcam_bad;
+        CHECK(!parse_args({"--virtual-cam-device", "video9"}, c_vcam_bad, err));
+        CHECK(!parse_args({"--virtual-cam-device"}, c_vcam_bad, err));
+        AppConfig c_vcam_fx;
+        CHECK(!c_vcam.virtual_cam_reactions && !c_vcam.virtual_cam_emotion);
+        CHECK(parse_args({"--virtual-cam-reactions", "--virtual-cam-emotion", "--virtual-cam-name", "My Cam"}, c_vcam_fx, err));
+        CHECK(c_vcam_fx.virtual_cam && c_vcam_fx.virtual_cam_reactions && c_vcam_fx.virtual_cam_emotion);
+        CHECK(c_vcam_fx.virtual_cam_name == "My Cam");
+        CHECK(!parse_args({"--virtual-cam-name", "12345678901234567890123456789012"}, c_vcam_bad, err));
+        AppConfig c_vcam_conflict1;
+        CHECK(!parse_args({"--virtual-cam-reactions", "--no-reactions"}, c_vcam_conflict1, err));
+        AppConfig c_vcam_conflict2;
+        CHECK(!parse_args({"--virtual-cam-emotion", "--no-emotion"}, c_vcam_conflict2, err));
+        AppConfig c_vcam_off;
+        CHECK(parse_args({"--virtual-cam", "--no-virtual-cam"}, c_vcam_off, err));
+        CHECK(!c_vcam_off.virtual_cam);
     }
 
     // 3. All flag groups & short/long aliases

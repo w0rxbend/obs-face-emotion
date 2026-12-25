@@ -21,6 +21,16 @@ struct AppConfig {
     bool enable_camera = true;
     bool enable_reactions = true;
 
+    // Virtual camera (v4l2loopback) output of the auto-framed video; best-effort, off by default
+    bool virtual_cam = false;
+    std::string virtual_cam_device; // empty = auto-detect
+    std::string virtual_cam_name;   // empty = "Worxbend Camera (<input device>)"
+    bool virtual_cam_reactions = false; // draw reactions into the virtual camera video
+    bool virtual_cam_emotion = false;   // draw the emotion emoji into the virtual camera video
+
+    // Framed video is needed by the web feed (/camera, /video), the virtual camera, or both.
+    bool video_output_enabled() const { return enable_camera || virtual_cam; }
+
     // Capture / input
     std::string device;
     std::string image_path;

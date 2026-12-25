@@ -1777,6 +1777,42 @@ void test_b02_numerical_stability_and_overflow_safety() {
     }
 }
 
+// The row cache must not change a single output byte versus blending four pixels directly.
+void test_resize_matches_reference() {
+    constexpr int kW = 97, kH = 61;
+    std::vector<uint8_t> src(static_cast<size_t>(kW * kH * 3));
+    uint32_t seed = 1;
+    for (uint8_t& v : src) {
+        seed = seed * 1664525u + 1013904223u;
+        v = static_cast<uint8_t>(seed >> 24);
+    }
+    const CropRect crops[] = {{0, 0, kW, kH}, {10.3f, 7.7f, 41.9f, 26.2f}, {60.5f, 40.25f, 36.5f, 20.75f}, {3, 5, 1, 1}};
+    const int sizes[][2] = {{97, 61}, {200, 130}, {40, 22}, {7, 90}, {1, 1}};
+    for (const CropRect& crop : crops) {
+        for (const auto& [dw, dh] : sizes) {
+            std::vector<uint8_t> out(static_cast<size_t>(dw * dh * 3));
+            crop_and_resize_rgb(src.data(), kW, kH, crop, out.data(), dw, dh);
+            const auto tap = [](float origin, float scale, int i, int n) {
+                const float s = std::clamp(origin + (static_cast<float>(i) + 0.5f) * scale - 0.5f, 0.0f, static_cast<float>(n - 1));
+                const int lo = static_cast<int>(s);
+                return std::array<int, 3>{lo, std::min(lo + 1, n - 1), static_cast<int>((s - static_cast<float>(lo)) * 256.0f + 0.5f)};
+            };
+            for (int y = 0; y < dh; ++y) {
+                const auto [y0, y1, fy] = tap(crop.y, crop.h / static_cast<float>(dh), y, kH);
+                for (int x = 0; x < dw; ++x) {
+                    const auto [x0, x1, fx] = tap(crop.x, crop.w / static_cast<float>(dw), x, kW);
+                    for (int c = 0; c < 3; ++c) {
+                        const auto px = [&](int sx, int sy) { return int{src[static_cast<size_t>((sy * kW + sx) * 3 + c)]}; };
+                        const int want = (px(x0, y0) * (256 - fx) * (256 - fy) + px(x1, y0) * fx * (256 - fy) +
+                                          px(x0, y1) * (256 - fx) * fy + px(x1, y1) * fx * fy + 32768) >> 16;
+                        CHECK(out[static_cast<size_t>((y * dw + x) * 3 + c)] == want);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void test_capture_health_state_machine() {
     static_assert(CaptureHealth::kGrabStallSettleMs == 350);
     static_assert(CaptureHealth::kLogErrorThreshold == 4);
@@ -1851,7 +1887,7 @@ void test_capture_health_state_machine() {
         CHECK(d10.action == GrabFailureAction::Reopen && d10.should_settle && fast.needs_reopen());
     }
 
-    // (c) Immediate disconnect + reopen backoff (250/500/750/1000ms) + 15-attempt budget exhaustion
+    // (c) Immediate disconnect + reopen backoff (250/500/750/1000ms) + attempt budget exhaustion
     {
         CaptureHealth disc;
         const auto dd = disc.classify_grab_failure(100, 0, true);
@@ -1869,7 +1905,7 @@ void test_capture_health_state_machine() {
         CHECK(exhausted.action == ReopenAction::FatalExit && exhausted.backoff_ms == 0);
     }
 
-    // (d) 30s fatal window triggers FatalExit even with < 15 attempts (including now_ms == 0 start)
+    // (d) 30s fatal window triggers FatalExit even with attempts left (including now_ms == 0 start)
     {
         CaptureHealth windowed;
         CHECK(windowed.plan_reopen(0).action == ReopenAction::Reopen);
@@ -1878,6 +1914,18 @@ void test_capture_health_state_machine() {
         CHECK(before_limit.action == ReopenAction::Reopen && before_limit.backoff_ms == 500);
         const auto at_limit = windowed.plan_reopen(30000);
         CHECK(at_limit.action == ReopenAction::FatalExit && at_limit.backoff_ms == 0);
+    }
+
+    // (d2) An unplugged camera, where every open fails at once, is retried for the whole window
+    {
+        CaptureHealth unplugged;
+        int64_t t = 0;
+        unplugged.classify_grab_failure(t, 0, true);
+        for (auto plan = unplugged.plan_reopen(t); plan.action == ReopenAction::Reopen; plan = unplugged.plan_reopen(t)) {
+            t += plan.backoff_ms;
+            unplugged.record_reopen_failure(t);
+        }
+        CHECK(t >= CaptureHealth::kMaxFatalWindowMs && t < CaptureHealth::kMaxFatalWindowMs + 1000);
     }
 
     // (e) Reopen-then-fail bounding keeps reopen_attempts & 30s window until record_success()
@@ -2779,6 +2827,7 @@ int main() {
     test_numeric_and_ubsan_hardening();
     test_bilinear_crop_and_reset_clamps();
     test_b02_numerical_stability_and_overflow_safety();
+    test_resize_matches_reference();
     test_capture_health_state_machine();
     test_b2_post_reset_blink_clamping_motion_and_blending();
     test_b02_motion_reset_invariants();
