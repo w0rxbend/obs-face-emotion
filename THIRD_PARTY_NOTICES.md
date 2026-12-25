@@ -21,4 +21,5 @@ models and libraries below, which keep their own terms.
 |---|---|---|
 | [ncnn](https://github.com/Tencent/ncnn) and its bundled glslang | Inference | BSD-3-Clause and others, see its `LICENSE.txt` |
 | [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) | JPEG | IJG, BSD-3-Clause and zlib |
+| [AMD FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | The `--enhance` sharpening filter is adapted from its RCAS pass | MIT, © Advanced Micro Devices, Inc. |
 | [nanosvg](https://github.com/memononen/nanosvg) (`third_party/nanosvg/`) | SVG drawing | zlib, notice in each file |

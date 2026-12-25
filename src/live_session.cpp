@@ -11,6 +11,7 @@
 #include "features/gesture_reactions.hpp"
 #include "overlay/overlay_renderer.hpp"
 #include "server/obs_server.hpp"
+#include "vision/frame_sharpener.hpp"
 #include "vision/analysis_worker.hpp"
 
 #include <algorithm>
@@ -230,6 +231,19 @@ struct LiveSessionDeps {
     int out_w = 0;
     int out_h = 0;
 };
+
+// --enhance keeps the extra camera pixels as real detail for zooming in, so it caps automatic output
+// sizes at 720 lines. An explicit --frame-size wins.
+void output_dimensions(const ofe::AppConfig& cfg, const ofe::V4L2Camera& camera, float aspect,
+                       int& out_w, int& out_h) {
+    ofe::compute_output_dimensions(camera.width(), camera.height(), aspect,
+                                   cfg.req_frame_width, cfg.req_frame_height, out_w, out_h);
+    constexpr int kEnhancedHeight = 720;
+    if (cfg.enhance && cfg.req_frame_height == 0 && out_h > kEnhancedHeight) {
+        out_w = std::max(64, static_cast<int>(static_cast<int64_t>(out_w) * kEnhancedHeight / out_h) & ~1);
+        out_h = kEnhancedHeight;
+    }
+}
 
 class LiveSessionPipeline {
 public:
@@ -513,10 +527,7 @@ private:
         }
         int new_out_w = 0;
         int new_out_h = 0;
-        ofe::compute_output_dimensions(camera_.width(), camera_.height(),
-                                       effective_framing_.target_aspect,
-                                       cfg_.req_frame_width, cfg_.req_frame_height,
-                                       new_out_w, new_out_h);
+        output_dimensions(cfg_, camera_, effective_framing_.target_aspect, new_out_w, new_out_h);
         if (new_out_w == out_w_ && new_out_h == out_h_) {
             return true;
         }
@@ -852,8 +863,7 @@ int run_live_session(const ofe::AppConfig& cfg,
     int out_w = 0;
     int out_h = 0;
     if (cfg.video_output_enabled()) {
-        ofe::compute_output_dimensions(camera.width(), camera.height(), effective_framing.target_aspect,
-                                       cfg.req_frame_width, cfg.req_frame_height, out_w, out_h);
+        output_dimensions(cfg, camera, effective_framing.target_aspect, out_w, out_h);
     }
 
     std::unique_ptr<ofe::OverlayRenderer> overlay;
@@ -878,7 +888,21 @@ int run_live_session(const ofe::AppConfig& cfg,
         (void)virtual_cam->start(out_w, out_h, steady_now_ms());
     }
 
+    std::unique_ptr<ofe::FrameSharpener> sharpener; // must outlive video_worker
+    if (cfg.enhance && cfg.video_output_enabled()) {
+        sharpener = std::make_unique<ofe::FrameSharpener>(cfg.sharpness, cfg.use_vulkan);
+        if (!cfg.quiet) {
+            std::cout << "Enhance       : camera " << camera.width() << "x" << camera.height() << " -> output "
+                      << out_w << "x" << out_h << ", sharpening on " << sharpener->backend_label() << "\n";
+        }
+    }
+
     ofe::AsyncVideoWorker video_worker;
+    if (sharpener) {
+        video_worker.set_filter([&sharpener](const uint8_t* src, int w, int h, uint8_t* dst) {
+            sharpener->apply(src, w, h, dst);
+        });
+    }
     if (cfg.video_output_enabled()) {
         bool worker_started = false;
         {

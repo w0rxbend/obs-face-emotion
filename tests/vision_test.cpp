@@ -1,9 +1,12 @@
 #include "test_macros.hpp"
+#include "features/sharpen.hpp"
+#include "vision/frame_sharpener.hpp"
 #include "vision/emotion.hpp"
 #include "vision/face_detector.hpp"
 #include "vision/hand_detector.hpp"
 #include "vision/ncnn_loader.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -53,6 +56,41 @@ bool is_valid_prediction(const ofe::EmotionPrediction& p) {
 
 int main() {
     using namespace ofe;
+
+    // 0. Sharpening: flat areas stay put, edges gain contrast, and GPU and CPU agree
+    {
+        constexpr int kW = 321, kH = 182; // byte count is not a multiple of 4
+        std::vector<uint8_t> flat(kW * kH * 3, 120), out(flat.size());
+        sharpen_rgb(flat.data(), kW, kH, 1.0f, out.data());
+        CHECK(out == flat);
+
+        std::vector<uint8_t> img(flat.size());
+        for (size_t i = 0; i < img.size(); ++i) {
+            const size_t x = (i / 3) % kW;
+            img[i] = static_cast<uint8_t>(x < 160 ? 80 : (x == 160 ? 120 : 160) + (i / 977) % 9);
+        }
+        sharpen_rgb(img.data(), kW, kH, 0.0f, out.data());
+        CHECK(out == img);
+        std::vector<uint8_t> edge(flat.size());
+        for (size_t i = 0; i < edge.size(); ++i) edge[i] = (i / 3) % kW < 160 ? 80 : 160;
+        sharpen_rgb(edge.data(), kW, kH, 1.0f, out.data());
+        const size_t mid = (size_t{90} * kW + 159) * 3;
+        CHECK(out[mid] < 80 && out[mid + 3] > 160);
+
+        sharpen_rgb(img.data(), kW, kH, 0.7f, out.data());
+        for (const bool vulkan : {false, true}) {
+            FrameSharpener sharpener(0.7f, vulkan);
+            if (vulkan && resolve_ncnn_backend(true, 1).use_vulkan) {
+                CHECK(sharpener.backend_label() != "CPU"); // a silent fallback would hide a broken shader
+            }
+            std::vector<uint8_t> got(img.size() + 1, 0xA5);
+            sharpener.apply(img.data(), kW, kH, got.data());
+            CHECK(got.back() == 0xA5);
+            int worst = 0;
+            for (size_t i = 0; i < img.size(); ++i) worst = std::max(worst, std::abs(int{got[i]} - int{out[i]}));
+            CHECK(worst <= 1);
+        }
+    }
 
     // 1. Negative / zero / huge cpu_threads clamping, tensor helpers, padding helper, and bounded embedded validation
     {

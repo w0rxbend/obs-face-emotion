@@ -234,6 +234,8 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | Flag | Default | Description |
 |---|---|---|
 | `--frame-aspect <w:h>` | `auto` | Target crop aspect ratio (`auto`, `16:9`, `4:3`, `1:1`, `9:16`, or float) |
+| `--enhance` / `--no-enhance` | off | Sharper picture: capture at 1080p so zooming in keeps real detail, output up to 720p, and sharpen on the Vulkan GPU (CPU if there is none). `--width`/`--height` and `--frame-size` override the sizes |
+| `--sharpness <0..1>` | `0.5` | Sharpening strength (implies `--enhance`) |
 | `--frame-size <WxH>` | `auto` | Output stream resolution (e.g. `1280x720`, `720x720`) |
 | `--frame-fill <0.12..0.85>` | `0.34` | Desired face height fraction in framed output |
 | `--frame-headroom <0.18..0.65>` | `0.42` | Vertical face anchor from top of crop |

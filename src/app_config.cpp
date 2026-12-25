@@ -335,6 +335,10 @@ bool parse_module_flag(const std::string& flag, AppConfig& cfg) {
         cfg.virtual_cam_emotion = true;
     } else if (flag == "--no-virtual-cam") {
         cfg.virtual_cam = false;
+    } else if (flag == "--enhance") {
+        cfg.enhance = true;
+    } else if (flag == "--no-enhance") {
+        cfg.enhance = false;
     } else if (flag == "--auto-frame") {
         cfg.framing.enabled = true;
     } else if (flag == "--no-auto-frame") {
@@ -363,9 +367,11 @@ FlagParseStatus parse_capture_flag(const std::string& flag, CliArgCursor& cursor
         return from_parse_ok(cursor.need_non_empty_val(flag, cfg.image_path));
     }
     if (flag == "--width") {
+        cfg.capture_size_set = true;
         return from_parse_ok(cursor.parse_int(flag, cfg.width));
     }
     if (flag == "--height") {
+        cfg.capture_size_set = true;
         return from_parse_ok(cursor.parse_int(flag, cfg.height));
     }
     if (flag == "--fps") {
@@ -459,6 +465,10 @@ FlagParseStatus parse_framing_flag(const std::string& flag, CliArgCursor& cursor
     }
     if (flag == "--frame-lost-ms") {
         return from_parse_ok(cursor.parse_i64(flag, cfg.framing.lost_hold_ms));
+    }
+    if (flag == "--sharpness") {
+        cfg.enhance = true;
+        return from_parse_ok(cursor.parse_float(flag, cfg.sharpness));
     }
     if (flag == "--jpeg-quality") {
         return from_parse_ok(cursor.parse_int(flag, cfg.jpeg_quality));
@@ -556,6 +566,9 @@ void print_cli_help(const char* argv0) {
               << "      --image <file.jpg>        Run once on a JPEG image instead of a camera\n\n"
               << "Face-Tracking & Auto-Framing (/camera, /video):\n"
               << "      --frame-aspect <w:h>      Target crop aspect: auto, 16:9, 4:3, 1:1, 9:16 (default: auto)\n"
+              << "      --enhance / --no-enhance  Sharper picture: capture at 1080p, output up to 720p (--width/--height and\n"
+              << "                                --frame-size override this) and sharpen on the GPU (default: off)\n"
+              << "      --sharpness <0..1>        Sharpening strength (default: 0.5; implies --enhance)\n"
               << "      --frame-size <WxH>        Output stream resolution, e.g. 1280x720 or 720x720 (default: auto)\n"
               << "      --frame-fill <0.12..0.85> Desired face height ratio in frame (default: 0.34)\n"
               << "      --frame-headroom <0.18..0.65> Vertical face anchor from top (default: 0.42)\n"
@@ -649,6 +662,11 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
         return false;
     }
 
+    if (cfg.enhance && !cfg.capture_size_set) {
+        cfg.width = 1920;
+        cfg.height = 1080;
+    }
+
     return validate_app_config(cfg, err);
 }
 
@@ -667,6 +685,10 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
     }
     if (cfg.virtual_cam && cfg.virtual_cam_emotion && !cfg.enable_emotion) {
         err = "--virtual-cam-emotion needs the emotion module (remove --no-emotion)";
+        return false;
+    }
+    if (!(cfg.sharpness >= 0.0f && cfg.sharpness <= 1.0f)) { // also rejects NaN
+        err = "Invalid --sharpness (expected 0..1)";
         return false;
     }
     if (!cfg.virtual_cam_device.empty() && !cfg.virtual_cam_device.starts_with("/dev/")) {

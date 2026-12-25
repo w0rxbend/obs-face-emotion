@@ -4,6 +4,7 @@
 #include "test_http_helpers.hpp"
 #include "test_macros.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -285,6 +286,40 @@ void test_worker_animates_between_camera_frames() {
     server.stop();
 }
 
+void test_worker_filter_reaches_the_output() {
+    ObsServer server;
+    ServerConfig scfg;
+    start_test_server(server, scfg, 18980);
+    FakeState st;
+    VirtualCamera cam(std::make_unique<FakeDevice>(st), 30);
+    CHECK(cam.start(64, 48, 0));
+    AsyncVideoWorker worker;
+    worker.set_filter([](const uint8_t* src, int w, int h, uint8_t* dst) {
+        CHECK(w == 64 && h == 48 && src != dst);
+        std::fill_n(dst, w * h * 3, uint8_t{255});
+    });
+    // Same size (sent as is) and larger (resized first), across a restart.
+    for (const int scale : {1, 2}) {
+        CHECK(worker.start(&server, 64, 48, 85, &cam));
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.last.clear();
+        }
+        const std::vector<uint8_t> black(static_cast<size_t>(64 * scale) * static_cast<size_t>(48 * scale) * 3, 0);
+        worker.submit(black, 64 * scale, 48 * scale,
+                      CropRect{0, 0, static_cast<float>(64 * scale), static_cast<float>(48 * scale)});
+        bool white = false;
+        for (int i = 0; i < 300 && !white; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::lock_guard<std::mutex> lk(st.mu);
+            white = !st.last.empty() && near(st.last[0], 235);
+        }
+        CHECK(white);
+        worker.stop();
+    }
+    server.stop();
+}
+
 } // namespace
 
 int main() {
@@ -296,6 +331,7 @@ int main() {
     test_overlay_is_drawn_on_a_copy();
     test_worker_feeds_virtual_camera_and_web();
     test_worker_animates_between_camera_frames();
+    test_worker_filter_reaches_the_output();
     std::cout << "All virtual camera tests passed!\n";
     return 0;
 }

@@ -13,11 +13,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ofe {
@@ -34,6 +36,12 @@ public:
     AsyncVideoWorker& operator=(const AsyncVideoWorker&) = delete;
 
     static constexpr int kMaxFrameDim = 8192;
+
+    // Filters a framed RGB24 image from src into dst (same size, not overlapping) on the worker thread.
+    using FrameFilter = std::function<void(const uint8_t* src, int w, int h, uint8_t* dst)>;
+
+    // Kept across start()/stop(); call only while stopped.
+    void set_filter(FrameFilter filter) { filter_ = std::move(filter); }
 
     bool start(ObsServer* server, int out_w, int out_h, int jpeg_quality,
                VirtualCamera* virtual_cam = nullptr) {
@@ -204,7 +212,7 @@ private:
 
     void loop() {
         std::vector<uint8_t> work_rgb;
-        const uint8_t* last_src = nullptr; // latest framed image, in work_rgb or framed_rgb_
+        const uint8_t* last_src = nullptr; // latest output image, in one of the buffers below or work_rgb
         int64_t last_frame_ms = 0;
         int64_t last_write_ms = 0;
         for (;;) {
@@ -254,6 +262,11 @@ private:
                     crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
                     encode_src = framed_rgb_.data();
                 }
+                if (filter_) {
+                    filtered_rgb_.resize(static_cast<size_t>(out_w_) * static_cast<size_t>(out_h_) * 3);
+                    filter_(encode_src, out_w_, out_h_, filtered_rgb_.data());
+                    encode_src = filtered_rgb_.data();
+                }
                 if (!running_.load(std::memory_order_acquire)) break;
                 if (virtual_cam_) {
                     last_src = encode_src;
@@ -302,7 +315,9 @@ private:
     int pending_h_ = 0;
     CropRect pending_crop_{};
 
+    FrameFilter filter_;
     std::vector<uint8_t> framed_rgb_;
+    std::vector<uint8_t> filtered_rgb_;
     JpegEncoder encoder_;
     std::thread worker_;
 };

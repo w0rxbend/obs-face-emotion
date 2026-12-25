@@ -159,6 +159,7 @@ add_library(obs_smartcam_core STATIC
     src/features/auto_framer.cpp
     src/features/emotion_trigger.cpp
     src/features/gesture_reactions.cpp
+    src/features/sharpen.cpp
     src/overlay/canvas.cpp
     src/overlay/overlay_renderer.cpp
     src/server/http_protocol.cpp
@@ -186,9 +187,10 @@ add_library(obs_smartcam_vision STATIC
     src/vision/face_detector.cpp
     src/vision/hand_detector.cpp
     src/vision/emotion.cpp
+    src/vision/frame_sharpener.cpp
 )
 target_include_directories(obs_smartcam_vision PUBLIC src)
-target_link_libraries(obs_smartcam_vision PUBLIC ncnn Threads::Threads)
+target_link_libraries(obs_smartcam_vision PUBLIC obs_smartcam_core ncnn Threads::Threads)
 target_compile_options(obs_smartcam_vision PRIVATE ${SMARTCAM_CXX_WARN_FLAGS})
 
 add_executable(obs-smartcam

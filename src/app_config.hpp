@@ -36,6 +36,7 @@ struct AppConfig {
     std::string image_path;
     int width = 1280;
     int height = 720;
+    bool capture_size_set = false; // --width or --height was given
     int fps = 30;
     std::string face_model = "scrfd_10g_kps";
     FaceModelKind face_model_kind = FaceModelKind::Scrfd10gKps;
@@ -56,6 +57,8 @@ struct AppConfig {
     int req_frame_width = 0;
     int req_frame_height = 0;
     int jpeg_quality = 85;
+    bool enhance = false;    // capture at 1080p, output at most 720 lines, sharpened
+    float sharpness = 0.5f;  // 0..1, used with enhance
 
     // Hand gesture reactions module
     ReactionConfig reactions{};

@@ -143,6 +143,20 @@ int main() {
         AppConfig c_vcam_off;
         CHECK(parse_args({"--virtual-cam", "--no-virtual-cam"}, c_vcam_off, err));
         CHECK(!c_vcam_off.virtual_cam);
+
+        // --enhance raises the capture size unless one was given, in either order
+        AppConfig c_enh;
+        CHECK(parse_args({"--enhance"}, c_enh, err));
+        CHECK(c_enh.enhance && c_enh.width == 1920 && c_enh.height == 1080 && c_enh.req_frame_width == 0);
+        AppConfig c_enh_size;
+        CHECK(parse_args({"--width", "1280", "--height", "720", "--sharpness", "0.8"}, c_enh_size, err));
+        CHECK(c_enh_size.enhance && c_enh_size.width == 1280 && c_enh_size.height == 720);
+        CHECK(c_enh_size.sharpness > 0.79f && c_enh_size.sharpness < 0.81f);
+        AppConfig c_enh_bad;
+        CHECK(!parse_args({"--sharpness", "1.5"}, c_enh_bad, err));
+        AppConfig c_enh_off;
+        CHECK(parse_args({}, c_enh_off, err));
+        CHECK(!c_enh_off.enhance && c_enh_off.width == 1280 && c_enh_off.height == 720);
     }
 
     // 3. All flag groups & short/long aliases
