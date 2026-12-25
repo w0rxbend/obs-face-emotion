@@ -85,8 +85,8 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
     DPR = Math.min(2, window.devicePixelRatio || 1);
     W = Math.max(1, window.innerWidth);
     H = Math.max(1, window.innerHeight);
-    canvas.width = Math.floor(W * DPR);
-    canvas.height = Math.floor(H * DPR);
+    canvas.width = Math.max(1, Math.floor(W * DPR));
+    canvas.height = Math.max(1, Math.floor(H * DPR));
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   }
   resize();
@@ -1826,8 +1826,9 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   }
 
   function spawnThumbBadge(isDown, anchor) {
-    const ax = anchor ? (mirrorMode ? (1.0 - anchor.x) : anchor.x) : 0.78;
-    const ay = anchor ? anchor.y : 0.32;
+    const validAnchor = anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y);
+    const ax = validAnchor ? (mirrorMode ? (1.0 - anchor.x) : anchor.x) : 0.78;
+    const ay = validAnchor ? anchor.y : 0.32;
     const bx = clamp(ax * W, W * 0.16, W * 0.84);
     const by = clamp(ay * H - 55, H * 0.22, H * 0.72);
 
@@ -2174,11 +2175,11 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   window.addEventListener("pageshow", (ev) => {
     if (ev && ev.persisted && !destroyed && !document.hidden) {
       retryDelayMs = 500;
+      resize();
       connect();
       startLoop();
     }
   });
-  window.addEventListener("beforeunload", () => { destroyed = true; stopLoop(); disconnect(); });
 
   if (debugMode) {
     const PREVIEW = ["thumbs_up", "thumbs_down", "balloons", "confetti", "fireworks", "rain", "hearts", "lasers"];

@@ -1,17 +1,10 @@
 #include "features/emotion_trigger.hpp"
+#include "test_macros.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
-
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
 
 int main() {
     using namespace ofe;
@@ -890,6 +883,65 @@ int main() {
                     CHECK(rx1 >= 0 && rx1 < rx2 && rx2 <= 640);
                     CHECK(ry1 >= 0 && ry1 < ry2 && ry2 <= 480);
                 }
+            }
+        }
+    }
+
+    // 16. B02 monotonic hold on backwards re-trigger & negative initial timestamps + overflow-safe ROI midpoint
+    {
+        TriggerConfig bcfg;
+        bcfg.threshold = 0.70f;
+        bcfg.hysteresis = 0.10f;
+        bcfg.smooth_alpha = 0.0f;
+        bcfg.hold_ms = 1000;
+        EmotionTrigger bt(bcfg);
+
+        // Trigger at t=5000 -> hold_until_ms_ = 6000
+        auto b1 = bt.update(happy, box, 5000);
+        CHECK(b1.visible && b1.emotion == "Happiness");
+
+        // Backwards re-trigger at t=1000 MUST NOT shorten hold_until_ms_ from 6000 down to 2000
+        auto b2 = bt.update(happy, box, 1000);
+        CHECK(b2.visible && b2.emotion == "Happiness");
+
+        // Backwards hysteresis update & update_no_face at earlier timestamps preserve hold_until_ms_ == 6000
+        EmotionPrediction mild_h{};
+        mild_h.probs[4] = 0.65f;
+        auto b2_hyst = bt.update(mild_h, box, 1200);
+        CHECK(b2_hyst.visible && b2_hyst.emotion == "Happiness");
+        auto b2_nf = bt.update_no_face(1500);
+        CHECK(b2_nf.visible && b2_nf.emotion == "Happiness");
+
+        // At t=5500 (< 6000) with neutral prediction and t=5999 with no face, emotion MUST STILL be held visible
+        auto b3 = bt.update(neutral, box, 5500);
+        CHECK(b3.visible && b3.emotion == "Happiness");
+        auto b3_nf = bt.update_no_face(5999);
+        CHECK(b3_nf.visible && b3_nf.emotion == "Happiness");
+
+        // At t=6000 (>= 6000), hold expires cleanly
+        auto b4 = bt.update(neutral, box, 6000);
+        CHECK(!b4.visible);
+
+        // Negative initial timestamp must NOT be pinned to hold_until_ms_ == 0
+        EmotionTrigger neg_bt(bcfg);
+        auto nb1 = neg_bt.update(happy, box, -10000);
+        CHECK(nb1.visible && nb1.emotion == "Happiness");
+        // Hold ends at -10000 + 1000 = -9000
+        CHECK(neg_bt.update(neutral, box, -9001).visible);
+        CHECK(!neg_bt.update(neutral, box, -9000).visible);
+
+        // compute_emotion_roi with both endpoints >= 2e38f (or <= -2e38f) where (x1 + x2) overflows
+        // float32 while overflow-safe midpoints stay finite and strictly clamped in-bounds.
+        int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+        for (bool is_scrfd : {false, true}) {
+            for (const FaceBox& fb : {
+                     FaceBox{2.5e38f, 100.0f, 3.0e38f, 300.0f, 0.9f, false, {}},
+                     FaceBox{2.0e38f, 2.0e38f, 3.0e38f, 3.0e38f, 0.9f, false, {}},
+                     FaceBox{-3.0e38f, -3.0e38f, -2.0e38f, -2.0e38f, 0.9f, false, {}},
+                 }) {
+                compute_emotion_roi(fb, is_scrfd, 640, 480, rx1, ry1, rx2, ry2);
+                CHECK(rx1 >= 0 && rx1 < rx2 && rx2 <= 640);
+                CHECK(ry1 >= 0 && ry1 < ry2 && ry2 <= 480);
             }
         }
     }

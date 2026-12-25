@@ -1,4 +1,5 @@
 #include "server/obs_server.hpp"
+#include "server/socket_io.hpp"
 #include "server/web/camera_page.hpp"
 #include "server/web/emoji_svgs.hpp"
 #include "server/web/emotion_page.hpp"
@@ -10,7 +11,6 @@
 #include <cerrno>
 #include <chrono>
 #include <exception>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -24,15 +24,10 @@ namespace ofe {
 
 namespace {
 
-constexpr size_t kMaxSseClients = 32;
-constexpr size_t kMaxSsePendingBytes = 64 * 1024;
-constexpr int kMaxSseStalls = 16;
 constexpr size_t kMaxMjpegClients = 12;
 constexpr size_t kMaxHttpHeaderBytes = 8192;
 constexpr size_t kHttpWorkerCount = 4;
 constexpr size_t kMaxPendingHttpClients = 32;
-constexpr size_t kGracefulDrainMaxBytes = 16 * 1024;
-constexpr auto kSendTimeout = std::chrono::milliseconds(2000);
 constexpr auto kSnapshotFreshnessWindow = std::chrono::milliseconds(500);
 constexpr std::string_view kCorpSameSite = "Cross-Origin-Resource-Policy: same-site\r\n";
 constexpr std::string_view kPageSecurityHeaders =
@@ -44,49 +39,6 @@ constexpr std::string_view kPageSecurityHeaders =
 constexpr std::string_view kSvgSecurityHeaders =
     "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n";
 
-class UniqueFd {
-public:
-    UniqueFd() = default;
-    explicit UniqueFd(int fd) : fd_(fd) {}
-    ~UniqueFd() { reset(); }
-
-    UniqueFd(const UniqueFd&) = delete;
-    UniqueFd& operator=(const UniqueFd&) = delete;
-
-    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
-    UniqueFd& operator=(UniqueFd&& other) noexcept {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    int get() const { return fd_; }
-    bool valid() const { return fd_ >= 0; }
-
-    int release() {
-        const int f = fd_;
-        fd_ = -1;
-        return f;
-    }
-
-    void reset(int fd = -1) {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-        fd_ = fd;
-    }
-
-private:
-    int fd_ = -1;
-};
-
-struct SendContext {
-    int wake_fd = -1;
-    const std::atomic<bool>& running;
-    std::chrono::steady_clock::time_point deadline;
-};
-
 void append_cors_origin_header(std::string& hdr, std::string_view origin) {
     if (is_loopback_origin(origin)) {
         hdr += "Access-Control-Allow-Origin: ";
@@ -95,383 +47,7 @@ void append_cors_origin_header(std::string& hdr, std::string_view origin) {
     }
 }
 
-bool wait_for_writable_until(int fd, const SendContext& ctx) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= ctx.deadline) {
-        return false;
-    }
-    const int rem_ms = static_cast<int>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now).count());
-    const int wait_ms = (ctx.wake_fd >= 0) ? std::max(1, rem_ms) : std::min(std::max(1, rem_ms), 100);
-
-    pollfd pfds[2]{};
-    pfds[0].fd = fd;
-    pfds[0].events = POLLOUT;
-    nfds_t nfds = 1;
-    if (ctx.wake_fd >= 0) {
-        pfds[1].fd = ctx.wake_fd;
-        pfds[1].events = POLLIN;
-        nfds = 2;
-    }
-
-    const int pr = ::poll(pfds, nfds, wait_ms);
-    if (pr < 0) {
-        return errno == EINTR;
-    }
-    if (pr == 0) {
-        return true;
-    }
-    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
-        return false;
-    }
-    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        return false;
-    }
-    return true;
-}
-
-bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx) {
-    size_t idx = 0;
-    while (idx < iov_count && iov[idx].iov_len == 0) {
-        ++idx;
-    }
-    while (idx < iov_count) {
-        if (!ctx.running.load(std::memory_order_acquire)) {
-            return false;
-        }
-        msghdr msg{};
-        msg.msg_iov = iov + idx;
-        msg.msg_iovlen = iov_count - idx;
-        const ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {
-            size_t rem = static_cast<size_t>(n);
-            while (idx < iov_count && rem > 0) {
-                if (rem >= iov[idx].iov_len) {
-                    rem -= iov[idx].iov_len;
-                    ++idx;
-                } else {
-                    iov[idx].iov_base = static_cast<char*>(iov[idx].iov_base) + rem;
-                    iov[idx].iov_len -= rem;
-                    rem = 0;
-                }
-            }
-            while (idx < iov_count && iov[idx].iov_len == 0) {
-                ++idx;
-            }
-            continue;
-        }
-        if (n == 0) {
-            return false;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return false;
-        }
-        if (!wait_for_writable_until(fd, ctx)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool send_all_until(int fd, std::string_view payload, const SendContext& ctx) {
-    if (payload.empty()) return true;
-    iovec iov{const_cast<char*>(payload.data()), payload.size()};
-    return send_iov_all_until(fd, &iov, 1, ctx);
-}
-
-bool send_all_cancellable(int fd, std::string_view payload,
-                          int wake_fd, const std::atomic<bool>& running) {
-    const SendContext ctx{wake_fd, running, std::chrono::steady_clock::now() + kSendTimeout};
-    return send_all_until(fd, payload, ctx);
-}
-
-void graceful_close_http_socket(int fd, const std::atomic<bool>& running) {
-    if (fd < 0 || !running.load(std::memory_order_acquire)) {
-        return;
-    }
-    // RFC 9112 §9.6: signal EOF and drain unread request bytes (e.g. 431 / POST body)
-    // so closing the socket emits a clean FIN instead of TCP RST.
-    ::shutdown(fd, SHUT_WR);
-    char discard[1024];
-    size_t drained = 0;
-    while (drained < kGracefulDrainMaxBytes && running.load(std::memory_order_acquire)) {
-        const size_t to_read = std::min(sizeof(discard), kGracefulDrainMaxBytes - drained);
-        const ssize_t n = ::recv(fd, discard, to_read, MSG_DONTWAIT);
-        if (n > 0) {
-            drained += static_cast<size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
-bool peer_disconnected(int fd) {
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLIN | POLLHUP | POLLERR
-#ifdef POLLRDHUP
-                 | POLLRDHUP
-#endif
-        ;
-    int r = 0;
-    do {
-        r = ::poll(&pfd, 1, 0);
-    } while (r < 0 && errno == EINTR);
-    if (r <= 0) return false;
-    short dead_mask = POLLHUP | POLLERR | POLLNVAL;
-#ifdef POLLRDHUP
-    dead_mask |= POLLRDHUP;
-#endif
-    if (pfd.revents & dead_mask) return true;
-    if (pfd.revents & POLLIN) {
-        char tmp = 0;
-        ssize_t n = 0;
-        do {
-            n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
-        } while (n < 0 && errno == EINTR);
-        if (n == 0) return true;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
-    }
-    return false;
-}
-
 } // namespace
-
-// --- ObsServer::SseChannel ---
-
-void ObsServer::SseChannel::reset(std::string initial_json) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto& c : clients_) {
-        if (c.fd >= 0) {
-            ::shutdown(c.fd, SHUT_RDWR);
-            ::close(c.fd);
-        }
-    }
-    clients_.clear();
-    latest_json_ = std::move(initial_json);
-    closed_ = false;
-}
-
-std::string ObsServer::SseChannel::snapshot() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return latest_json_;
-}
-
-bool ObsServer::SseChannel::flush_pending_locked(Client& c) {
-    while (c.pending_offset < c.pending.size()) {
-        const char* ptr = c.pending.data() + c.pending_offset;
-        const size_t rem = c.pending.size() - c.pending_offset;
-        const ssize_t n = ::send(c.fd, ptr, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {
-            c.pending_offset += static_cast<size_t>(n);
-            c.stall_count = 0;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            ++c.stall_count;
-            return c.stall_count < kMaxSseStalls;
-        }
-        return false;
-    }
-    c.pending.clear();
-    c.pending_offset = 0;
-    return true;
-}
-
-bool ObsServer::SseChannel::send_frame_locked(Client& c, const std::string& sse_msg) {
-    if (c.pending_offset < c.pending.size()) {
-        if (!flush_pending_locked(c)) {
-            return false;
-        }
-        // Still draining an in-progress frame tail: mark dirty so latest_json_ is resynced once drained.
-        if (c.pending_offset < c.pending.size()) {
-            c.dirty = true;
-            return true;
-        }
-    }
-
-    size_t sent = 0;
-    while (sent < sse_msg.size()) {
-        const ssize_t n = ::send(c.fd, sse_msg.data() + sent, sse_msg.size() - sent,
-                                 MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n > 0) {
-            sent += static_cast<size_t>(n);
-            c.stall_count = 0;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            ++c.stall_count;
-            if (c.stall_count >= kMaxSseStalls) {
-                return false;
-            }
-            if (sent > 0) {
-                const size_t rem = sse_msg.size() - sent;
-                if (rem > kMaxSsePendingBytes) {
-                    return false;
-                }
-                c.pending.assign(sse_msg, sent, rem);
-                c.pending_offset = 0;
-                c.dirty = false;
-            } else {
-                c.dirty = true;
-            }
-            return true;
-        }
-        return false;
-    }
-    c.dirty = false;
-    return true;
-}
-
-void ObsServer::SseChannel::prune_disconnected_locked() {
-    std::string resync_msg;
-    auto it = clients_.begin();
-    while (it != clients_.end()) {
-        if (peer_disconnected(it->fd)) {
-            ::shutdown(it->fd, SHUT_RDWR);
-            ::close(it->fd);
-            it = clients_.erase(it);
-            continue;
-        }
-        if (it->pending_offset < it->pending.size() && !flush_pending_locked(*it)) {
-            ::shutdown(it->fd, SHUT_RDWR);
-            ::close(it->fd);
-            it = clients_.erase(it);
-            continue;
-        }
-        if (it->pending_offset == it->pending.size() && it->dirty) {
-            if (resync_msg.empty()) {
-                resync_msg = "data: " + latest_json_ + "\n\n";
-            }
-            if (!send_frame_locked(*it, resync_msg)) {
-                ::shutdown(it->fd, SHUT_RDWR);
-                ::close(it->fd);
-                it = clients_.erase(it);
-                continue;
-            }
-        }
-        ++it;
-    }
-}
-
-void ObsServer::SseChannel::publish(std::string json) {
-    std::lock_guard<std::mutex> lk(mu_);
-    latest_json_ = std::move(json);
-    if (clients_.empty()) {
-        return;
-    }
-    std::string sse_msg;
-    sse_msg.reserve(latest_json_.size() + 8);
-    sse_msg += "data: ";
-    sse_msg += latest_json_;
-    sse_msg += "\n\n";
-    auto it = clients_.begin();
-    while (it != clients_.end()) {
-        if (!send_frame_locked(*it, sse_msg)) {
-            ::shutdown(it->fd, SHUT_RDWR);
-            ::close(it->fd);
-            it = clients_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-bool ObsServer::SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
-                                   const std::atomic<bool>& running) {
-    std::string init_json;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (closed_) return false;
-        init_json = latest_json_;
-    }
-
-    // Send SSE headers + initial snapshot with bounded deadline and wake_fd cancellation,
-    // never holding mu_ across I/O.
-    std::string init_payload;
-    init_payload.reserve(288 + init_json.size());
-    init_payload += "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/event-stream\r\n"
-                    "Cache-Control: no-cache\r\n"
-                    "Connection: keep-alive\r\n"
-                    "X-Content-Type-Options: nosniff\r\n"
-                    "Cross-Origin-Resource-Policy: same-site\r\n"
-                    "Vary: Origin\r\n";
-    append_cors_origin_header(init_payload, origin);
-    init_payload += "\r\n";
-    init_payload += "data: ";
-    init_payload += init_json;
-    init_payload += "\n\n";
-
-    if (!send_all_cancellable(client_fd, init_payload, wake_fd, running)) {
-        return false;
-    }
-
-    const int flags = ::fcntl(client_fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) return false;
-    if (peer_disconnected(client_fd)) return false;
-
-    // Verify delta delivery for the incoming client before evicting an existing healthy slot.
-    Client cli;
-    cli.fd = client_fd;
-    if (latest_json_ != init_json) {
-        const std::string delta_msg = "data: " + latest_json_ + "\n\n";
-        if (!send_frame_locked(cli, delta_msg)) {
-            return false;
-        }
-    }
-
-    if (clients_.size() >= kMaxSseClients) {
-        prune_disconnected_locked();
-    }
-    while (clients_.size() >= kMaxSseClients) {
-        ::shutdown(clients_.front().fd, SHUT_RDWR);
-        ::close(clients_.front().fd);
-        clients_.erase(clients_.begin());
-    }
-
-    clients_.push_back(std::move(cli));
-    return true;
-}
-
-void ObsServer::SseChannel::prune_disconnected() {
-    std::lock_guard<std::mutex> lk(mu_);
-    prune_disconnected_locked();
-}
-
-void ObsServer::SseChannel::close_all() {
-    std::lock_guard<std::mutex> lk(mu_);
-    closed_ = true;
-    for (auto& c : clients_) {
-        if (c.fd >= 0) {
-            ::shutdown(c.fd, SHUT_RDWR);
-            ::close(c.fd);
-        }
-    }
-    clients_.clear();
-}
-
-size_t ObsServer::SseChannel::client_count() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return clients_.size();
-}
 
 // --- ObsServer ---
 
@@ -480,10 +56,41 @@ ObsServer::~ObsServer() {
 }
 
 bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
-    stop();
-
     if (cfg.port < 1 || cfg.port > 65535) {
         err = "Invalid port (expected 1..65535): " + std::to_string(cfg.port);
+        return false;
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
+    if (::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
+        err = "Invalid bind IPv4 address: " + cfg.host;
+        return false;
+    }
+
+    stop();
+
+    ScopedFd listen_sock(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (!listen_sock.valid()) {
+        const int err_no = errno;
+        err = "socket() failed: " + std::generic_category().message(err_no);
+        return false;
+    }
+
+    int opt = 1;
+    ::setsockopt(listen_sock.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    if (::bind(listen_sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const int err_no = errno;
+        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " +
+              std::generic_category().message(err_no);
+        return false;
+    }
+
+    if (::listen(listen_sock.get(), 32) != 0) {
+        const int err_no = errno;
+        err = "listen() failed: " + std::generic_category().message(err_no);
         return false;
     }
 
@@ -515,43 +122,7 @@ bool ObsServer::start(const ServerConfig& cfg, std::string& err) {
         mjpeg_clients_.reserve(kMaxMjpegClients);
     }
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (listen_fd_ < 0) {
-        const int err_no = errno;
-        err = "socket() failed: " + std::generic_category().message(err_no);
-        return false;
-    }
-
-    int opt = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(cfg_.port));
-    if (::inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) != 1) {
-        err = "Invalid bind IPv4 address: " + cfg_.host;
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        return false;
-    }
-
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        const int err_no = errno;
-        err = "bind(" + cfg_.host + ":" + std::to_string(cfg_.port) + ") failed: " +
-              std::generic_category().message(err_no);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        return false;
-    }
-
-    if (::listen(listen_fd_, 32) != 0) {
-        const int err_no = errno;
-        err = "listen() failed: " + std::generic_category().message(err_no);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        return false;
-    }
-
+    listen_fd_ = listen_sock.release();
     wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     if (cfg_.emotion_enabled && !cfg_.out_svg_path.empty()) {
@@ -699,7 +270,8 @@ void ObsServer::publish_video(std::vector<uint8_t> jpeg) {
 
 void ObsServer::publish_emotion(const EmotionState& state) {
     emotion_sse_.publish(emotion_state_to_json(state));
-    if (cfg_.emotion_enabled && !cfg_.out_svg_path.empty()) {
+    if (running_.load(std::memory_order_acquire) &&
+        cfg_.emotion_enabled && !cfg_.out_svg_path.empty()) {
         svg_writer_.write(state);
     }
 }
@@ -832,7 +404,7 @@ void ObsServer::mjpeg_client_loop(MjpegClient* client) {
         part_hdr += "\r\n\r\n";
 
         static constexpr std::string_view kPartTrailer = "\r\n";
-        const SendContext frame_ctx{wake_fd_, running_, std::chrono::steady_clock::now() + kSendTimeout};
+        const SendContext frame_ctx{wake_fd_, running_, std::chrono::steady_clock::now() + kSocketSendTimeout};
         iovec iov[3]{
             {const_cast<char*>(part_hdr.data()), part_hdr.size()},
             {const_cast<uint8_t*>(jpg->data()), jpg->size()},
@@ -1045,7 +617,7 @@ void ObsServer::send_http_response(int fd, const HttpResponseSpec& resp) const {
     }
     hdr += "Connection: close\r\n\r\n";
 
-    const SendContext ctx{wake_fd_, running_, std::chrono::steady_clock::now() + kSendTimeout};
+    const SendContext ctx{wake_fd_, running_, std::chrono::steady_clock::now() + kSocketSendTimeout};
     iovec iov[2]{
         {const_cast<char*>(hdr.data()), hdr.size()},
         {const_cast<char*>(resp.body.data()), (resp.head_only ? 0 : resp.body.size())},
@@ -1073,10 +645,14 @@ void ObsServer::send_options_response(int fd, std::string_view origin) const {
 }
 
 void ObsServer::send_method_not_allowed(int fd, std::string_view allow_header,
-                                        std::string_view origin, bool head_only) const {
+                                        std::string_view origin, bool head_only,
+                                        std::string_view extra_headers) const {
     std::string extra = "Allow: ";
     extra.append(allow_header.data(), allow_header.size());
     extra += "\r\n";
+    if (!extra_headers.empty()) {
+        extra.append(extra_headers.data(), extra_headers.size());
+    }
     send_http_response(fd, {.status = "405 Method Not Allowed",
                             .content_type = "text/plain",
                             .body = "Method Not Allowed",
@@ -1085,13 +661,13 @@ void ObsServer::send_method_not_allowed(int fd, std::string_view allow_header,
                             .head_only = head_only});
 }
 
-void ObsServer::send_cross_origin_forbidden(int fd, std::string_view origin,
+void ObsServer::send_cross_origin_forbidden(int fd,
                                             std::string_view extra_headers,
                                             bool head_only) const {
     send_http_response(fd, {.status = "403 Forbidden",
                             .content_type = "application/json",
                             .body = R"({"ok":false,"error":"cross_origin_forbidden"})",
-                            .origin = origin,
+                            .origin = {},
                             .extra_headers = extra_headers,
                             .head_only = head_only});
 }
@@ -1134,7 +710,7 @@ ObsServer::RouteOutcome ObsServer::handle_video_route(int fd, const HttpRequestC
         return RouteOutcome::Responded;
     }
     if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-        send_cross_origin_forbidden(fd, req.origin.value, kCorpSameSite, false);
+        send_cross_origin_forbidden(fd, kCorpSameSite, false);
         return RouteOutcome::Responded;
     }
     if (!cfg_.camera_enabled) {
@@ -1204,7 +780,7 @@ ObsServer::RouteOutcome ObsServer::handle_snapshot_route(int fd, const HttpReque
         return RouteOutcome::Responded;
     }
     if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-        send_cross_origin_forbidden(fd, req.origin.value, kCorpSameSite, req.is_head);
+        send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
         return RouteOutcome::Responded;
     }
     if (!cfg_.camera_enabled) {
@@ -1220,12 +796,14 @@ ObsServer::RouteOutcome ObsServer::handle_snapshot_route(int fd, const HttpReque
     std::shared_ptr<const std::vector<uint8_t>> jpg;
     {
         std::unique_lock<std::mutex> lk(video_mu_);
+        if (!running_.load()) {
+            return RouteOutcome::Responded;
+        }
         const auto now = std::chrono::steady_clock::now();
         const bool can_reuse =
             latest_jpeg_ && !latest_jpeg_->empty() &&
-            (active_mjpeg_clients_.load() > 0 ||
-             (latest_jpeg_at_ != std::chrono::steady_clock::time_point{} &&
-              (now - latest_jpeg_at_) <= kSnapshotFreshnessWindow));
+            latest_jpeg_at_ != std::chrono::steady_clock::time_point{} &&
+            (now - latest_jpeg_at_) <= kSnapshotFreshnessWindow;
         if (can_reuse) {
             jpg = latest_jpeg_;
             if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
@@ -1233,8 +811,10 @@ ObsServer::RouteOutcome ObsServer::handle_snapshot_route(int fd, const HttpReque
                 latest_jpeg_at_ = {};
             }
         } else {
-            latest_jpeg_.reset();
-            latest_jpeg_at_ = {};
+            if (active_mjpeg_clients_.load() == 0 && pending_snapshots_.load() == 0) {
+                latest_jpeg_.reset();
+                latest_jpeg_at_ = {};
+            }
             {
                 struct PendingGuard {
                     std::atomic<int>& counter;
@@ -1287,7 +867,7 @@ ObsServer::RouteOutcome ObsServer::handle_sse_route(int fd, const HttpRequestCon
         return RouteOutcome::Responded;
     }
     if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-        send_cross_origin_forbidden(fd, req.origin.value, kCorpSameSite, false);
+        send_cross_origin_forbidden(fd, kCorpSameSite, false);
         return RouteOutcome::Responded;
     }
     return channel.attach(fd, req.origin.value, wake_fd_, running_)
@@ -1306,7 +886,7 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
         }
         if (require_allowed_origin &&
             !is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-            send_cross_origin_forbidden(fd, req.origin.value, kCorpSameSite, req.is_head);
+            send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
             return RouteOutcome::Responded;
         }
         send_http_response(fd, {.status = "200 OK",
@@ -1344,25 +924,27 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
     auto respond_post_flag = [&](bool feature_enabled, std::string_view disabled_body,
                                  std::atomic<bool>& flag, std::string_view ok_body) -> RouteOutcome {
         if (!req.is_post) {
-            send_method_not_allowed(fd, "POST", req.origin.value, req.is_head);
+            send_method_not_allowed(fd, "POST", req.origin.value, req.is_head, kCorpSameSite);
             return RouteOutcome::Responded;
         }
         if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-            send_cross_origin_forbidden(fd, req.origin.value, {}, false);
+            send_cross_origin_forbidden(fd, kCorpSameSite, false);
             return RouteOutcome::Responded;
         }
         if (!feature_enabled) {
             send_http_response(fd, {.status = "409 Conflict",
                                     .content_type = "application/json",
                                     .body = disabled_body,
-                                    .origin = req.origin.value});
+                                    .origin = req.origin.value,
+                                    .extra_headers = kCorpSameSite});
             return RouteOutcome::Responded;
         }
         flag.store(true);
         send_http_response(fd, {.status = "200 OK",
                                 .content_type = "application/json",
                                 .body = ok_body,
-                                .origin = req.origin.value});
+                                .origin = req.origin.value,
+                                .extra_headers = kCorpSameSite});
         return RouteOutcome::Responded;
     };
 
@@ -1386,18 +968,19 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
     }
     if (target == "/api/reactions/trigger") {
         if (!req.is_post) {
-            send_method_not_allowed(fd, "POST", req.origin.value, req.is_head);
+            send_method_not_allowed(fd, "POST", req.origin.value, req.is_head, kCorpSameSite);
             return RouteOutcome::Responded;
         }
         if (!is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)) {
-            send_cross_origin_forbidden(fd, req.origin.value, {}, false);
+            send_cross_origin_forbidden(fd, kCorpSameSite, false);
             return RouteOutcome::Responded;
         }
         if (!cfg_.reactions_enabled) {
             send_http_response(fd, {.status = "409 Conflict",
                                     .content_type = "application/json",
                                     .body = R"({"ok":false,"error":"reactions_disabled"})",
-                                    .origin = req.origin.value});
+                                    .origin = req.origin.value,
+                                    .extra_headers = kCorpSameSite});
             return RouteOutcome::Responded;
         }
         const auto name_param = find_query_param(req.line.query, "name");
@@ -1408,7 +991,8 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
                 fd, {.status = "400 Bad Request",
                      .content_type = "application/json",
                      .body = R"({"ok":false,"error":"invalid_reaction","valid":["thumbs_up","thumbs_down","balloons","confetti","fireworks","rain","hearts","lasers"]})",
-                     .origin = req.origin.value});
+                     .origin = req.origin.value,
+                     .extra_headers = kCorpSameSite});
             return RouteOutcome::Responded;
         }
         manual_reaction_req_.store(static_cast<int>(rk));
@@ -1416,7 +1000,8 @@ ObsServer::RouteOutcome ObsServer::handle_api_route(int fd, const HttpRequestCon
         send_http_response(fd, {.status = "200 OK",
                                 .content_type = "application/json",
                                 .body = body,
-                                .origin = req.origin.value});
+                                .origin = req.origin.value,
+                                .extra_headers = kCorpSameSite});
         return RouteOutcome::Responded;
     }
 
@@ -1445,7 +1030,7 @@ ObsServer::RouteOutcome ObsServer::handle_emoji_route(int fd, const HttpRequestC
 }
 
 void ObsServer::handle_client(int client_fd) {
-    UniqueFd fd(client_fd);
+    ScopedFd fd(client_fd);
 
     std::string raw_req;
     const HttpReadStatus read_status = read_http_request(fd.get(), raw_req);
@@ -1495,7 +1080,7 @@ void ObsServer::handle_client(int client_fd) {
         send_http_response(fd.get(), {.status = "400 Bad Request",
                                       .content_type = "text/plain",
                                       .body = "Bad Request",
-                                      .origin = req.origin.value,
+                                      .origin = {},
                                       .head_only = req.is_head});
         return;
     }
@@ -1503,13 +1088,17 @@ void ObsServer::handle_client(int client_fd) {
         send_http_response(fd.get(), {.status = "403 Forbidden",
                                       .content_type = "text/plain",
                                       .body = "Forbidden",
-                                      .origin = req.origin.value,
+                                      .origin = {},
                                       .head_only = req.is_head});
         return;
     }
 
     if (req.line.method == "OPTIONS") {
-        send_options_response(fd.get(), req.origin.value);
+        const std::string_view allowed_origin =
+            is_allowed_origin_for_request(req.origin, req.sec_fetch_site, req.host.value, cfg_)
+                ? req.origin.value
+                : std::string_view{};
+        send_options_response(fd.get(), allowed_origin);
         return;
     }
 

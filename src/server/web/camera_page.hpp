@@ -114,8 +114,10 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
   if (!SHAPES.includes(shape)) shape = "";
 
   function parseNum(raw, fallback) {
-    if (raw === null || raw === "") return fallback;
-    const v = parseFloat(raw);
+    if (typeof raw !== "string") return fallback;
+    const s = raw.trim();
+    if (s === "") return fallback;
+    const v = Number(s);
     return Number.isFinite(v) ? v : fallback;
   }
   function clamp(v, lo, hi) {
@@ -259,10 +261,10 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     }
     resizeFx();
     if (shape === "rounded") {
-      const px = Math.max(0, parseNum(radiusParam, 24));
+      const px = clamp(parseNum(radiusParam, 24), 0, 4096);
       stage.style.borderRadius = px + "px";
     } else if (!shape && radiusParam !== null && radiusParam !== "") {
-      const px = Math.max(0, parseNum(radiusParam, 0));
+      const px = clamp(parseNum(radiusParam, 0), 0, 4096);
       stage.style.borderRadius = px > 0 ? (px + "px") : "";
     } else {
       stage.style.borderRadius = "";
@@ -343,6 +345,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     if (cameraEnabled) {
       streamDelayMs = 500;
       startStream(true);
+      sseHadError = false;
     }
     if (!es) {
       sseDelayMs = 500;
@@ -939,12 +942,12 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!doctype html>
     if (ev && ev.persisted && !destroyed && !document.hidden) {
       streamDelayMs = 500;
       sseDelayMs = 500;
+      resizeFx();
       startStream();
       startDynamicMask();
       connectSse();
     }
   });
-  window.addEventListener("beforeunload", () => { destroyed = true; stopStream(); stopDynamicMask(); disconnectSse(); });
 
   window.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;

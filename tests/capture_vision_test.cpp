@@ -1,3 +1,4 @@
+#include "capture/capture_health.hpp"
 #include "capture/jpeg_encoder.hpp"
 #include "capture/v4l2_camera.hpp"
 #include "capture/video_worker.hpp"
@@ -282,16 +283,18 @@ int main() {
             CHECK(enc.encode_rgb(patterned.data(), 64, 64, 90, pat_jpg, err));
             CHECK(pat_jpg.size() > 64);
 
-            // Locate entropy-coded scan start right after SOS (0xFF 0xDA) header.
+            // Locate SOS (0xFF 0xDA) marker position and entropy-coded scan start right after SOS header.
+            size_t sos_pos = 0;
             size_t scan_start = 0;
             for (size_t i = 2; i + 4 < pat_jpg.size(); ++i) {
                 if (pat_jpg[i] == 0xFF && pat_jpg[i + 1] == 0xDA) {
                     const size_t sos_len = (static_cast<size_t>(pat_jpg[i + 2]) << 8) | pat_jpg[i + 3];
+                    sos_pos = i;
                     scan_start = i + 2 + sos_len;
                     break;
                 }
             }
-            CHECK(scan_start > 0 && scan_start + 32 < pat_jpg.size() - 2);
+            CHECK(sos_pos > 2 && scan_start > sos_pos && scan_start + 32 < pat_jpg.size() - 2);
 
             // Extraneous bytes immediately before EOI still decode cleanly (allowlisted UVC padding).
             std::vector<uint8_t> pat_padded(pat_jpg.begin(), pat_jpg.end() - 2);
@@ -316,12 +319,68 @@ int main() {
             CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
             CHECK(pat_out.data == pat_before.data);
 
-            // Unexpected marker mid-scan must also be rejected without mutating `out`.
+            // Corrupt Huffman codeword followed by trailing 0xd9 padding: pass 1 with
+            // TJFLAG_STOPONWARNING must catch the earlier Huffman error so trailing 0xd9
+            // padding cannot mask earlier scan corruption.
+            std::vector<uint8_t> bad_huff_plus_eoi_pad(bad_huff.begin(), bad_huff.end() - 2);
+            bad_huff_plus_eoi_pad.insert(bad_huff_plus_eoi_pad.end(), {0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0xD9});
+            err.clear();
+            CHECK(!decode_mjpeg_frame(nullptr, bad_huff_plus_eoi_pad.data(), bad_huff_plus_eoi_pad.size(),
+                                      64, 64, pat_out, err));
+            CHECK(err.find("JPEG decode error:") != std::string::npos);
+            CHECK(err.find("Huffman") != std::string::npos);
+            CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+            CHECK(pat_out.data == pat_before.data);
+
+            // DRI (Define Restart Interval, 0xFF 0xDD) + restart-marker (0xd0) corruption + truncation
+            // must fail closed (both truncated right after RST0 and with trailing 0xd9 padding).
+            {
+                std::vector<uint8_t> dri_corrupt;
+                dri_corrupt.insert(dri_corrupt.end(), pat_jpg.begin(),
+                                   pat_jpg.begin() + static_cast<std::ptrdiff_t>(sos_pos));
+                // Insert valid DRI segment: restart interval = 1 MCU (0xFF 0xDD 0x00 0x04 0x00 0x01)
+                dri_corrupt.insert(dri_corrupt.end(), {0xFF, 0xDD, 0x00, 0x04, 0x00, 0x01});
+                // Append SOS header + partial scan bytes + extraneous bytes before RST0 (0xFF 0xD0) + truncation
+                dri_corrupt.insert(dri_corrupt.end(),
+                                   pat_jpg.begin() + static_cast<std::ptrdiff_t>(sos_pos),
+                                   pat_jpg.begin() + static_cast<std::ptrdiff_t>(scan_start + 12));
+                dri_corrupt.insert(dri_corrupt.end(), {0xAA, 0xBB, 0xCC, 0xFF, 0xD0});
+
+                err.clear();
+                CHECK(!decode_mjpeg_frame(nullptr, dri_corrupt.data(), dri_corrupt.size(),
+                                          64, 64, pat_out, err));
+                CHECK(err.find("JPEG decode error:") != std::string::npos);
+                CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+                CHECK(pat_out.data == pat_before.data);
+
+                // Even with trailing extraneous bytes + EOI (0xd9) appended after the corrupted DRI scan
+                std::vector<uint8_t> dri_corrupt_eoi = dri_corrupt;
+                dri_corrupt_eoi.insert(dri_corrupt_eoi.end(), {0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0xD9});
+                err.clear();
+                CHECK(!decode_mjpeg_frame(nullptr, dri_corrupt_eoi.data(), dri_corrupt_eoi.size(),
+                                          64, 64, pat_out, err));
+                CHECK(err.find("JPEG decode error:") != std::string::npos);
+                CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+                CHECK(pat_out.data == pat_before.data);
+            }
+
+            // Extraneous bytes before a restart marker (0xd0..0xd7) must fail closed even
+            // though extraneous bytes before EOI (0xd9) are allowlisted.
             std::vector<uint8_t> corrupt_marker = pat_jpg;
             corrupt_marker[mid] = 0xFF;
             corrupt_marker[mid + 1] = 0xD0; // unexpected RST0 marker inside non-restart scan
             err.clear();
             CHECK(!decode_mjpeg_frame(nullptr, corrupt_marker.data(), corrupt_marker.size(), 64, 64, pat_out, err));
+            CHECK(err.find("JPEG decode error:") != std::string::npos);
+            CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
+            CHECK(pat_out.data == pat_before.data);
+
+            // Same unexpected RST0 marker followed by trailing 0xd9 padding must still fail closed.
+            std::vector<uint8_t> corrupt_rst_plus_eoi(corrupt_marker.begin(), corrupt_marker.end() - 2);
+            corrupt_rst_plus_eoi.insert(corrupt_rst_plus_eoi.end(), {0x11, 0x22, 0x33, 0x44, 0xFF, 0xD9});
+            err.clear();
+            CHECK(!decode_mjpeg_frame(nullptr, corrupt_rst_plus_eoi.data(), corrupt_rst_plus_eoi.size(),
+                                      64, 64, pat_out, err));
             CHECK(err.find("JPEG decode error:") != std::string::npos);
             CHECK(pat_out.width == pat_before.width && pat_out.height == pat_before.height);
             CHECK(pat_out.data == pat_before.data);
@@ -367,6 +426,17 @@ int main() {
             CHECK(loaded.width == orig_w && loaded.height == orig_h && loaded.data.size() == orig_sz);
         }
 
+        // Non-character device paths (regular file, directory) must be rejected by S_ISCHR before VIDIOC_QUERYCAP
+        {
+            V4L2Camera non_chr_cam;
+            std::string nc_err;
+            CHECK(!non_chr_cam.open(valid_path.string(), 640, 480, 30, nc_err));
+            CHECK(nc_err.find("not a character device") != std::string::npos);
+            CHECK(!non_chr_cam.open(tmp_dir.string(), 640, 480, 30, nc_err));
+            CHECK(nc_err.find("Cannot open") != std::string::npos ||
+                  nc_err.find("not a character device") != std::string::npos);
+        }
+
         std::error_code ec;
         std::filesystem::remove(valid_path, ec);
         std::filesystem::remove(empty_path, ec);
@@ -391,6 +461,13 @@ int main() {
         CHECK(!worker.start(&server, 64, -1, 80));
         CHECK(!worker.start(&server, AsyncVideoWorker::kMaxFrameDim + 1, 64, 80));
         CHECK(!worker.start(&server, 64, AsyncVideoWorker::kMaxFrameDim + 1, 80));
+        CHECK(!worker.is_running());
+
+        // Lazy framed_rgb_ allocation: starting at max dimensions (8192x8192 = 201 MiB if eager)
+        // must not eagerly allocate framed_rgb_ and must stop cleanly with zero idle waste.
+        CHECK(worker.start(&server, AsyncVideoWorker::kMaxFrameDim, AsyncVideoWorker::kMaxFrameDim, 80));
+        CHECK(worker.is_running());
+        worker.stop();
         CHECK(!worker.is_running());
 
         // Submit while stopped is a safe no-op
@@ -763,10 +840,19 @@ int main() {
                               false, 2, err));
                 const auto rf_faces = rf.detect_rgb(photo.data.data(), photo.width, photo.height, 0.45f);
                 CHECK(!rf_faces.empty());
+                const float rf_max_x = static_cast<float>(photo.width - 1);
+                const float rf_max_y = static_cast<float>(photo.height - 1);
                 for (const auto& f : rf_faces) {
                     CHECK(std::isfinite(f.x1) && std::isfinite(f.y1) &&
                           std::isfinite(f.x2) && std::isfinite(f.y2) &&
                           f.x2 > f.x1 && f.y2 > f.y1);
+                    CHECK(f.x1 >= 0.0f && f.y1 >= 0.0f && f.x2 <= rf_max_x && f.y2 <= rf_max_y);
+                    if (f.has_landmarks) {
+                        for (const auto& lm : f.landmarks) {
+                            CHECK(std::isfinite(lm.x) && std::isfinite(lm.y));
+                            CHECK(lm.x >= 0.0f && lm.y >= 0.0f && lm.x <= rf_max_x && lm.y <= rf_max_y);
+                        }
+                    }
                 }
             }
 
@@ -843,6 +929,146 @@ int main() {
                 CHECK(hd_real.detect_rgb(two_px.data(), 2, 2, 0.0f, 2).empty());
             }
         }
+    }
+
+    // 6. CaptureHealth pure failure-classification and reopen-budget state machine
+    {
+        // 6a. Slow transient errors: no log for errors 1..3, log at #4 (including now_ms == 0),
+        // rate-limited at 5000ms, reopen at #10.
+        CaptureHealth h;
+        CHECK(!h.needs_reopen());
+        for (int i = 1; i <= 3; ++i) {
+            const auto d = h.classify_grab_failure(0, 50, false);
+            CHECK(d.action == GrabFailureAction::Retry);
+            CHECK(d.backoff_ms == 0);
+            CHECK(!d.should_log);
+            CHECK(!h.needs_reopen());
+            CHECK(h.consecutive_errors() == i);
+            CHECK(h.consecutive_fast_errors() == 0);
+        }
+        {
+            const auto d4 = h.classify_grab_failure(0, 5, false); // exact threshold 5ms is slow
+            CHECK(d4.action == GrabFailureAction::Retry);
+            CHECK(d4.backoff_ms == 0);
+            CHECK(d4.should_log);
+            const auto d5 = h.classify_grab_failure(4999, 50, false);
+            CHECK(d5.action == GrabFailureAction::Retry);
+            CHECK(!d5.should_log);
+            const auto d6 = h.classify_grab_failure(5000, 50, false);
+            CHECK(d6.action == GrabFailureAction::Retry);
+            CHECK(d6.should_log);
+        }
+        for (int i = 7; i <= 9; ++i) {
+            const auto d = h.classify_grab_failure(5100 + i, 20, false);
+            CHECK(d.action == GrabFailureAction::Retry);
+            CHECK(d.backoff_ms == 0);
+            CHECK(!h.needs_reopen());
+        }
+        {
+            const auto d10 = h.classify_grab_failure(10000, 20, false);
+            CHECK(d10.action == GrabFailureAction::Reopen);
+            CHECK(d10.backoff_ms == 0);
+            CHECK(d10.should_log);
+            CHECK(h.needs_reopen());
+        }
+
+        // 6b. Fast failures (< 5ms) ramp backoff 25ms..225ms and reopen on #10;
+        // a slow failure resets fast streak while keeping total consecutive error count.
+        CaptureHealth fast;
+        for (int i = 1; i <= 3; ++i) {
+            const auto d = fast.classify_grab_failure(1000 + i, i == 1 ? -1 : 4, false);
+            CHECK(d.action == GrabFailureAction::Retry);
+            CHECK(d.backoff_ms == 25 * i);
+            CHECK(d.should_log == (i == 1));
+            CHECK(fast.consecutive_fast_errors() == i);
+        }
+        {
+            const auto slow_break = fast.classify_grab_failure(1100, 5, false);
+            CHECK(slow_break.action == GrabFailureAction::Retry);
+            CHECK(slow_break.backoff_ms == 0);
+            CHECK(fast.consecutive_errors() == 4);
+            CHECK(fast.consecutive_fast_errors() == 0);
+        }
+        for (int i = 5; i <= 9; ++i) {
+            const auto d = fast.classify_grab_failure(1200 + i, 0, false);
+            CHECK(d.action == GrabFailureAction::Retry);
+            CHECK(d.backoff_ms == 25 * (i - 4));
+            CHECK(fast.consecutive_errors() == i);
+            CHECK(!fast.needs_reopen());
+        }
+        {
+            const auto d10 = fast.classify_grab_failure(1300, 0, false);
+            CHECK(d10.action == GrabFailureAction::Reopen);
+            CHECK(fast.needs_reopen());
+        }
+
+        // 6c. Immediate disconnect triggers Reopen on the first failure;
+        // reopen backoff ramps 250/500/750/1000ms and exhausts after 15 attempts.
+        CaptureHealth disc;
+        const auto dd = disc.classify_grab_failure(100, 500, true);
+        CHECK(dd.action == GrabFailureAction::Reopen);
+        CHECK(dd.should_log);
+        CHECK(disc.needs_reopen());
+
+        const int64_t expected_backoffs[5] = {250, 500, 750, 1000, 1000};
+        for (int attempt = 0; attempt < CaptureHealth::kMaxReopenAttempts; ++attempt) {
+            const auto plan = disc.plan_reopen(100 + attempt * 100);
+            CHECK(plan.action == ReopenAction::Reopen);
+            CHECK(plan.backoff_ms == expected_backoffs[std::min(attempt, 4)]);
+            const bool logged = disc.record_reopen_failure(150 + attempt * 100);
+            CHECK(!logged); // still within 5000ms of t=100 log
+            CHECK(disc.needs_reopen());
+            CHECK(disc.reopen_attempts() == attempt + 1);
+        }
+        {
+            const auto exhausted = disc.plan_reopen(2000);
+            CHECK(exhausted.action == ReopenAction::FatalExit);
+            CHECK(exhausted.backoff_ms == 0);
+        }
+
+        // 6d. Fatal time window (30000ms) triggers FatalExit even with < 15 attempts and now_ms == 0 start.
+        CaptureHealth windowed;
+        CHECK(windowed.plan_reopen(0).action == ReopenAction::Reopen);
+        CHECK(windowed.record_reopen_failure(0));
+        const auto before_limit = windowed.plan_reopen(29999);
+        CHECK(before_limit.action == ReopenAction::Reopen);
+        CHECK(before_limit.backoff_ms == 500);
+        const auto at_limit = windowed.plan_reopen(30000);
+        CHECK(at_limit.action == ReopenAction::FatalExit);
+
+        // 6e. Reopen-then-fail loop keeps reopen_attempts and fatal window until record_success().
+        CaptureHealth flap;
+        for (int attempt = 0; attempt < CaptureHealth::kMaxReopenAttempts; ++attempt) {
+            CHECK(flap.classify_grab_failure(1000 + attempt * 10, 0, true).action ==
+                  GrabFailureAction::Reopen);
+            CHECK(flap.plan_reopen(1000 + attempt * 10).action == ReopenAction::Reopen);
+            flap.record_reopen_success();
+            CHECK(!flap.needs_reopen());
+            CHECK(flap.consecutive_errors() == 0);
+            CHECK(flap.consecutive_fast_errors() == 0);
+            CHECK(flap.reopen_attempts() == attempt + 1);
+        }
+        CHECK(flap.classify_grab_failure(2000, 0, true).action == GrabFailureAction::Reopen);
+        CHECK(flap.plan_reopen(2000).action == ReopenAction::FatalExit);
+
+        // record_success() resets error/reopen budgets while preserving log rate limit.
+        flap.record_success();
+        CHECK(!flap.needs_reopen());
+        CHECK(flap.consecutive_errors() == 0);
+        CHECK(flap.consecutive_fast_errors() == 0);
+        CHECK(flap.reopen_attempts() == 0);
+        const auto fresh_plan = flap.plan_reopen(2500);
+        CHECK(fresh_plan.action == ReopenAction::Reopen);
+        CHECK(fresh_plan.backoff_ms == 250);
+        CHECK(!flap.should_log(2500)); // still within 5000ms of t=1000 log
+        CHECK(flap.should_log(6000));
+
+        // 6f. Backwards / extreme timestamps do not overflow or trip fatal window prematurely.
+        CaptureHealth extreme;
+        CHECK(extreme.plan_reopen(std::numeric_limits<int64_t>::max() - 10).action == ReopenAction::Reopen);
+        CHECK(extreme.plan_reopen(std::numeric_limits<int64_t>::min()).action == ReopenAction::Reopen);
+        CHECK(extreme.should_log(std::numeric_limits<int64_t>::max() - 10));
+        CHECK(!extreme.should_log(std::numeric_limits<int64_t>::min()));
     }
 
     std::cout << "All capture, V4L2/TurboJPEG, AsyncVideoWorker, and ncnn vision tests passed!\n";

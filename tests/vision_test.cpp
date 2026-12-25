@@ -1,3 +1,4 @@
+#include "test_macros.hpp"
 #include "vision/emotion.hpp"
 #include "vision/face_detector.hpp"
 #include "vision/hand_detector.hpp"
@@ -13,14 +14,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
 
 namespace {
 
@@ -78,6 +71,53 @@ int main() {
         CHECK(!cfg_lo.use_vulkan && cfg_lo.cpu_threads == 1);
         const auto cfg_hi = resolve_ncnn_backend(false, 99999);
         CHECK(!cfg_hi.use_vulkan && cfg_hi.cpu_threads == 64);
+
+        // is_valid_rgb24_dims boundary & 2D int32 multiplication overflow checks
+        constexpr int kMaxRgbDim = std::numeric_limits<int>::max() / 3;
+        CHECK(!is_valid_rgb24_dims(0, 64));
+        CHECK(!is_valid_rgb24_dims(64, 0));
+        CHECK(!is_valid_rgb24_dims(-1, 64));
+        CHECK(!is_valid_rgb24_dims(64, -1));
+        CHECK(!is_valid_rgb24_dims(std::numeric_limits<int>::min(), 1));
+        CHECK(!is_valid_rgb24_dims(std::numeric_limits<int>::max(), 1));
+        CHECK(is_valid_rgb24_dims(1, 1));
+        CHECK(is_valid_rgb24_dims(kMaxRgbDim, 1));
+        CHECK(!is_valid_rgb24_dims(kMaxRgbDim + 1, 1));
+        CHECK(is_valid_rgb24_dims(1, kMaxRgbDim));
+        CHECK(!is_valid_rgb24_dims(1, kMaxRgbDim + 1));
+        // 26754^2 * 3 = 2,147,329,548 <= INT_MAX; 26755^2 * 3 = 2,147,490,075 > INT_MAX
+        CHECK(is_valid_rgb24_dims(26754, 26754));
+        CHECK(!is_valid_rgb24_dims(26755, 26755));
+        CHECK(!is_valid_rgb24_dims(30000, 30000));
+
+        // load_ncnn_net_with_probe helper: probe failure reports component + model name; success runs probe
+        {
+            ncnn::Net test_net;
+            std::string perr;
+            int load_calls = 0;
+            int probe_calls = 0;
+            CHECK(!load_ncnn_net_with_probe(
+                test_net, {"Test component", "dummy_model", false, 2},
+                [&](std::string&) {
+                    ++load_calls;
+                    return true;
+                },
+                [&]() {
+                    ++probe_calls;
+                    return false;
+                },
+                perr));
+            CHECK(load_calls == 1 && probe_calls == 1);
+            CHECK(perr == "Test component inference probe failed for dummy_model");
+
+            perr.clear();
+            CHECK(load_ncnn_net_with_probe(
+                test_net, {"Test component", "dummy_model", false, 2},
+                [&](std::string&) { return true; },
+                [&]() { return true; },
+                perr));
+            CHECK(perr.empty());
+        }
 
         // Tensor validation & logical element count helper (vs alignment-padded Mat::total())
         ncnn::Mat empty_m;
@@ -264,11 +304,13 @@ int main() {
         CHECK(fd.is_loaded());
         CHECK(fd.backend_label().find("ncnn CPU 1T") != std::string::npos);
 
-        // Null / zero / negative dims, 1x1/2x2 images, & non-finite thresholds on loaded detector return safely
+        // Null / zero / negative / int32-overflow dims, 1x1/2x2 images, & non-finite thresholds return safely
         CHECK(fd.detect_rgb(nullptr, 64, 64).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 0, 64).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 0).empty());
         CHECK(fd.detect_rgb(rgb64.data(), -10, 64).empty());
+        CHECK(fd.detect_rgb(rgb64.data(), 30000, 30000).empty());
+        CHECK(fd.detect_rgb(rgb64.data(), std::numeric_limits<int>::max() / 3 + 1, 1).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::quiet_NaN(), 0.4f).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, 0.45f, std::numeric_limits<float>::quiet_NaN()).empty());
         CHECK(fd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::infinity(), 0.4f).empty());
@@ -341,6 +383,8 @@ int main() {
         CHECK(bad1.top_index == 5 && bad1.top_confidence == 0.0f);
         auto bad2 = ec.predict_roi_rgb(rgb64.data(), 64, -1, 0, 0, 64, 64);
         CHECK(bad2.top_index == 5 && bad2.top_confidence == 0.0f);
+        auto bad3 = ec.predict_roi_rgb(rgb64.data(), 30000, 30000, 0, 0, 64, 64);
+        CHECK(bad3.top_index == 5 && bad3.top_confidence == 0.0f);
 
         // Bounded EmbeddedModelData overload (non-NUL-terminated param) and model_name_ clear on failure
         const std::vector<unsigned char> non_nul_param(param_txt.begin(), param_txt.end());
@@ -390,7 +434,10 @@ int main() {
         CHECK(hd.detect_rgb(nullptr, 64, 64).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 0, 64).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 0).empty());
+        CHECK(hd.detect_rgb(rgb64.data(), 30000, 30000).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, 0.5f, 0).empty());
+        // Huge max_hands must not OOM in nms_palm_regions() reserve()
+        (void)hd.detect_rgb(rgb64.data(), 64, 64, 0.0f, std::numeric_limits<int>::max());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, std::numeric_limits<float>::quiet_NaN(), 2).empty());
         CHECK(hd.detect_rgb(rgb64.data(), 64, 64, -std::numeric_limits<float>::infinity(), 2).empty());
         // palm_thres > 1.0f early-returns empty; boundary thresholds 1.0f and < 0.0f remain safe
@@ -400,11 +447,17 @@ int main() {
         (void)hd.detect_rgb(rgb64.data(), 64, 64, -0.5f, 2);
         std::vector<uint8_t> one_px(3, 128);
         std::vector<uint8_t> two_px(2 * 2 * 3, 180);
+        std::vector<uint8_t> three_px(3 * 3 * 3, 180);
+        std::vector<uint8_t> four_px(4 * 4 * 3, 180);
         (void)hd.detect_rgb(one_px.data(), 1, 1, 0.0f, 2);
         (void)hd.detect_rgb(two_px.data(), 2, 2, 0.0f, 2);
+        (void)hd.detect_rgb(three_px.data(), 3, 3, 0.0f, 2);
+        (void)hd.detect_rgb(four_px.data(), 4, 4, 0.0f, 2);
         (void)hd.detect_rgb(rgb64.data(), 64, 64);
 
-        // Exercise both interior branchless and boundary-clamped warp_quad paths on a larger image
+        // Exercise both interior branchless and boundary-clamped warp_quad paths on a larger image,
+        // plus edge-adjacent hand warp quads right against 0 and width-1 / height-1 (3x192, 192x3,
+        // 4x192, 192x4, and 192x192 border strips with palm_thres=0.0f and max_hands=INT_MAX).
         std::vector<uint8_t> rgb320(320 * 240 * 3);
         for (size_t i = 0; i < rgb320.size(); ++i) {
             rgb320[i] = static_cast<uint8_t>((i * 37) & 0xFF);
@@ -414,6 +467,46 @@ int main() {
             CHECK(std::isfinite(h.cx) && std::isfinite(h.cy) && std::isfinite(h.size));
             for (const auto& pt : h.points) {
                 CHECK(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z));
+            }
+        }
+
+        // Edge-adjacent warp quads near x=0, x=width-1, y=0, y=height-1 under ASan/UBSan
+        {
+            struct EdgeGeom {
+                int w;
+                int h;
+            };
+            const EdgeGeom edge_geoms[] = {
+                {3, 192},
+                {192, 3},
+                {4, 192},
+                {192, 4},
+                {192, 192},
+            };
+            for (const auto& g : edge_geoms) {
+                std::vector<uint8_t> edge_img(static_cast<size_t>(g.w) * static_cast<size_t>(g.h) * 3, 20);
+                for (int y = 0; y < g.h; ++y) {
+                    for (int x = 0; x < g.w; ++x) {
+                        const bool on_edge = (x < 2 || x >= g.w - 2 || y < 2 || y >= g.h - 2);
+                        if (on_edge) {
+                            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(g.w) +
+                                                static_cast<size_t>(x)) * 3;
+                            edge_img[idx + 0] = 235;
+                            edge_img[idx + 1] = 190;
+                            edge_img[idx + 2] = 155;
+                        }
+                    }
+                }
+                const int edge_max_hands = (g.w == 3 && g.h == 192)
+                                               ? std::numeric_limits<int>::max()
+                                               : 16;
+                const auto edge_hands = hd.detect_rgb(edge_img.data(), g.w, g.h, 0.0f, edge_max_hands);
+                for (const auto& h : edge_hands) {
+                    CHECK(std::isfinite(h.cx) && std::isfinite(h.cy) && std::isfinite(h.size));
+                    for (const auto& pt : h.points) {
+                        CHECK(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z));
+                    }
+                }
             }
         }
 

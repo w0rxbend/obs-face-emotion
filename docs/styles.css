@@ -1170,25 +1170,23 @@ code, pre {
 }
 
 .code-block {
-  position: relative;
-  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px 12px 16px;
   border-radius: 12px;
   background: rgba(6, 10, 19, 0.96);
   border: 1px solid var(--border);
-  overflow-x: auto;
 }
 
 .code-block pre {
+  flex: 1;
+  min-width: 0;
   font-size: 0.82rem;
   line-height: 1.65;
   color: #e2e8f0;
-  padding-right: 72px;
-}
-
-.code-block .copy-btn {
-  position: absolute;
-  top: 10px;
-  right: 10px;
+  overflow-x: auto;
 }
 
 .preset-note {

@@ -607,6 +607,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
   const SVG_RETRY_COOLDOWN_MS = 2000;
   let currentEmotion = "";
   let renderedEmotion = "";
+  let pendingSvgEmotion = "";
   let currentEmotionClass = "emo-Neutral";
   let es = null;
   let connGen = 0;
@@ -744,6 +745,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
 
   function renderEmotionGraphic(emo, fallbackEmoji) {
     if (unicodeMode) {
+      pendingSvgEmotion = "";
       emojiWrap.classList.add("unicode");
       emojiWrap.textContent = UNICODE_EMOJI[emo] || fallbackEmoji || "😐";
       renderedEmotion = emo;
@@ -752,6 +754,7 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
     const safeName = EMOTION_SET.has(emo) ? emo : "Neutral";
     const cached = svgCache.get(safeName);
     if (cached) {
+      pendingSvgEmotion = "";
       emojiWrap.classList.remove("unicode");
       emojiWrap.replaceChildren(document.importNode(cached, true));
       renderedEmotion = emo;
@@ -762,8 +765,11 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
         emojiWrap.textContent = fallbackText;
       }
       renderedEmotion = "";
+      if (pendingSvgEmotion === emo) return;
+      pendingSvgEmotion = emo;
       ensureSvg(safeName).then((root) => {
-        if (!destroyed && currentEmotion === emo && root) {
+        if (pendingSvgEmotion === emo) pendingSvgEmotion = "";
+        if (!destroyed && currentEmotion === emo && renderedEmotion !== emo && root) {
           emojiWrap.classList.remove("unicode");
           emojiWrap.replaceChildren(document.importNode(root, true));
           renderedEmotion = emo;
@@ -944,7 +950,6 @@ inline constexpr std::string_view kEmotionPageHtml = R"HTML(<!doctype html>
       connect();
     }
   });
-  window.addEventListener("beforeunload", () => { destroyed = true; cancelPositionRaf(); disconnect(); });
 
   if (debugMode) {
     window.addEventListener("keydown", (e) => {

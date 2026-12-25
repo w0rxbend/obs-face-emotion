@@ -85,8 +85,10 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
   if (!PALETTE_KEYS.includes(paletteKey)) paletteKey = "fire";
 
   function parseNum(raw, fallback) {
-    if (raw === null || raw === "") return fallback;
-    const v = parseFloat(raw);
+    if (typeof raw !== "string") return fallback;
+    const s = raw.trim();
+    if (s === "") return fallback;
+    const v = Number(s);
     return Number.isFinite(v) ? v : fallback;
   }
   function clamp(v, lo, hi) {
@@ -957,11 +959,11 @@ inline constexpr std::string_view kMaskPageHtml = R"HTML(<!doctype html>
     if (ev && ev.persisted && !destroyed && !document.hidden) {
       frameDelayMs = 500;
       emoDelayMs = 500;
+      resize();
       connectSse();
       startLoop();
     }
   });
-  window.addEventListener("beforeunload", () => { destroyed = true; stopLoop(); disconnectSse(); });
 
   connectSse();
   startLoop();

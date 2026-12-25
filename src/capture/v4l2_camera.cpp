@@ -69,15 +69,53 @@ bool contains_icase(std::string_view haystack, std::string_view needle) {
     return false;
 }
 
-bool is_tj_decode_failure(tjhandle handle, std::string& msg_out) {
+bool is_tj_header_failure(tjhandle handle, std::string& msg_out) {
     const int code = tjGetErrorCode(handle);
     const char* raw = tjGetErrorStr2(handle);
     msg_out = raw ? raw : "unknown TurboJPEG error";
     if (code != TJERR_WARNING) {
         return true;
     }
-    // Allowlist only benign UVC padding warnings; fail closed on corrupt/truncated warnings.
-    if (contains_icase(msg_out, "extraneous bytes before marker")) {
+    // Header-stage: allow benign UVC padding warnings before header markers.
+    return !contains_icase(msg_out, "extraneous bytes before marker");
+}
+
+bool is_tj_eoi_padding_warning(tjhandle handle, std::string& msg_out) {
+    const int code = tjGetErrorCode(handle);
+    const char* raw = tjGetErrorStr2(handle);
+    msg_out = raw ? raw : "unknown TurboJPEG error";
+    // Decode-stage: allowlist ONLY trailing UVC padding immediately before EOI (0xd9);
+    // fail closed on restart markers (0xd0..0xd7) or any other warning.
+    return code == TJERR_WARNING &&
+           contains_icase(msg_out, "extraneous bytes before marker 0xd9");
+}
+
+inline bool is_jpeg_pixfmt(uint32_t pixfmt) {
+    return pixfmt == V4L2_PIX_FMT_MJPEG || pixfmt == V4L2_PIX_FMT_JPEG;
+}
+
+uint32_t round_v4l2_fps(uint32_t numerator, uint32_t denominator) {
+    if (numerator == 0 || denominator == 0) {
+        return 0;
+    }
+    const uint64_t num = numerator;
+    const uint64_t den = denominator;
+    const uint64_t rounded = (den + num / 2) / num;
+    return static_cast<uint32_t>(std::clamp<uint64_t>(
+        rounded, static_cast<uint64_t>(kMinFps), static_cast<uint64_t>(kMaxFps)));
+}
+
+bool is_valid_v4l2_buffer(const v4l2_buffer& buf, size_t mapped_len, std::string& reason) {
+    if ((buf.flags & V4L2_BUF_FLAG_ERROR) != 0) {
+        reason = "V4L2 buffer flagged with V4L2_BUF_FLAG_ERROR";
+        return false;
+    }
+    if (buf.bytesused == 0) {
+        reason = "V4L2 buffer is empty (bytesused == 0)";
+        return false;
+    }
+    if (buf.bytesused > mapped_len) {
+        reason = "V4L2 buffer bytesused exceeds mapped buffer length";
         return false;
     }
     return true;
@@ -118,7 +156,7 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
     if (tjDecompressHeader3(active_tj, src, static_cast<unsigned long>(len),
                             &jw, &jh, &subsamp, &colorspace) != 0) {
         std::string tj_msg;
-        if (is_tj_decode_failure(active_tj, tj_msg)) {
+        if (is_tj_header_failure(active_tj, tj_msg)) {
             err = "JPEG header error: " + tj_msg;
             return false;
         }
@@ -137,12 +175,28 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
 #ifdef TJFLAG_LIMITSCANS
     decode_flags |= TJFLAG_LIMITSCANS;
 #endif
+    int strict_flags = decode_flags;
+#ifdef TJFLAG_STOPONWARNING
+    strict_flags |= TJFLAG_STOPONWARNING;
+#endif
+    // Pass 1 stops on the first warning so earlier scan corruption cannot be masked
+    // by trailing 0xd9 padding. Only retry when pass 1 stops specifically on 0xd9 padding.
     if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
-                      scratch.data(), jw, 0, jh, TJPF_RGB, decode_flags) != 0) {
+                      scratch.data(), jw, 0, jh, TJPF_RGB, strict_flags) != 0) {
         std::string tj_msg;
-        if (is_tj_decode_failure(active_tj, tj_msg)) {
+        if (!is_tj_eoi_padding_warning(active_tj, tj_msg)) {
             err = "JPEG decode error: " + tj_msg;
             return false;
+        }
+        // Zero-fill scratch before retry to prevent stale-frame pixel carry-over.
+        std::fill(scratch.begin(), scratch.end(), uint8_t{0});
+        if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
+                          scratch.data(), jw, 0, jh, TJPF_RGB, decode_flags) != 0) {
+            std::string retry_msg;
+            if (!is_tj_eoi_padding_warning(active_tj, retry_msg)) {
+                err = "JPEG decode error: " + retry_msg;
+                return false;
+            }
         }
     }
     out.width = jw;
@@ -238,12 +292,17 @@ std::vector<VideoDeviceInfo> list_video_devices() {
     std::vector<VideoDeviceInfo> result;
     for (const auto& node : nodes) {
         const std::string& dev_path = node.path;
-        int raw_fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        int raw_fd = ::open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
         if (raw_fd < 0) {
-            raw_fd = ::open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            raw_fd = ::open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
             if (raw_fd < 0) continue;
         }
         FdGuard fd(raw_fd);
+
+        struct stat st{};
+        if (::fstat(fd.fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+            continue;
+        }
 
         v4l2_capability cap{};
         if (xioctl(fd.fd, VIDIOC_QUERYCAP, &cap) == 0 &&
@@ -281,7 +340,7 @@ bool decode_mjpeg_frame(void* tj_handle, const uint8_t* src, size_t len,
 }
 
 bool load_jpeg_file(const std::string& path, FrameRGB& out, std::string& err) {
-    FdGuard fd(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    FdGuard fd(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY));
     if (fd.fd < 0) {
         const int err_no = errno;
         err = "Failed to open JPEG file: " + path + " (" + format_errno(err_no) + ")";
@@ -386,36 +445,9 @@ V4L2Camera::~V4L2Camera() {
     close();
 }
 
-bool V4L2Camera::open(const std::string& device_path, int req_width, int req_height, int req_fps, std::string& err) {
-    close();
-
-    if (req_width <= 0 || req_height <= 0 || req_fps <= 0) {
-        err = "Invalid requested camera parameters (width, height, and fps must be > 0)";
-        return false;
-    }
-
-    fd_ = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fd_ < 0) {
-        const int err_no = errno;
-        err = "Cannot open " + device_path + ": " + format_errno(err_no);
-        return false;
-    }
-
-    v4l2_capability cap{};
-    if (xioctl(fd_, VIDIOC_QUERYCAP, &cap) != 0) {
-        const int err_no = errno;
-        err = "VIDIOC_QUERYCAP failed on " + device_path + ": " + format_errno(err_no);
-        close();
-        return false;
-    }
-    if (!has_v4l2_streaming_capture_caps(cap)) {
-        err = "Device does not support V4L2 streaming video capture: " + device_path;
-        close();
-        return false;
-    }
-
-    // Prefer MJPEG for high-FPS USB webcams, fallback to YUYV.
-    const uint32_t candidates[] = {V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YUYV};
+bool V4L2Camera::negotiate_format(const std::string& device_path, int req_width, int req_height, std::string& err) {
+    // Prefer MJPEG/JPEG for high-FPS USB webcams, fallback to YUYV.
+    const uint32_t candidates[] = {V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_JPEG, V4L2_PIX_FMT_YUYV};
     v4l2_format active_fmt{};
     bool fmt_ok = false;
     for (uint32_t cand : candidates) {
@@ -437,14 +469,12 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         if (xioctl(fd_, VIDIOC_G_FMT, &fmt) != 0) {
             const int err_no = errno;
             err = "Failed to negotiate V4L2 format on " + device_path + ": " + format_errno(err_no);
-            close();
             return false;
         }
         active_fmt = fmt;
-        if (active_fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG &&
+        if (!is_jpeg_pixfmt(active_fmt.fmt.pix.pixelformat) &&
             active_fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
             err = "Unsupported V4L2 pixel format: " + fourcc_to_string(active_fmt.fmt.pix.pixelformat);
-            close();
             return false;
         }
     }
@@ -453,7 +483,6 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         active_fmt.fmt.pix.width > static_cast<uint32_t>(kMaxImageDim) ||
         active_fmt.fmt.pix.height > static_cast<uint32_t>(kMaxImageDim)) {
         err = "Invalid negotiated V4L2 dimensions on " + device_path;
-        close();
         return false;
     }
 
@@ -466,7 +495,10 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     } else {
         bytesperline_ = active_fmt.fmt.pix.bytesperline;
     }
+    return true;
+}
 
+void V4L2Camera::negotiate_fps(int req_fps) {
     const int clamped_req_fps = std::clamp(req_fps, kMinFps, kMaxFps);
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -475,14 +507,15 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     if (xioctl(fd_, VIDIOC_S_PARM, &parm) == 0 &&
         parm.parm.capture.timeperframe.numerator > 0 &&
         parm.parm.capture.timeperframe.denominator > 0) {
-        const uint32_t negotiated_fps =
-            parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
-        fps_ = static_cast<int>(std::clamp<uint32_t>(
-            negotiated_fps, static_cast<uint32_t>(kMinFps), static_cast<uint32_t>(kMaxFps)));
+        fps_ = static_cast<int>(round_v4l2_fps(
+            parm.parm.capture.timeperframe.numerator,
+            parm.parm.capture.timeperframe.denominator));
     } else {
         fps_ = clamped_req_fps;
     }
+}
 
+bool V4L2Camera::map_capture_buffers(std::string& err) {
     v4l2_requestbuffers req{};
     req.count = 4;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -490,13 +523,11 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     if (xioctl(fd_, VIDIOC_REQBUFS, &req) != 0) {
         const int err_no = errno;
         err = "VIDIOC_REQBUFS failed: " + format_errno(err_no);
-        close();
         return false;
     }
     if (req.count < 2 || req.count > kMaxV4L2Buffers) {
         err = "VIDIOC_REQBUFS allocated invalid buffer count (" + std::to_string(req.count) +
               ", expected 2.." + std::to_string(kMaxV4L2Buffers) + ")";
-        close();
         return false;
     }
 
@@ -509,12 +540,10 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         if (xioctl(fd_, VIDIOC_QUERYBUF, &buf) != 0) {
             const int err_no = errno;
             err = "VIDIOC_QUERYBUF failed: " + format_errno(err_no);
-            close();
             return false;
         }
         if (buf.length == 0) {
             err = "VIDIOC_QUERYBUF returned empty buffer length";
-            close();
             return false;
         }
         if (pixfmt_ == V4L2_PIX_FMT_YUYV) {
@@ -523,7 +552,6 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
                 uh > std::numeric_limits<size_t>::max() / bytesperline_ ||
                 static_cast<size_t>(buf.length) < uh * bytesperline_) {
                 err = "VIDIOC_QUERYBUF buffer length smaller than YUYV frame size";
-                close();
                 return false;
             }
         }
@@ -531,17 +559,73 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
         if (ptr == MAP_FAILED) {
             const int err_no = errno;
             err = "mmap failed: " + format_errno(err_no);
-            close();
             return false;
         }
         buffers_[i] = {ptr, buf.length};
     }
+    return true;
+}
 
-    for (uint32_t i = 0; i < req.count; ++i) {
+bool V4L2Camera::open(const std::string& device_path, int req_width, int req_height, int req_fps, std::string& err) {
+    close();
+
+    if (req_width <= 0 || req_height <= 0 || req_fps <= 0) {
+        err = "Invalid requested camera parameters (width, height, and fps must be > 0)";
+        return false;
+    }
+
+    struct OpenCleanupGuard {
+        V4L2Camera* cam = nullptr;
+        bool committed = false;
+        ~OpenCleanupGuard() {
+            if (cam && !committed) {
+                cam->close();
+            }
+        }
+    };
+    OpenCleanupGuard cleanup{this, false};
+
+    fd_ = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd_ < 0) {
+        const int err_no = errno;
+        err = "Cannot open " + device_path + ": " + format_errno(err_no);
+        return false;
+    }
+
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0) {
+        const int err_no = errno;
+        err = "fstat failed on " + device_path + ": " + format_errno(err_no);
+        return false;
+    }
+    if (!S_ISCHR(st.st_mode)) {
+        err = "Device is not a character device: " + device_path;
+        return false;
+    }
+
+    v4l2_capability cap{};
+    if (xioctl(fd_, VIDIOC_QUERYCAP, &cap) != 0) {
+        const int err_no = errno;
+        err = "VIDIOC_QUERYCAP failed on " + device_path + ": " + format_errno(err_no);
+        return false;
+    }
+    if (!has_v4l2_streaming_capture_caps(cap)) {
+        err = "Device does not support V4L2 streaming video capture: " + device_path;
+        return false;
+    }
+
+    if (!negotiate_format(device_path, req_width, req_height, err)) {
+        return false;
+    }
+    negotiate_fps(req_fps);
+    if (!map_capture_buffers(err)) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(buffers_.size()); ++i) {
         int q_err = 0;
         if (!requeue_buffer(i, &q_err)) {
             err = "VIDIOC_QBUF failed: " + format_errno(q_err);
-            close();
             return false;
         }
     }
@@ -550,19 +634,19 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     if (xioctl(fd_, VIDIOC_STREAMON, &type) != 0) {
         const int err_no = errno;
         err = "VIDIOC_STREAMON failed: " + format_errno(err_no);
-        close();
         return false;
     }
     streaming_ = true;
 
-    if (pixfmt_ == V4L2_PIX_FMT_MJPEG) {
+    if (is_jpeg_pixfmt(pixfmt_)) {
         tj_handle_ = tjInitDecompress();
         if (!tj_handle_) {
             err = "tjInitDecompress failed";
-            close();
             return false;
         }
     }
+
+    cleanup.committed = true;
     return true;
 }
 
@@ -634,10 +718,14 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
     pollfd pfd{};
     pfd.fd = fd_;
     pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, timeout_ms);
-    if (pr <= 0) {
+    const int pr = ::poll(&pfd, 1, std::max(0, timeout_ms));
+    if (pr == 0) {
+        err = "Camera poll timeout";
+        return false;
+    }
+    if (pr < 0) {
         const int err_no = errno;
-        err = (pr == 0) ? "Camera poll timeout" : ("Camera poll error: " + format_errno(err_no));
+        err = "Camera poll error: " + format_errno(err_no);
         return false;
     }
     if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
@@ -650,9 +738,10 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
         return false;
     }
 
-    // Drain up to buffers_.size() queued buffers to grab the freshest frame without livelocking.
+    // Drain up to buffers_.size() queued buffers to grab the freshest valid frame without livelocking.
     v4l2_buffer latest{};
     bool got = false;
+    std::string last_bad_reason;
     const size_t max_drain = buffers_.size();
     for (size_t drained = 0; drained < max_drain; ++drained) {
         v4l2_buffer buf{};
@@ -677,6 +766,24 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
             err = "V4L2 returned out-of-range buffer index";
             return false;
         }
+        if (got && buf.index == latest.index) {
+            (void)requeue_buffer(latest.index);
+            err = "V4L2 returned duplicate dequeued buffer index";
+            return false;
+        }
+        // Validate newly dequeued buffer BEFORE requeuing `latest` so a bad newer buffer
+        // cannot discard an already-valid `latest` frame.
+        if (!is_valid_v4l2_buffer(buf, buffers_[buf.index].length, last_bad_reason)) {
+            int q_err = 0;
+            if (!requeue_buffer(buf.index, &q_err)) {
+                if (got) {
+                    (void)requeue_buffer(latest.index);
+                }
+                err = "VIDIOC_QBUF failed while draining: " + format_errno(q_err);
+                return false;
+            }
+            continue;
+        }
         if (got) {
             int q_err = 0;
             if (!requeue_buffer(latest.index, &q_err)) {
@@ -690,29 +797,15 @@ bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
     }
 
     if (!got) {
-        err = "No frame ready";
+        err = last_bad_reason.empty() ? "No frame ready" : last_bad_reason;
         return false;
     }
 
     const auto& mbuf = buffers_[latest.index];
-    if ((latest.flags & V4L2_BUF_FLAG_ERROR) != 0 ||
-        latest.bytesused == 0 ||
-        latest.bytesused > mbuf.length) {
-        if ((latest.flags & V4L2_BUF_FLAG_ERROR) != 0) {
-            err = "V4L2 buffer flagged with V4L2_BUF_FLAG_ERROR";
-        } else if (latest.bytesused == 0) {
-            err = "V4L2 buffer is empty (bytesused == 0)";
-        } else {
-            err = "V4L2 buffer bytesused exceeds mapped buffer length";
-        }
-        (void)requeue_buffer(latest.index);
-        return false;
-    }
-
     const auto* src = static_cast<const uint8_t*>(mbuf.start);
     const size_t bytes = latest.bytesused;
     bool ok = false;
-    if (pixfmt_ == V4L2_PIX_FMT_MJPEG) {
+    if (is_jpeg_pixfmt(pixfmt_)) {
         ok = decode_mjpeg(src, bytes, out, err);
     } else {
         ok = decode_yuyv(src, bytes, out);

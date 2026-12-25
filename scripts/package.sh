@@ -107,7 +107,8 @@ cmake -S . -B "${BUILD_DIR}" -G Ninja \
     -DSMARTCAM_VERSION="${VERSION}" \
     -DSMARTCAM_EMBED_MODELS=ON \
     -DSMARTCAM_STATIC_TURBOJPEG=ON \
-    -DSMARTCAM_SANITIZERS=OFF
+    -DSMARTCAM_SANITIZERS=OFF \
+    -DSMARTCAM_TSAN=OFF
 
 JOBS="$(nproc)"
 cmake --build "${BUILD_DIR}" -j"${JOBS}"
@@ -122,14 +123,18 @@ if (( ${#OLD_DEBS[@]} > 0 )); then
     rm -rf -- "${OLD_DEBS[@]}"
 fi
 
-# 1. Standalone single-file binary (zero external libs/models needed)
-cp -- "${BUILD_DIR}/obs-smartcam" "${STANDALONE_BIN}"
-strip --strip-unneeded -- "${STANDALONE_BIN}"
-chmod 0755 -- "${STANDALONE_BIN}"
+# 1. Stage and strip single-file binary before auditing or publishing to dist
+STAGE_DIR="$(mktemp -d -- "${DIST_DIR}/${PKG_BASE}-stage.XXXXXX")"
+mkdir -p -- "${STAGE_DIR}/${PKG_BASE}"
+chmod 0755 -- "${STAGE_DIR}/${PKG_BASE}"
+STAGED_BIN="${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
+cp -- "${BUILD_DIR}/obs-smartcam" "${STAGED_BIN}"
+strip --strip-unneeded -- "${STAGED_BIN}"
+chmod 0755 -- "${STAGED_BIN}"
 
-# 2. Strict ELF architecture & DT_NEEDED audit: only core glibc libraries are allowed
-echo "==> Auditing ELF Machine header (${STANDALONE_BIN})"
-READELF_HEADER="$(LC_ALL=C readelf -h -- "${STANDALONE_BIN}")"
+# 2. Strict ELF architecture, DT_NEEDED, GNU_STACK, and version audits on staged binary
+echo "==> Auditing ELF Machine header (${STAGED_BIN})"
+READELF_HEADER="$(LC_ALL=C readelf -h -- "${STAGED_BIN}")"
 ELF_MACHINE="$(awk '/^[[:space:]]*Machine:/ { sub(/^[[:space:]]*Machine:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' <<< "${READELF_HEADER}")"
 echo "${ELF_MACHINE}"
 if [[ "${ELF_MACHINE}" != "${EXPECTED_ELF_MACHINE}" ]]; then
@@ -137,11 +142,11 @@ if [[ "${ELF_MACHINE}" != "${EXPECTED_ELF_MACHINE}" ]]; then
     exit 1
 fi
 
-echo "==> Auditing ELF DT_NEEDED dependencies (${STANDALONE_BIN})"
-READELF_DYNAMIC="$(LC_ALL=C readelf -d -- "${STANDALONE_BIN}")"
+echo "==> Auditing ELF DT_NEEDED dependencies (${STAGED_BIN})"
+READELF_DYNAMIC="$(LC_ALL=C readelf -d -- "${STAGED_BIN}")"
 NEEDED="$(awk '/\(NEEDED\)/ { gsub(/[\[\]]/, "", $NF); print $NF }' <<< "${READELF_DYNAMIC}")"
 if [[ -z "${NEEDED}" ]]; then
-    echo "ERROR: Failed to parse any DT_NEEDED entries from ${STANDALONE_BIN}" >&2
+    echo "ERROR: Failed to parse any DT_NEEDED entries from ${STAGED_BIN}" >&2
     exit 1
 fi
 echo "${NEEDED}"
@@ -164,28 +169,27 @@ if (( ${#BAD_DEPS[@]} > 0 )); then
 fi
 echo "==> Dependency audit passed: 100% self-contained (glibc base only)"
 
-echo "==> Auditing GNU_STACK flags (${STANDALONE_BIN})"
-READELF_SEGMENTS="$(LC_ALL=C readelf -W -l -- "${STANDALONE_BIN}")"
+echo "==> Auditing GNU_STACK flags (${STAGED_BIN})"
+READELF_SEGMENTS="$(LC_ALL=C readelf -W -l -- "${STAGED_BIN}")"
 STACK_FLAGS="$(awk '$1 == "GNU_STACK" { print $7 }' <<< "${READELF_SEGMENTS}")"
 if [[ "${STACK_FLAGS}" != "RW" ]]; then
     echo "ERROR: Expected non-executable GNU_STACK flags 'RW', got '${STACK_FLAGS}'" >&2
     exit 1
 fi
 
-echo "==> Auditing embedded models metadata (${STANDALONE_BIN})"
-VER_OUT="$("${STANDALONE_BIN}" --version)"
+echo "==> Auditing version & embedded models metadata (${STAGED_BIN})"
+VER_OUT="$("${STAGED_BIN}" --version)"
 echo "${VER_OUT}"
-if [[ "${VER_OUT}" != *"7 embedded models"* ]]; then
-    echo "ERROR: Expected '7 embedded models' in --version output, got: ${VER_OUT}" >&2
+if [[ "${VER_OUT}" != "obs-smartcam ${VERSION} ("*"7 embedded models)" ]]; then
+    echo "ERROR: Expected 'obs-smartcam ${VERSION} (*7 embedded models)' in --version output, got: ${VER_OUT}" >&2
     exit 1
 fi
 
-# 3. Portable tarball (contains the single binary + docs + license)
-STAGE_DIR="$(mktemp -d -- "${DIST_DIR}/${PKG_BASE}-stage.XXXXXX")"
-mkdir -p -- "${STAGE_DIR}/${PKG_BASE}"
-chmod 0755 -- "${STAGE_DIR}/${PKG_BASE}"
-cp -- "${STANDALONE_BIN}" "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
-chmod 0755 -- "${STAGE_DIR}/${PKG_BASE}/obs-smartcam"
+# 3. Publish audited standalone single-file binary (zero external libs/models needed)
+cp -- "${STAGED_BIN}" "${STANDALONE_BIN}"
+chmod 0755 -- "${STANDALONE_BIN}"
+
+# 4. Portable tarball (contains the audited single binary + docs + license)
 if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
     cp -- "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/${PKG_BASE}/LICENSE"
     chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/LICENSE"
@@ -229,7 +233,7 @@ tar --owner=0 --group=0 --numeric-owner --force-local -C "${STAGE_DIR}" -czf "${
 rm -rf -- "${STAGE_DIR}"
 STAGE_DIR=""
 
-# 4. Debian / Ubuntu .deb package (when dpkg-deb is available)
+# 5. Debian / Ubuntu .deb package (when dpkg-deb is available)
 if command -v dpkg-deb >/dev/null 2>&1; then
     DEB_ROOT="$(mktemp -d -- "${DIST_DIR}/deb-stage-${ARCH}.XXXXXX")"
     DEB_PKG_ROOT="${DEB_ROOT}/pkg"
@@ -286,7 +290,7 @@ EOF
     DEB_ROOT=""
 fi
 
-# 5. Per-architecture SHA-256 checksums
+# 6. Per-architecture SHA-256 checksums
 (
     cd -- "${DIST_DIR}"
     FILES=("${PKG_BASE}" "${PKG_BASE}.tar.gz")

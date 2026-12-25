@@ -1,4 +1,5 @@
 #include "app_config.hpp"
+#include "capture/capture_health.hpp"
 #include "capture/v4l2_camera.hpp"
 #include "capture/video_worker.hpp"
 #include "features/auto_framer.hpp"
@@ -25,6 +26,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <signal.h>
 #include <string>
@@ -114,7 +116,7 @@ bool sleep_interruptible_ms(int64_t duration_ms) {
 
 bool path_exists(const std::filesystem::path& p) {
     std::error_code ec;
-    return std::filesystem::exists(p, ec) && !ec;
+    return std::filesystem::is_regular_file(p, ec) && !ec;
 }
 
 bool model_pair_exists(const std::filesystem::path& dir, std::string_view stem) {
@@ -523,7 +525,7 @@ void print_startup_banner(const ofe::AppConfig& cfg,
         std::cout << "Calibration   : starting neutral calibration (" << info.calibrate_ms
                   << "ms) — look relaxed at your screen...\n";
     }
-    std::cout << "Press Ctrl+C to stop.\n";
+    std::cout << "Press Ctrl+C to stop.\n" << std::flush;
 }
 
 struct LiveStatus {
@@ -584,117 +586,10 @@ enum class CaptureAction {
     FatalExit,
 };
 
-struct CaptureHealth {
-    std::string device_path;
-    int consecutive_errors = 0;
-    int consecutive_fast_errors = 0;
-    int reopen_attempts = 0;
-    int64_t fatal_since_ms = 0;
-    int64_t last_log_ms = 0;
-    bool needs_reopen = false;
-
-    void record_success() {
-        consecutive_errors = 0;
-        consecutive_fast_errors = 0;
-        reopen_attempts = 0;
-        fatal_since_ms = 0;
-        needs_reopen = false;
-    }
-
-    void log_rate_limited(int64_t now_ms, const std::string& msg) {
-        if (last_log_ms == 0 || (now_ms - last_log_ms) >= 5000) {
-            last_log_ms = now_ms;
-            std::cerr << "\nWarning: " << msg << "\n";
-        }
-    }
-};
-
-CaptureAction attempt_camera_reopen(const ofe::AppConfig& cfg,
-                                    ofe::V4L2Camera& camera,
-                                    CaptureHealth& health) {
-    constexpr int kMaxReopenAttempts = 15;
-    constexpr int64_t kMaxFatalWindowMs = 30000;
-
-    if (stop_requested()) {
-        return CaptureAction::Stopped;
-    }
-
-    const int64_t now_ms = steady_now_ms();
-    if (health.fatal_since_ms == 0) {
-        health.fatal_since_ms = now_ms;
-    }
-    if (health.reopen_attempts >= kMaxReopenAttempts ||
-        (now_ms - health.fatal_since_ms) >= kMaxFatalWindowMs) {
-        std::cerr << "\nError: sustained V4L2 capture failure on " << health.device_path
-                  << "; exiting cleanly.\n";
-        return CaptureAction::FatalExit;
-    }
-
-    const int64_t backoff_ms = std::min<int64_t>(1000, 250 * std::min(health.reopen_attempts + 1, 4));
-    camera.close();
-    if (!sleep_interruptible_ms(backoff_ms)) {
-        return CaptureAction::Stopped;
-    }
-
-    ++health.reopen_attempts;
-    std::string reopen_err;
-    const bool opened = camera.open(health.device_path, cfg.width, cfg.height, cfg.fps, reopen_err);
-    if (stop_requested()) {
-        camera.close();
-        return CaptureAction::Stopped;
-    }
-    if (opened) {
-        std::cerr << "\nInfo: reconnected camera " << health.device_path << " (" << camera.width()
-                  << "x" << camera.height() << " @ " << camera.fps() << " FPS, "
-                  << camera.pixel_format() << ")\n";
-        // Keep reopen_attempts/fatal_since_ms until grab_rgb succeeds to bound reopen-then-fail loops.
-        health.needs_reopen = false;
-        health.consecutive_errors = 0;
-        health.consecutive_fast_errors = 0;
-        return CaptureAction::Reconnected;
-    }
-
-    health.log_rate_limited(steady_now_ms(), "camera reopen failed (" + reopen_err + ")");
-    return CaptureAction::Retry;
-}
-
 struct GrabFailure {
     const std::string& error;
     int64_t elapsed_ms = 0;
 };
-
-CaptureAction handle_grab_failure(const ofe::AppConfig& cfg,
-                                  ofe::V4L2Camera& camera,
-                                  CaptureHealth& health,
-                                  const GrabFailure& failure) {
-    if (stop_requested()) {
-        return CaptureAction::Stopped;
-    }
-
-    const int64_t now_ms = steady_now_ms();
-    const bool disconnected = camera.disconnected();
-    const bool fast_fail = (failure.elapsed_ms < 5);
-
-    ++health.consecutive_errors;
-    health.consecutive_fast_errors = fast_fail ? (health.consecutive_fast_errors + 1) : 0;
-
-    if (disconnected || fast_fail || health.consecutive_errors >= 4) {
-        health.log_rate_limited(now_ms, "V4L2 capture error (" + failure.error + ")");
-    }
-
-    if (disconnected || health.consecutive_fast_errors >= 10 || health.consecutive_errors >= 10) {
-        health.needs_reopen = true;
-        return attempt_camera_reopen(cfg, camera, health);
-    }
-
-    if (fast_fail) {
-        const int64_t backoff_ms = std::min<int64_t>(250, 25 * health.consecutive_fast_errors);
-        if (!sleep_interruptible_ms(backoff_ms)) {
-            return CaptureAction::Stopped;
-        }
-    }
-    return CaptureAction::Retry;
-}
 
 int run_single_image(const ofe::AppConfig& cfg,
                      const ofe::FrameRGB& frame,
@@ -805,6 +700,7 @@ int run_single_image(const ofe::AppConfig& cfg,
 
 struct LiveSessionPipeline {
     const ofe::AppConfig& cfg;
+    const std::string& device_path;
     const LoadedModels& models;
     ofe::V4L2Camera& camera;
     ofe::ObsServer& server;
@@ -826,9 +722,69 @@ struct LiveSessionPipeline {
     double emo_ms_ema = 0.0;
     double hand_ms_ema = 0.0;
     int64_t last_print_ms = 0;
-    CaptureHealth capture_health;
+    bool detector_signals_warmed = false;
+    bool classifier_signals_warmed = false;
+    bool hand_signals_warmed = false;
+    ofe::CaptureHealth capture_health{};
     int exit_code = 0;
 };
+
+CaptureAction attempt_camera_reopen(LiveSessionPipeline& pipe) {
+    if (stop_requested()) {
+        return CaptureAction::Stopped;
+    }
+
+    const ofe::ReopenDecision plan = pipe.capture_health.plan_reopen(steady_now_ms());
+    if (plan.action == ofe::ReopenAction::FatalExit) {
+        std::cerr << "\nError: sustained V4L2 capture failure on " << pipe.device_path
+                  << "; exiting cleanly.\n";
+        return CaptureAction::FatalExit;
+    }
+
+    pipe.camera.close();
+    if (!sleep_interruptible_ms(plan.backoff_ms)) {
+        return CaptureAction::Stopped;
+    }
+
+    std::string reopen_err;
+    const bool opened = pipe.camera.open(
+        pipe.device_path, pipe.cfg.width, pipe.cfg.height, pipe.cfg.fps, reopen_err);
+    if (stop_requested()) {
+        pipe.camera.close();
+        return CaptureAction::Stopped;
+    }
+    if (opened) {
+        pipe.capture_health.record_reopen_success();
+        std::cerr << "\nInfo: reconnected camera " << pipe.device_path << " (" << pipe.camera.width()
+                  << "x" << pipe.camera.height() << " @ " << pipe.camera.fps() << " FPS, "
+                  << pipe.camera.pixel_format() << ")\n";
+        return CaptureAction::Reconnected;
+    }
+
+    if (pipe.capture_health.record_reopen_failure(steady_now_ms())) {
+        std::cerr << "\nWarning: camera reopen failed (" << reopen_err << ")\n";
+    }
+    return CaptureAction::Retry;
+}
+
+CaptureAction handle_grab_failure(LiveSessionPipeline& pipe, const GrabFailure& failure) {
+    if (stop_requested()) {
+        return CaptureAction::Stopped;
+    }
+
+    const ofe::GrabFailureDecision decision = pipe.capture_health.classify_grab_failure(
+        steady_now_ms(), failure.elapsed_ms, pipe.camera.disconnected());
+    if (decision.should_log) {
+        std::cerr << "\nWarning: V4L2 capture error (" << failure.error << ")\n";
+    }
+    if (decision.action == ofe::GrabFailureAction::Reopen) {
+        return attempt_camera_reopen(pipe);
+    }
+    if (decision.backoff_ms > 0 && !sleep_interruptible_ms(decision.backoff_ms)) {
+        return CaptureAction::Stopped;
+    }
+    return CaptureAction::Retry;
+}
 
 struct LiveFrameContext {
     const ofe::FrameRGB& frame;
@@ -851,6 +807,10 @@ void poll_control_requests(LiveSessionPipeline& pipe, int64_t poll_ms) {
     }
     if (pipe.cfg.enable_emotion && pipe.server.take_calibrate_reset_request()) {
         pipe.calibrator.reset();
+        pipe.emotion_trigger.clear_active();
+        pipe.emotion_state = pipe.emotion_trigger.update_no_face(poll_ms);
+        pipe.emotion_state.calibrating = false;
+        pipe.server.publish_emotion(pipe.emotion_state);
         if (!pipe.cfg.quiet) {
             std::cout << "\nNeutral calibration reset.\n";
         }
@@ -963,8 +923,16 @@ double process_emotion_frame(LiveSessionPipeline& pipe, const LiveFrameContext& 
         int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
         ofe::compute_emotion_roi(f, pipe.is_scrfd, fctx.frame.width, fctx.frame.height, rx1, ry1, rx2, ry2);
         const auto t_emo0 = std::chrono::steady_clock::now();
-        auto pred = pipe.models.classifier->predict_roi_rgb(
-            fctx.frame.data.data(), fctx.frame.width, fctx.frame.height, rx1, ry1, rx2, ry2);
+        ofe::EmotionPrediction pred{};
+        {
+            std::optional<ScopedStopSignalMask> sig_mask;
+            if (!pipe.classifier_signals_warmed) {
+                sig_mask.emplace();
+                pipe.classifier_signals_warmed = true;
+            }
+            pred = pipe.models.classifier->predict_roi_rgb(
+                fctx.frame.data.data(), fctx.frame.width, fctx.frame.height, rx1, ry1, rx2, ry2);
+        }
         const auto t_emo1 = std::chrono::steady_clock::now();
         emo_ms = std::chrono::duration<double, std::milli>(t_emo1 - t_emo0).count();
 
@@ -1015,8 +983,16 @@ double process_reactions_frame(LiveSessionPipeline& pipe,
         return 0.0;
     }
     const auto th0 = std::chrono::steady_clock::now();
-    const auto hands = pipe.models.hand_detector->detect_rgb(
-        frame.data.data(), frame.width, frame.height, pipe.cfg.hand_conf, 2);
+    std::vector<ofe::HandLandmarks> hands;
+    {
+        std::optional<ScopedStopSignalMask> sig_mask;
+        if (!pipe.hand_signals_warmed) {
+            sig_mask.emplace();
+            pipe.hand_signals_warmed = true;
+        }
+        hands = pipe.models.hand_detector->detect_rgb(
+            frame.data.data(), frame.width, frame.height, pipe.cfg.hand_conf, 2);
+    }
     const auto th1 = std::chrono::steady_clock::now();
     pipe.reaction_state = pipe.reaction_trigger.update(hands, frame.width, frame.height, now_ms);
     pipe.server.publish_reaction(pipe.reaction_state);
@@ -1040,7 +1016,6 @@ int run_live_session(const ofe::AppConfig& cfg,
         return 1;
     }
     if (stop_requested()) {
-        camera.close();
         return 0;
     }
 
@@ -1064,16 +1039,12 @@ int run_live_session(const ofe::AppConfig& cfg,
     }
     if (!server_started) {
         if (stop_requested()) {
-            camera.close();
             return 0;
         }
         std::cerr << "Error: " << err << "\n";
-        camera.close();
         return 1;
     }
     if (stop_requested()) {
-        server.stop();
-        camera.close();
         return 0;
     }
 
@@ -1093,25 +1064,19 @@ int run_live_session(const ofe::AppConfig& cfg,
         }
         if (!worker_started) {
             if (stop_requested()) {
-                server.stop();
-                camera.close();
                 return 0;
             }
             std::cerr << "Error: failed to start async video encoder worker\n";
-            server.stop();
-            camera.close();
             return 1;
         }
         if (stop_requested()) {
-            video_worker.stop();
-            server.stop();
-            camera.close();
             return 0;
         }
     }
 
     LiveSessionPipeline pipe{
         .cfg = cfg,
+        .device_path = device_path,
         .models = models,
         .camera = camera,
         .server = server,
@@ -1125,7 +1090,6 @@ int run_live_session(const ofe::AppConfig& cfg,
         .emotion_trigger = ofe::EmotionTrigger(cfg.trigger),
         .calibrator = ofe::NeutralCalibrator(cfg.calibrate_ms, cfg.neutral_bias),
         .reaction_trigger = ofe::ReactionTrigger(cfg.reactions),
-        .capture_health = CaptureHealth{device_path},
     };
     pipe.effective_framing = pipe.auto_framer.config();
 
@@ -1158,8 +1122,8 @@ int run_live_session(const ofe::AppConfig& cfg,
     while (!stop_requested()) {
         poll_control_requests(pipe, steady_now_ms());
 
-        if (pipe.capture_health.needs_reopen) {
-            if (!handle_capture_action(pipe, attempt_camera_reopen(cfg, camera, pipe.capture_health))) {
+        if (pipe.capture_health.needs_reopen()) {
+            if (!handle_capture_action(pipe, attempt_camera_reopen(pipe))) {
                 break;
             }
             continue;
@@ -1169,7 +1133,7 @@ int run_live_session(const ofe::AppConfig& cfg,
         if (!camera.grab_rgb(frame, 500, gerr)) {
             const int64_t elapsed_ms = steady_now_ms() - grab_start_ms;
             const CaptureAction action =
-                handle_grab_failure(cfg, camera, pipe.capture_health, GrabFailure{gerr, elapsed_ms});
+                handle_grab_failure(pipe, GrabFailure{gerr, elapsed_ms});
             if (!handle_capture_action(pipe, action)) {
                 break;
             }
@@ -1183,6 +1147,11 @@ int run_live_session(const ofe::AppConfig& cfg,
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<ofe::FaceBox> faces;
         if (models.detector) {
+            std::optional<ScopedStopSignalMask> sig_mask;
+            if (!pipe.detector_signals_warmed) {
+                sig_mask.emplace();
+                pipe.detector_signals_warmed = true;
+            }
             faces = models.detector->detect_rgb(
                 frame.data.data(), frame.width, frame.height, cfg.face_conf);
         }
@@ -1277,6 +1246,9 @@ int main(int argc, char** argv) {
     std::string device_path;
     if (!cfg.image_path.empty()) {
         if (!ofe::load_jpeg_file(cfg.image_path, image_frame, err)) {
+            if (stop_requested()) {
+                return 0;
+            }
             std::cerr << "Error: " << err << "\n";
             return 1;
         }

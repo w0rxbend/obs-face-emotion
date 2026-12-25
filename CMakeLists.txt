@@ -121,6 +121,7 @@ set(SMARTCAM_SAN_LINK_FLAGS
 set(SMARTCAM_TSAN_COMPILE_FLAGS
     "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=thread>"
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>"
     "$<$<COMPILE_LANGUAGE:CXX>:-g1>"
 )
 
@@ -135,6 +136,8 @@ add_library(obs_smartcam_core STATIC
     src/features/gesture_reactions.cpp
     src/server/http_protocol.cpp
     src/server/obs_server.cpp
+    src/server/socket_io.cpp
+    src/server/sse_channel.cpp
     src/server/svg_file_writer.cpp
 )
 target_include_directories(obs_smartcam_core PUBLIC src)
@@ -204,7 +207,7 @@ if(SMARTCAM_SANITIZERS OR SMARTCAM_TSAN)
 endif()
 
 function(smartcam_add_test name)
-    cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;DEFS;ARGS;DEPENDS" ${ARGN})
+    cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;DEFS;ARGS;DEPENDS;LABELS" ${ARGN})
     if(NOT ARG_SOURCES)
         set(ARG_SOURCES "tests/${name}.cpp")
     endif()
@@ -243,25 +246,46 @@ function(smartcam_add_test name)
             TIMEOUT 90
         )
     endif()
+    if(ARG_LABELS)
+        set_tests_properties(${name} PROPERTIES LABELS "${ARG_LABELS}")
+    endif()
 endfunction()
 
 enable_testing()
-smartcam_add_test(trigger_test LIBS obs_smartcam_core)
-smartcam_add_test(auto_framer_test LIBS obs_smartcam_core obs_smartcam_capture)
-smartcam_add_test(reactions_test LIBS obs_smartcam_core)
+smartcam_add_test(trigger_test
+    LIBS obs_smartcam_core
+    LABELS core tsan_safe
+)
+smartcam_add_test(auto_framer_test
+    LIBS obs_smartcam_core obs_smartcam_capture
+    LABELS core capture tsan_safe
+)
+smartcam_add_test(reactions_test
+    LIBS obs_smartcam_core
+    LABELS core tsan_safe
+)
 smartcam_add_test(capture_vision_test
     LIBS obs_smartcam_core obs_smartcam_capture obs_smartcam_vision
     DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+    LABELS capture vision
 )
 smartcam_add_test(main_cli_test
     LIBS obs_smartcam_capture
     DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
     DEPENDS obs-smartcam
     ARGS $<TARGET_FILE:obs-smartcam>
+    LABELS cli
 )
-smartcam_add_test(obs_server_test LIBS obs_smartcam_core)
-smartcam_add_test(app_config_test LIBS obs_smartcam_core)
+smartcam_add_test(obs_server_test
+    LIBS obs_smartcam_core
+    LABELS server tsan_safe
+)
+smartcam_add_test(app_config_test
+    LIBS obs_smartcam_core
+    LABELS core cli tsan_safe
+)
 smartcam_add_test(vision_test
     LIBS obs_smartcam_vision
     DEFS SMARTCAM_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models"
+    LABELS vision
 )

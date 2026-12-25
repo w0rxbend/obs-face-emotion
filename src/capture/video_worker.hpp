@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,12 +49,12 @@ public:
             out_h_ = 0;
             return false;
         }
-        framed_rgb_.resize(uw * uh * 3);
         server_ = server;
         out_w_ = out_w;
         out_h_ = out_h;
         quality_ = jpeg_quality;
         staging_rgb_.clear();
+        framed_rgb_.clear();
         encode_error_count_.store(0, std::memory_order_relaxed);
         last_err_log_time_ = std::chrono::steady_clock::time_point{};
         {
@@ -98,6 +99,12 @@ public:
         if (worker_.joinable()) {
             worker_.join();
         }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            std::vector<uint8_t>{}.swap(pending_rgb_);
+        }
+        std::vector<uint8_t>{}.swap(staging_rgb_);
+        std::vector<uint8_t>{}.swap(framed_rgb_);
         server_ = nullptr;
         out_w_ = 0;
         out_h_ = 0;
@@ -148,6 +155,16 @@ private:
                std::abs(crop.h - static_cast<float>(sh)) < 1e-3f;
     }
 
+    void record_encode_error(const char* detail) {
+        const uint64_t errs = encode_error_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const auto now = std::chrono::steady_clock::now();
+        if (errs == 1 || (now - last_err_log_time_) >= std::chrono::seconds(5)) {
+            last_err_log_time_ = now;
+            std::fprintf(stderr, "AsyncVideoWorker: JPEG encode failed (#%llu): %s\n",
+                         static_cast<unsigned long long>(errs), detail);
+        }
+    }
+
     void loop() {
         std::vector<uint8_t> work_rgb;
         while (running_.load(std::memory_order_acquire)) {
@@ -173,6 +190,16 @@ private:
             if (is_identity_full_frame(sw, sh, crop)) {
                 encode_src = work_rgb.data();
             } else {
+                const size_t framed_bytes =
+                    static_cast<size_t>(out_w_) * static_cast<size_t>(out_h_) * 3;
+                if (framed_rgb_.size() != framed_bytes) {
+                    try {
+                        framed_rgb_.resize(framed_bytes);
+                    } catch (const std::bad_alloc&) {
+                        record_encode_error("out of memory allocating framed RGB buffer");
+                        continue;
+                    }
+                }
                 crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
                 encode_src = framed_rgb_.data();
             }
@@ -183,13 +210,7 @@ private:
                 if (!running_.load(std::memory_order_acquire)) break;
                 server_->publish_video(std::move(jpeg_bytes));
             } else {
-                const uint64_t errs = encode_error_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-                const auto now = std::chrono::steady_clock::now();
-                if (errs == 1 || (now - last_err_log_time_) >= std::chrono::seconds(5)) {
-                    last_err_log_time_ = now;
-                    std::fprintf(stderr, "AsyncVideoWorker: JPEG encode failed (#%llu): %s\n",
-                                 static_cast<unsigned long long>(errs), jerr.c_str());
-                }
+                record_encode_error(jerr.c_str());
             }
         }
     }

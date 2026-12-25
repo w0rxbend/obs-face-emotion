@@ -111,9 +111,13 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
           if [[ -n "${VERSION_OVERRIDE}" ]]; then
-            export SMARTCAM_VERSION="${VERSION_OVERRIDE#v}"
+            export SMARTCAM_VERSION="${VERSION_OVERRIDE}"
           elif [[ "${REF_TYPE}" == "tag" ]]; then
-            export SMARTCAM_VERSION="${REF_NAME#v}"
+            if [[ ! "${REF_NAME}" =~ ^v[0-9][0-9A-Za-z.+~-]*$ ]]; then
+              echo "ERROR: Invalid release tag '${REF_NAME}' (must match ^v[0-9][0-9A-Za-z.+~-]*$)" >&2
+              exit 1
+            fi
+            export SMARTCAM_VERSION="${REF_NAME}"
           fi
           bash ./scripts/package.sh
           ccache -s || true
@@ -139,11 +143,10 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           BIN="${GITHUB_WORKSPACE}/dist/obs-smartcam-linux-${ARCH}"
-          EMPTY_DIR="/tmp/obs-smartcam-isolated-${ARCH}"
-          rm -rf "${EMPTY_DIR}"
-          mkdir -p "${EMPTY_DIR}"
-          cp "${BIN}" "${EMPTY_DIR}/obs-smartcam"
-          chmod 0755 "${EMPTY_DIR}/obs-smartcam"
+          EMPTY_DIR="$(mktemp -d -- "${RUNNER_TEMP:-/tmp}/obs-smartcam-isolated-${ARCH}.XXXXXX")"
+          trap 'rm -rf -- "${EMPTY_DIR}"' EXIT
+          cp -- "${BIN}" "${EMPTY_DIR}/obs-smartcam"
+          chmod 0755 -- "${EMPTY_DIR}/obs-smartcam"
 
           echo "--- Binary metadata ---"
           file "${EMPTY_DIR}/obs-smartcam"
@@ -235,30 +238,72 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Assemble unified SHA256SUMS.txt
+      - name: Assemble unified SHA256SUMS.txt & verify expected assets
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
+          if [[ ! "${TAG}" =~ ^v[0-9][0-9A-Za-z.+~-]*$ ]]; then
+            echo "ERROR: Invalid release tag '${TAG}' (must match ^v[0-9][0-9A-Za-z.+~-]*$)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
           cd release-assets
-          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          for sums in SHA256SUMS-amd64.txt SHA256SUMS-arm64.txt; do
+            if [[ ! -s "${sums}" ]]; then
+              echo "ERROR: Missing or empty checksum file '${sums}'" >&2
+              exit 1
+            fi
+          done
+          cat SHA256SUMS-amd64.txt SHA256SUMS-arm64.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
           rm -f SHA256SUMS-*.txt
+
+          EXPECTED_FILES=(
+            "obs-smartcam-linux-amd64"
+            "obs-smartcam-linux-amd64.tar.gz"
+            "obs-smartcam_${VERSION}_amd64.deb"
+            "obs-smartcam-linux-arm64"
+            "obs-smartcam-linux-arm64.tar.gz"
+            "obs-smartcam_${VERSION}_arm64.deb"
+          )
+          for asset in "${EXPECTED_FILES[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "ERROR: Missing or empty expected release asset '${asset}'" >&2
+              exit 1
+            fi
+          done
+
+          EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" | LC_ALL=C sort)"
+          SUMS_LIST="$(awk '{ sub(/^\*/, "", $2); print $2 }' SHA256SUMS.txt | LC_ALL=C sort)"
+          if [[ "${SUMS_LIST}" != "${EXPECTED_LIST}" ]]; then
+            echo "ERROR: SHA256SUMS.txt entries do not match expected release assets" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_LIST}" "${SUMS_LIST}" >&2
+            exit 1
+          fi
+
+          ACTUAL_LIST="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          EXPECTED_DIR_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" "SHA256SUMS.txt" | LC_ALL=C sort)"
+          if [[ "${ACTUAL_LIST}" != "${EXPECTED_DIR_LIST}" ]]; then
+            echo "ERROR: release-assets contents do not match expected release set" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_DIR_LIST}" "${ACTUAL_LIST}" >&2
+            exit 1
+          fi
+
           sha256sum -c SHA256SUMS.txt
           echo "--- Release assets ---"
           ls -lh
           echo "--- SHA256SUMS.txt ---"
           cat SHA256SUMS.txt
 
-      - name: Generate Sigstore SLSA build provenance attestations
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-path: |
-            release-assets/obs-smartcam-linux-*
-            release-assets/obs-smartcam_*.deb
-            release-assets/SHA256SUMS.txt
-
       - name: Build release notes body
         id: notes
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          if [[ ! "${TAG}" =~ ^v[0-9][0-9A-Za-z.+~-]*$ ]]; then
+            echo "ERROR: Invalid release tag '${TAG}' (must match ^v[0-9][0-9A-Za-z.+~-]*$)" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           AMD64_BIN_SZ="$(du -h release-assets/obs-smartcam-linux-amd64 | awk '{print $1}')"
           ARM64_BIN_SZ="$(du -h release-assets/obs-smartcam-linux-arm64 | awk '{print $1}')"
@@ -311,6 +356,14 @@ jobs:
 
           🌐 **[Interactive Program Overview & OBS URL Builder](https://worxbend.github.io/obs-smartcam/)**
           EOF
+
+      - name: Generate Sigstore SLSA build provenance attestations
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/obs-smartcam-linux-*
+            release-assets/obs-smartcam_*.deb
+            release-assets/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

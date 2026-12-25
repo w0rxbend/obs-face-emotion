@@ -96,12 +96,16 @@ public:
         float cx_num = 0.0f;
         float cy_num = 0.0f;
         float w_sum = 0.0f;
+        const size_t sw = static_cast<size_t>(w);
+        const size_t sh = static_cast<size_t>(h);
+        constexpr size_t kGWSz = static_cast<size_t>(kGW);
+        constexpr size_t kGHSz = static_cast<size_t>(kGH);
         for (int gy = 0; gy < kGH; ++gy) {
-            const int sy = (gy * h + h / 2) / kGH;
-            const uint8_t* row = rgb + static_cast<size_t>(sy) * static_cast<size_t>(w) * 3;
+            const size_t sy = (static_cast<size_t>(gy) * sh + sh / 2) / kGHSz;
+            const uint8_t* row = rgb + sy * sw * 3;
             for (int gx = 0; gx < kGW; ++gx) {
-                const int sx = (gx * w + w / 2) / kGW;
-                const uint8_t* p = row + static_cast<size_t>(sx) * 3;
+                const size_t sx = (static_cast<size_t>(gx) * sw + sw / 2) / kGWSz;
+                const uint8_t* p = row + sx * 3;
                 const float luma = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) * (1.0f / 255.0f);
                 const int idx = gy * kGW + gx;
                 if (was_initialized) {

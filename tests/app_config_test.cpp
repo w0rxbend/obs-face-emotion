@@ -1,5 +1,6 @@
 #include "app_config.hpp"
 #include "features/format_utils.hpp"
+#include "test_macros.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -13,14 +14,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
-
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
 
 namespace {
 
@@ -772,6 +765,81 @@ int main() {
         CHECK(saturating_sub_i64(0, kMax) == kMin + 1);
         CHECK(saturating_sub_i64(kMin, 0) == kMin);
         CHECK(saturating_sub_i64(kMax, 0) == kMax);
+    }
+
+    // 11. B02 CLI null-argv guards, pre-populated framing preservation, and non-empty --frame-aspect/--frame-size
+    {
+        std::string err;
+
+        // Null argv when argc > 1 fails cleanly; argc <= 1 with nullptr argv succeeds
+        {
+            AppConfig c_null{};
+            err.clear();
+            CHECK(!parse_cli_args(2, nullptr, c_null, err));
+            CHECK(!err.empty());
+
+            AppConfig c_zero{};
+            err.clear();
+            CHECK(parse_cli_args(0, nullptr, c_zero, err));
+            CHECK(parse_cli_args(1, nullptr, c_zero, err));
+        }
+
+        // Null entry inside argv[] fails cleanly both as option and as flag value
+        {
+            char prog[] = "obs-smartcam";
+            char flag_host[] = "--host";
+            char* argv_null_prog[] = {nullptr};
+            AppConfig c0{};
+            err.clear();
+            CHECK(parse_cli_args(1, argv_null_prog, c0, err));
+
+            char* argv_null_opt[] = {prog, nullptr};
+            AppConfig c1{};
+            err.clear();
+            CHECK(!parse_cli_args(2, argv_null_opt, c1, err));
+            CHECK(!err.empty());
+
+            char* argv_null_val[] = {prog, flag_host, nullptr};
+            AppConfig c2{};
+            err.clear();
+            CHECK(!parse_cli_args(3, argv_null_val, c2, err));
+            CHECK(!err.empty());
+        }
+
+        // Pre-populated framing fields are NOT overwritten when --frame-aspect / --frame-size are omitted
+        {
+            AppConfig pre{};
+            pre.framing.target_aspect = 4.0f / 3.0f;
+            pre.req_frame_width = 960;
+            pre.req_frame_height = 720;
+            CHECK(parse_args({"--quiet"}, pre, err));
+            CHECK(std::abs(pre.framing.target_aspect - (4.0f / 3.0f)) < 1e-5f);
+            CHECK(pre.req_frame_width == 960 && pre.req_frame_height == 720);
+
+            // Explicit --frame-aspect auto / --frame-size auto still reset them when provided
+            CHECK(parse_args({"--frame-aspect", "auto", "--frame-size", "auto"}, pre, err));
+            CHECK(pre.framing.target_aspect == 0.0f);
+            CHECK(pre.req_frame_width == 0 && pre.req_frame_height == 0);
+        }
+
+        // Empty string rejected for --frame-aspect and --frame-size on CLI,
+        // while direct parse_aspect_ratio("") / parse_frame_size("") remain accepted as auto
+        {
+            AppConfig c_empty_ar{};
+            err.clear();
+            CHECK(!parse_args({"--frame-aspect", ""}, c_empty_ar, err));
+            CHECK(!err.empty());
+
+            AppConfig c_empty_sz{};
+            err.clear();
+            CHECK(!parse_args({"--frame-size", ""}, c_empty_sz, err));
+            CHECK(!err.empty());
+
+            float ar = 1.5f;
+            int fw = 640, fh = 480;
+            CHECK(parse_aspect_ratio("", ar, err) && ar == 0.0f);
+            CHECK(parse_frame_size("", fw, fh, err) && fw == 0 && fh == 0);
+        }
     }
 
     std::cout << "All AppConfig CLI tests passed!\n";

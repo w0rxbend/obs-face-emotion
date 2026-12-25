@@ -4,6 +4,7 @@
 #include "features/emotion_trigger.hpp"
 #include "features/gesture_reactions.hpp"
 #include "server/http_protocol.hpp"
+#include "server/sse_channel.hpp"
 #include "server/svg_file_writer.hpp"
 
 #include <atomic>
@@ -67,36 +68,6 @@ public:
     std::string base_url() const;
 
 private:
-    class SseChannel {
-    public:
-        void reset(std::string initial_json);
-        std::string snapshot() const;
-        void publish(std::string json);
-        bool attach(int client_fd, std::string_view origin, int wake_fd,
-                    const std::atomic<bool>& running);
-        void prune_disconnected();
-        void close_all();
-        size_t client_count() const;
-
-    private:
-        struct Client {
-            int fd = -1;
-            std::string pending;
-            size_t pending_offset = 0;
-            int stall_count = 0;
-            bool dirty = false;
-        };
-
-        static bool flush_pending_locked(Client& c);
-        static bool send_frame_locked(Client& c, const std::string& sse_msg);
-        void prune_disconnected_locked();
-
-        mutable std::mutex mu_;
-        std::string latest_json_;
-        std::vector<Client> clients_;
-        bool closed_ = false;
-    };
-
     struct MjpegClient {
         int fd = -1;
         std::string origin;
@@ -143,8 +114,9 @@ private:
     void send_http_response(int fd, const HttpResponseSpec& resp) const;
     void send_options_response(int fd, std::string_view origin) const;
     void send_method_not_allowed(int fd, std::string_view allow_header,
-                                 std::string_view origin, bool head_only) const;
-    void send_cross_origin_forbidden(int fd, std::string_view origin,
+                                 std::string_view origin, bool head_only,
+                                 std::string_view extra_headers = {}) const;
+    void send_cross_origin_forbidden(int fd,
                                      std::string_view extra_headers = {},
                                      bool head_only = false) const;
     RouteOutcome handle_page_route(int fd, const HttpRequestContext& req) const;

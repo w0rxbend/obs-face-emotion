@@ -99,6 +99,9 @@ while [ "${TARGET_DIR}" != "/" ]; do
     *)  break ;;
   esac
 done
+if [ -z "${TARGET_DIR}" ] || [ "${TARGET_DIR}" = "/" ]; then
+  err "INSTALL_DIR must not resolve to '/'"
+fi
 case "${TARGET_DIR}" in
   -*) TARGET_DIR="./${TARGET_DIR}" ;;
   *) ;;
@@ -130,11 +133,12 @@ ASSET="obs-smartcam-linux-${ARCH}"
 if [ "${VERSION}" = "latest" ]; then
   log "Resolving latest release tag..."
   LATEST_URL="$(curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --retry 3 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || err "Failed to resolve latest release tag"
+  TAG_PREFIX="https://github.com/${REPO}/releases/tag/"
   case "${LATEST_URL}" in
-    "https://github.com/${REPO}/releases/tag/"*) ;;
+    "${TAG_PREFIX}"*) ;;
     *) err "Unexpected latest release URL: ${LATEST_URL}" ;;
   esac
-  TAG="${LATEST_URL#"https://github.com/${REPO}/releases/tag/"}"
+  TAG=${LATEST_URL#"${TAG_PREFIX}"}
   validate_version "${TAG}" "resolved release tag"
 else
   case "${VERSION}" in
@@ -194,6 +198,7 @@ mkdir -p -- "${TARGET_DIR}"
 TMP_TARGET="$(mktemp "${TARGET_PREFIX}/.${BIN_NAME}.XXXXXX")"
 cp -- "${TMP_DIR}/${ASSET}" "${TMP_TARGET}"
 chmod 0755 -- "${TMP_TARGET}"
+[ ! -d "${TARGET_PREFIX}/${BIN_NAME}" ] || err "Installation target is an existing directory: ${TARGET_PREFIX}/${BIN_NAME}"
 mv -f -- "${TMP_TARGET}" "${TARGET_PREFIX}/${BIN_NAME}"
 TMP_TARGET=""
 

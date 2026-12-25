@@ -1,4 +1,5 @@
 #include "server/svg_file_writer.hpp"
+#include "server/socket_io.hpp"
 #include "server/web/emoji_svgs.hpp"
 
 #include <cerrno>
@@ -18,34 +19,6 @@ namespace {
 
 constexpr auto kSvgWarnInterval = std::chrono::seconds(5);
 constexpr auto kSvgRetryBackoff = std::chrono::seconds(1);
-
-class ScopedFd {
-public:
-    explicit ScopedFd(int fd) : fd_(fd) {}
-    ~ScopedFd() { reset(); }
-
-    ScopedFd(const ScopedFd&) = delete;
-    ScopedFd& operator=(const ScopedFd&) = delete;
-
-    int get() const { return fd_; }
-    bool valid() const { return fd_ >= 0; }
-
-    int release() {
-        const int f = fd_;
-        fd_ = -1;
-        return f;
-    }
-
-    void reset(int fd = -1) {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-        fd_ = fd;
-    }
-
-private:
-    int fd_ = -1;
-};
 
 } // namespace
 

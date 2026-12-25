@@ -12,6 +12,13 @@ namespace ofe {
 namespace {
 
 constexpr float kTwoPi = 6.28318530718f;
+constexpr float kMaxScaleNorm = 10.0f;
+
+struct BilinearTapX {
+    size_t o0;
+    size_t o1;
+    int fx;
+};
 
 float one_euro_alpha(float cutoff_hz, float dt) {
     if (!(dt > 0.0f) || !(cutoff_hz > 0.0f)) return 1.0f;
@@ -36,17 +43,39 @@ void step_critically_damped_spring(float& pos, float& vel, float target,
 void compute_max_crop(int src_w, int src_h, float aspect, float& max_w, float& max_h) {
     const float sw = static_cast<float>(std::max(1, src_w));
     const float sh = static_cast<float>(std::max(1, src_h));
+    if (!(std::isfinite(aspect) && aspect > 0.0f)) {
+        max_w = sw;
+        max_h = sh;
+        return;
+    }
     const float src_ar = sw / sh;
-    const float ar = (std::isfinite(aspect) && aspect > 0.0f)
-                         ? std::clamp(aspect, 0.2f, 5.0f)
-                         : src_ar;
+    const float ar = std::clamp(aspect, 0.2f, 5.0f);
     if (src_ar >= ar) {
         max_h = sh;
-        max_w = sh * ar;
+        max_w = std::min(sw, sh * ar);
     } else {
         max_w = sw;
-        max_h = sw / ar;
+        max_h = std::min(sh, sw / ar);
     }
+}
+
+void populate_face_boxes(const std::vector<FaceBox>& faces, int tracked_idx,
+                         float sw, float sh, const CropRect& crop_px, FramingState& state) {
+    if (tracked_idx < 0) return;
+    const auto& f = faces[static_cast<size_t>(tracked_idx)];
+    const float face_cx = 0.5f * f.x1 + 0.5f * f.x2;
+    const float face_cy = 0.5f * f.y1 + 0.5f * f.y2;
+    state.face.valid = true;
+    state.face.x = sanitize_finite(face_cx / sw);
+    state.face.y = sanitize_finite(face_cy / sh);
+    state.face.w = sanitize_finite((f.x2 - f.x1) / sw);
+    state.face.h = sanitize_finite((f.y2 - f.y1) / sh);
+
+    state.face_rel.valid = true;
+    state.face_rel.x = clamp_finite((face_cx - crop_px.x) / std::max(1.0f, crop_px.w), 0.0f, 1.0f, 0.5f);
+    state.face_rel.y = clamp_finite((face_cy - crop_px.y) / std::max(1.0f, crop_px.h), 0.0f, 1.0f, 0.5f);
+    state.face_rel.w = clamp_finite((f.x2 - f.x1) / std::max(1.0f, crop_px.w), 0.0f, 1.0f, 0.0f);
+    state.face_rel.h = clamp_finite((f.y2 - f.y1) / std::max(1.0f, crop_px.h), 0.0f, 1.0f, 0.0f);
 }
 
 bool has_finite_landmarks(const FaceBox& f) {
@@ -256,8 +285,8 @@ int AutoFramer::select_face(const std::vector<FaceBox>& faces, int src_w, int sr
 
         float rank = f.score * size_weight;
         if (use_continuity) {
-            const float cx = (f.x1 + f.x2) * 0.5f;
-            const float cy = (f.y1 + f.y2) * 0.5f;
+            const float cx = 0.5f * f.x1 + 0.5f * f.x2;
+            const float cy = 0.5f * f.y1 + 0.5f * f.y2;
             const float dx = (cx - last_face_cx_) / sw;
             const float dy = (cy - last_face_cy_) / sh;
             const float dist = std::hypot(dx, dy);
@@ -272,95 +301,57 @@ int AutoFramer::select_face(const std::vector<FaceBox>& faces, int src_w, int sr
     return best_idx;
 }
 
-FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, int src_h, int64_t now_ms) {
+FramingResult AutoFramer::update_disabled(const std::vector<FaceBox>& faces, int tracked_idx,
+                                          float sw, float sh, float max_w, float max_h, int64_t now_ms) {
     FramingResult res{};
-    src_w = std::max(1, src_w);
-    src_h = std::max(1, src_h);
-    const float sw = static_cast<float>(src_w);
-    const float sh = static_cast<float>(src_h);
-    const float ar = (cfg_.target_aspect > 0.0f) ? cfg_.target_aspect : (sw / sh);
+    res.tracked_face_index = tracked_idx;
+    const bool has_face = (tracked_idx >= 0);
 
-    if (last_src_w_ != src_w || last_src_h_ != src_h) {
-        initialized_ = false;
-        face_lost_expired_ = false;
-        has_last_face_ = false;
-        has_motion_prev_ = false;
-        face_x_filter_.reset();
-        face_y_filter_.reset();
-        face_scale_filter_.reset();
-        last_src_w_ = src_w;
-        last_src_h_ = src_h;
+    if (has_face && (!has_last_face_ || now_ms >= last_face_ms_)) {
+        const auto& f = faces[static_cast<size_t>(tracked_idx)];
+        has_last_face_ = true;
+        last_face_cx_ = 0.5f * f.x1 + 0.5f * f.x2;
+        last_face_cy_ = 0.5f * f.y1 + 0.5f * f.y2;
+        last_face_ms_ = now_ms;
     }
 
-    float max_w = sw;
-    float max_h = sh;
-    compute_max_crop(src_w, src_h, cfg_.target_aspect, max_w, max_h);
-
-    res.tracked_face_index = select_face(faces, src_w, src_h, now_ms);
-    const bool has_face = (res.tracked_face_index >= 0);
-
-    auto populate_face_boxes = [&](const CropRect& crop_px) {
-        if (!has_face) return;
-        const auto& f = faces[res.tracked_face_index];
-        res.state.face.valid = true;
-        res.state.face.x = ((f.x1 + f.x2) * 0.5f) / sw;
-        res.state.face.y = ((f.y1 + f.y2) * 0.5f) / sh;
-        res.state.face.w = (f.x2 - f.x1) / sw;
-        res.state.face.h = (f.y2 - f.y1) / sh;
-
-        res.state.face_rel.valid = true;
-        res.state.face_rel.x = std::clamp((((f.x1 + f.x2) * 0.5f) - crop_px.x) / std::max(1.0f, crop_px.w), 0.0f, 1.0f);
-        res.state.face_rel.y = std::clamp((((f.y1 + f.y2) * 0.5f) - crop_px.y) / std::max(1.0f, crop_px.h), 0.0f, 1.0f);
-        res.state.face_rel.w = std::clamp((f.x2 - f.x1) / std::max(1.0f, crop_px.w), 0.0f, 1.0f);
-        res.state.face_rel.h = std::clamp((f.y2 - f.y1) / std::max(1.0f, crop_px.h), 0.0f, 1.0f);
+    const float crop_w = std::min(sw, max_w);
+    const float crop_h = std::min(sh, max_h);
+    const float cx = sw * 0.5f;
+    const float cy = sh * 0.5f;
+    res.crop_px = {
+        std::clamp(cx - crop_w * 0.5f, 0.0f, std::max(0.0f, sw - crop_w)),
+        std::clamp(cy - crop_h * 0.5f, 0.0f, std::max(0.0f, sh - crop_h)),
+        crop_w,
+        crop_h,
     };
+    res.state.camera_enabled = true;
+    res.state.auto_frame = false;
+    res.state.tracking = has_face;
+    res.state.holding = false;
+    res.state.x = res.crop_px.x / sw;
+    res.state.y = res.crop_px.y / sh;
+    res.state.w = res.crop_px.w / sw;
+    res.state.h = res.crop_px.h / sh;
+    res.state.zoom = 1.0f;
+    res.state.timestamp_ms = now_ms;
+    res.state.seq = ++seq_;
+    populate_face_boxes(faces, tracked_idx, sw, sh, res.crop_px, res.state);
+    update_motion(has_face, res.state.face.x, res.state.face.y, res.state.face.h, now_ms, res.state);
+    return res;
+}
 
-    if (!cfg_.enabled) {
-        if (has_face && (!has_last_face_ || now_ms >= last_face_ms_)) {
-            const auto& f = faces[res.tracked_face_index];
-            has_last_face_ = true;
-            last_face_cx_ = (f.x1 + f.x2) * 0.5f;
-            last_face_cy_ = (f.y1 + f.y2) * 0.5f;
-            last_face_ms_ = now_ms;
-        }
-        const float cx = sw * 0.5f;
-        const float cy = sh * 0.5f;
-        res.crop_px = {cx - max_w * 0.5f, cy - max_h * 0.5f, max_w, max_h};
-        res.state.camera_enabled = true;
-        res.state.auto_frame = false;
-        res.state.tracking = has_face;
-        res.state.holding = false;
-        res.state.x = res.crop_px.x / sw;
-        res.state.y = res.crop_px.y / sh;
-        res.state.w = res.crop_px.w / sw;
-        res.state.h = res.crop_px.h / sh;
-        res.state.zoom = 1.0f;
-        res.state.timestamp_ms = now_ms;
-        res.state.seq = ++seq_;
-        populate_face_boxes(res.crop_px);
-        update_motion(has_face, res.state.face.x, res.state.face.y, res.state.face.h, now_ms, res.state);
-        return res;
-    }
+AutoFramer::FramingTarget AutoFramer::compute_face_target(const std::vector<FaceBox>& faces, int tracked_idx,
+                                                          float sw, float sh, float ar,
+                                                          float min_crop_h, float max_crop_h,
+                                                          int64_t now_ms, bool backwards_ts) {
+    FramingTarget target{sw * 0.5f, sh * 0.5f, max_crop_h, false, false};
 
-    const bool backwards_ts = initialized_ && (now_ms < last_ms_);
-    const int64_t dt_ms = initialized_ ? saturating_sub_i64(now_ms, last_ms_) : 0;
-    const float dt = (dt_ms > 0)
-                         ? std::clamp(static_cast<float>(dt_ms) * 0.001f, 0.0f, 0.20f)
-                         : 0.0f;
-    const float min_crop_h = max_h / cfg_.max_zoom;
-    const float max_crop_h = max_h / cfg_.min_zoom;
-
-    float target_cx = sw * 0.5f;
-    float target_cy = sh * 0.5f;
-    float target_h = max_crop_h;
-    bool holding = false;
-    bool bypass_deadzone = false;
-
-    if (has_face) {
+    if (tracked_idx >= 0) {
         if (!backwards_ts && (!has_last_face_ || now_ms >= last_face_ms_)) {
-            const auto& f = faces[res.tracked_face_index];
-            const float box_cx = (f.x1 + f.x2) * 0.5f;
-            const float box_cy = (f.y1 + f.y2) * 0.5f;
+            const auto& f = faces[static_cast<size_t>(tracked_idx)];
+            const float box_cx = 0.5f * f.x1 + 0.5f * f.x2;
+            const float box_cy = 0.5f * f.y1 + 0.5f * f.y2;
             const float box_w = std::max(1.0f, f.x2 - f.x1);
             const float box_h = std::max(1.0f, f.y2 - f.y1);
 
@@ -369,19 +360,27 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
             float raw_cx = box_cx;
             float raw_cy = box_cy;
             if (f.has_landmarks && has_finite_landmarks(f)) {
-                const float eye_mid_x = 0.5f * (f.landmarks[0].x + f.landmarks[1].x);
-                const float eye_mid_y = 0.5f * (f.landmarks[0].y + f.landmarks[1].y);
+                const float eye_mid_x = 0.5f * f.landmarks[0].x + 0.5f * f.landmarks[1].x;
+                const float eye_mid_y = 0.5f * f.landmarks[0].y + 0.5f * f.landmarks[1].y;
                 const float nose_x = f.landmarks[2].x;
-                raw_cx = 0.50f * box_cx + 0.35f * eye_mid_x + 0.15f * nose_x;
-                raw_cy = 0.55f * (eye_mid_y + 0.16f * box_h) + 0.45f * box_cy;
+                const float cand_cx = 0.50f * box_cx + 0.35f * eye_mid_x + 0.15f * nose_x;
+                const float cand_cy = 0.55f * (eye_mid_y + 0.16f * box_h) + 0.45f * box_cy;
+                if (std::isfinite(cand_cx) && std::isfinite(cand_cy)) {
+                    raw_cx = cand_cx;
+                    raw_cy = cand_cy;
+                }
             }
-            const float geo_h = 1.18f * std::sqrt(box_w * box_h);
-            const float raw_h_px = 0.65f * geo_h + 0.35f * box_h;
+            const float box_w_norm = box_w / sh;
+            const float box_h_norm = box_h / sh;
+            const float geo_h_norm = 1.18f * std::sqrt(box_w_norm) * std::sqrt(box_h_norm);
+            const float raw_h_norm = 0.65f * geo_h_norm + 0.35f * box_h_norm;
             // Incorporate portrait/square width constraint BEFORE outlier clamping and 1-Euro filtering
             // so portrait crops get full spike rejection and smoothing.
-            const float width_constrained_h_px =
-                (box_w / std::min(0.85f, cfg_.face_fill * 1.45f)) * (cfg_.face_fill / ar);
-            float raw_scale_norm = std::max(raw_h_px, width_constrained_h_px) / sh;
+            const float width_constrained_h_norm =
+                (box_w_norm / std::min(0.85f, cfg_.face_fill * 1.45f)) * (cfg_.face_fill / ar);
+            float raw_scale_norm = clamp_finite(
+                std::max(raw_h_norm, width_constrained_h_norm),
+                0.0f, kMaxScaleNorm, kMaxScaleNorm);
 
             const int64_t face_dt_ms = has_last_face_
                                            ? saturating_sub_i64(now_ms, last_face_ms_)
@@ -418,50 +417,53 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
             last_face_ms_ = now_ms;
 
             const float desired_h = filt_h / cfg_.face_fill;
-            target_h = std::clamp(desired_h, min_crop_h, max_crop_h);
-
-            const float target_w = std::min(sw, target_h * ar);
-            const float clamped_target_h = std::min(sh, target_h);
-            target_h = clamped_target_h;
-            target_cx = filt_cx;
-            target_cy = filt_cy + (0.5f - cfg_.headroom) * clamped_target_h;
+            const float clamped_h = std::clamp(desired_h, min_crop_h, max_crop_h);
+            const float target_w = std::min(sw, clamped_h * ar);
+            const float clamped_target_h = std::min(sh, clamped_h);
+            target.h = clamped_target_h;
 
             const float half_tw = target_w * 0.5f;
             const float half_th = clamped_target_h * 0.5f;
-            target_cx = std::clamp(target_cx, half_tw, std::max(half_tw, sw - half_tw));
-            target_cy = std::clamp(target_cy, half_th, std::max(half_th, sh - half_th));
+            target.cx = std::clamp(filt_cx, half_tw, std::max(half_tw, sw - half_tw));
+            target.cy = std::clamp(filt_cy + (0.5f - cfg_.headroom) * clamped_target_h,
+                                   half_th, std::max(half_th, sh - half_th));
         } else {
-            target_cx = cur_cx_;
-            target_cy = cur_cy_;
-            target_h = cur_h_;
+            target.cx = cur_cx_;
+            target.cy = cur_cy_;
+            target.h = cur_h_;
         }
     } else if (initialized_) {
         if (backwards_ts) {
-            holding = !force_recenter_ && has_last_face_ && !face_lost_expired_ &&
-                      saturating_sub_i64(last_ms_, last_face_ms_) <= cfg_.lost_hold_ms;
-            target_cx = cur_cx_;
-            target_cy = cur_cy_;
-            target_h = cur_h_;
+            target.holding = !force_recenter_ && has_last_face_ && !face_lost_expired_ &&
+                             saturating_sub_i64(last_ms_, last_face_ms_) <= cfg_.lost_hold_ms;
+            target.cx = cur_cx_;
+            target.cy = cur_cy_;
+            target.h = cur_h_;
         } else if (!force_recenter_ && has_last_face_ &&
                    saturating_sub_i64(now_ms, last_face_ms_) <= cfg_.lost_hold_ms) {
-            holding = true;
-            target_cx = cur_cx_;
-            target_cy = cur_cy_;
-            target_h = cur_h_;
+            target.holding = true;
+            target.cx = cur_cx_;
+            target.cy = cur_cy_;
+            target.h = cur_h_;
         } else {
             // Smoothly return all the way to centered full frame (bypass deadzone so zoom reaches 1.00x)
             face_lost_expired_ = true;
-            target_cx = sw * 0.5f;
-            target_cy = sh * 0.5f;
-            target_h = max_crop_h;
-            bypass_deadzone = true;
+            target.cx = sw * 0.5f;
+            target.cy = sh * 0.5f;
+            target.h = max_crop_h;
+            target.bypass_deadzone = true;
         }
     }
 
+    return target;
+}
+
+void AutoFramer::step_gimbal(const FramingTarget& target, float sw, float max_h, float ar,
+                             float dt, int64_t now_ms, bool backwards_ts) {
     if (!initialized_) {
-        cur_cx_ = target_cx;
-        cur_cy_ = target_cy;
-        cur_h_ = target_h;
+        cur_cx_ = target.cx;
+        cur_cy_ = target.cy;
+        cur_h_ = target.h;
         vel_cx_ = 0.0f;
         vel_cy_ = 0.0f;
         vel_h_ = 0.0f;
@@ -472,66 +474,75 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
         zoom_latched_ = false;
         pan_engage_ = 0.0f;
         zoom_engage_ = 0.0f;
-    } else if (!backwards_ts) {
-        last_ms_ = now_ms;
+        return;
+    }
 
-        const float cur_w = cur_h_ * ar;
-        const float pan_err = std::hypot((target_cx - cur_cx_) / std::max(1.0f, cur_w),
-                                         (target_cy - cur_cy_) / std::max(1.0f, cur_h_));
-        const float zoom_err = std::abs(target_h - cur_h_) / std::max(1.0f, cur_h_);
+    if (backwards_ts) {
+        return;
+    }
 
-        const float pan_enter = cfg_.deadzone;
-        const float pan_exit = cfg_.deadzone * 0.25f;
-        const float zoom_enter = (cfg_.deadzone > 0.0f) ? std::max(0.06f, cfg_.deadzone * 2.2f) : 0.0f;
-        const float zoom_exit = zoom_enter * 0.25f;
+    last_ms_ = now_ms;
 
-        if (force_recenter_) {
-            bypass_deadzone = true;
-            if (pan_err <= std::max(0.005f, pan_exit) && zoom_err <= std::max(0.008f, zoom_exit)) {
-                force_recenter_ = false;
-            }
-        }
+    const float cur_w = cur_h_ * ar;
+    const float pan_err = std::hypot((target.cx - cur_cx_) / std::max(1.0f, cur_w),
+                                     (target.cy - cur_cy_) / std::max(1.0f, cur_h_));
+    const float zoom_err = std::abs(target.h - cur_h_) / std::max(1.0f, cur_h_);
 
-        if (bypass_deadzone) {
-            pan_latched_ = true;
-            zoom_latched_ = true;
-        } else {
-            if (!pan_latched_ && pan_err > pan_enter) {
-                pan_latched_ = true;
-            } else if (pan_latched_ && pan_err <= pan_exit) {
-                pan_latched_ = false;
-            }
-            if (!zoom_latched_ && zoom_err > zoom_enter) {
-                zoom_latched_ = true;
-            } else if (zoom_latched_ && zoom_err <= zoom_exit) {
-                zoom_latched_ = false;
-            }
-        }
+    const float pan_enter = cfg_.deadzone;
+    const float pan_exit = cfg_.deadzone * 0.25f;
+    const float zoom_enter = (cfg_.deadzone > 0.0f) ? std::max(0.06f, cfg_.deadzone * 2.2f) : 0.0f;
+    const float zoom_exit = zoom_enter * 0.25f;
 
-        if (dt > 0.0f) {
-            // Smoothly ramp deadzone engagement [0, 1] so motion starts & stops with C2 continuity
-            const float pan_goal = pan_latched_ ? 1.0f : 0.0f;
-            const float zoom_goal = zoom_latched_ ? 1.0f : 0.0f;
-            const float ramp_up = 1.0f - std::exp(-dt / 0.14f);
-            const float ramp_dn = 1.0f - std::exp(-dt / 0.22f);
-            pan_engage_ += (pan_goal - pan_engage_) * (pan_latched_ ? ramp_up : ramp_dn);
-            zoom_engage_ += (zoom_goal - zoom_engage_) * (zoom_latched_ ? ramp_up : ramp_dn);
-
-            const float eff_cx = cur_cx_ + pan_engage_ * (target_cx - cur_cx_);
-            const float eff_cy = cur_cy_ + pan_engage_ * (target_cy - cur_cy_);
-            const float eff_h = cur_h_ + zoom_engage_ * (target_h - cur_h_);
-
-            const float omega_pan = 2.0f / cfg_.smooth_tau_sec;
-            const float omega_zoom = 2.0f / (cfg_.smooth_tau_sec * 2.2f);
-            const float max_pan_vel = 1.5f * sw;
-            const float max_zoom_vel = 0.65f * max_h;
-
-            step_critically_damped_spring(cur_cx_, vel_cx_, eff_cx, omega_pan, max_pan_vel, dt);
-            step_critically_damped_spring(cur_cy_, vel_cy_, eff_cy, omega_pan, max_pan_vel, dt);
-            step_critically_damped_spring(cur_h_, vel_h_, eff_h, omega_zoom, max_zoom_vel, dt);
+    bool bypass_deadzone = target.bypass_deadzone;
+    if (force_recenter_) {
+        bypass_deadzone = true;
+        if (pan_err <= std::max(0.005f, pan_exit) && zoom_err <= std::max(0.008f, zoom_exit)) {
+            force_recenter_ = false;
         }
     }
 
+    if (bypass_deadzone) {
+        pan_latched_ = true;
+        zoom_latched_ = true;
+    } else {
+        if (!pan_latched_ && pan_err > pan_enter) {
+            pan_latched_ = true;
+        } else if (pan_latched_ && pan_err <= pan_exit) {
+            pan_latched_ = false;
+        }
+        if (!zoom_latched_ && zoom_err > zoom_enter) {
+            zoom_latched_ = true;
+        } else if (zoom_latched_ && zoom_err <= zoom_exit) {
+            zoom_latched_ = false;
+        }
+    }
+
+    if (dt > 0.0f) {
+        // Smoothly ramp deadzone engagement [0, 1] so motion starts & stops with C2 continuity
+        const float pan_goal = pan_latched_ ? 1.0f : 0.0f;
+        const float zoom_goal = zoom_latched_ ? 1.0f : 0.0f;
+        const float ramp_up = 1.0f - std::exp(-dt / 0.14f);
+        const float ramp_dn = 1.0f - std::exp(-dt / 0.22f);
+        pan_engage_ += (pan_goal - pan_engage_) * (pan_latched_ ? ramp_up : ramp_dn);
+        zoom_engage_ += (zoom_goal - zoom_engage_) * (zoom_latched_ ? ramp_up : ramp_dn);
+
+        const float eff_cx = cur_cx_ + pan_engage_ * (target.cx - cur_cx_);
+        const float eff_cy = cur_cy_ + pan_engage_ * (target.cy - cur_cy_);
+        const float eff_h = cur_h_ + zoom_engage_ * (target.h - cur_h_);
+
+        const float omega_pan = 2.0f / cfg_.smooth_tau_sec;
+        const float omega_zoom = 2.0f / (cfg_.smooth_tau_sec * 2.2f);
+        const float max_pan_vel = 1.5f * sw;
+        const float max_zoom_vel = 0.65f * max_h;
+
+        step_critically_damped_spring(cur_cx_, vel_cx_, eff_cx, omega_pan, max_pan_vel, dt);
+        step_critically_damped_spring(cur_cy_, vel_cy_, eff_cy, omega_pan, max_pan_vel, dt);
+        step_critically_damped_spring(cur_h_, vel_h_, eff_h, omega_zoom, max_zoom_vel, dt);
+    }
+}
+
+CropRect AutoFramer::clamp_and_build_crop(float sw, float sh, float ar,
+                                          float min_crop_h, float max_crop_h) {
     // Clamp inside source bounds and zero outward velocity on boundary contact
     const float clamped_h = std::clamp(cur_h_, min_crop_h, max_crop_h);
     if (clamped_h != cur_h_) {
@@ -554,15 +565,63 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
         vel_cy_ = 0.0f;
     }
 
-    res.crop_px.x = std::clamp(cur_cx_ - final_w * 0.5f, 0.0f, std::max(0.0f, sw - final_w));
-    res.crop_px.y = std::clamp(cur_cy_ - final_h * 0.5f, 0.0f, std::max(0.0f, sh - final_h));
-    res.crop_px.w = final_w;
-    res.crop_px.h = final_h;
+    return CropRect{
+        std::clamp(cur_cx_ - final_w * 0.5f, 0.0f, std::max(0.0f, sw - final_w)),
+        std::clamp(cur_cy_ - final_h * 0.5f, 0.0f, std::max(0.0f, sh - final_h)),
+        final_w,
+        final_h,
+    };
+}
+
+FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, int src_h, int64_t now_ms) {
+    src_w = std::max(1, src_w);
+    src_h = std::max(1, src_h);
+    const float sw = static_cast<float>(src_w);
+    const float sh = static_cast<float>(src_h);
+    const float ar = (cfg_.target_aspect > 0.0f) ? cfg_.target_aspect : (sw / sh);
+
+    if (last_src_w_ != src_w || last_src_h_ != src_h) {
+        initialized_ = false;
+        face_lost_expired_ = false;
+        has_last_face_ = false;
+        has_motion_prev_ = false;
+        face_x_filter_.reset();
+        face_y_filter_.reset();
+        face_scale_filter_.reset();
+        last_src_w_ = src_w;
+        last_src_h_ = src_h;
+    }
+
+    float max_w = sw;
+    float max_h = sh;
+    compute_max_crop(src_w, src_h, cfg_.target_aspect, max_w, max_h);
+
+    const int tracked_idx = select_face(faces, src_w, src_h, now_ms);
+    if (!cfg_.enabled) {
+        return update_disabled(faces, tracked_idx, sw, sh, max_w, max_h, now_ms);
+    }
+
+    const bool has_face = (tracked_idx >= 0);
+    const bool backwards_ts = initialized_ && (now_ms < last_ms_);
+    const int64_t dt_ms = initialized_ ? saturating_sub_i64(now_ms, last_ms_) : 0;
+    const float dt = (dt_ms > 0)
+                         ? std::clamp(static_cast<float>(dt_ms) * 0.001f, 0.0f, 0.20f)
+                         : 0.0f;
+    const float min_crop_h = max_h / cfg_.max_zoom;
+    const float max_crop_h = max_h / cfg_.min_zoom;
+
+    const FramingTarget target = compute_face_target(
+        faces, tracked_idx, sw, sh, ar, min_crop_h, max_crop_h, now_ms, backwards_ts);
+    step_gimbal(target, sw, max_h, ar, dt, now_ms, backwards_ts);
+
+    FramingResult res{};
+    res.tracked_face_index = tracked_idx;
+    res.crop_px = clamp_and_build_crop(sw, sh, ar, min_crop_h, max_crop_h);
 
     res.state.camera_enabled = true;
     res.state.auto_frame = true;
     res.state.tracking = has_face;
-    res.state.holding = holding;
+    res.state.holding = target.holding;
     res.state.x = res.crop_px.x / sw;
     res.state.y = res.crop_px.y / sh;
     res.state.w = res.crop_px.w / sw;
@@ -570,7 +629,7 @@ FramingResult AutoFramer::update(const std::vector<FaceBox>& faces, int src_w, i
     res.state.zoom = max_h / std::max(1.0f, res.crop_px.h);
     res.state.timestamp_ms = now_ms;
     res.state.seq = ++seq_;
-    populate_face_boxes(res.crop_px);
+    populate_face_boxes(faces, tracked_idx, sw, sh, res.crop_px, res.state);
     const bool motion_has_face = has_face && !backwards_ts && face_scale_filter_.initialized();
     update_motion(motion_has_face,
                   motion_has_face ? (last_face_cx_ / sw) : 0.5f,
@@ -729,21 +788,25 @@ void crop_and_resize_rgb(const uint8_t* src_rgb, int src_w, int src_h,
     const float max_sx = static_cast<float>(src_w - 1);
     const float max_sy = static_cast<float>(src_h - 1);
 
-    std::vector<int> x0_lut(static_cast<size_t>(dst_w));
-    std::vector<int> x1_lut(static_cast<size_t>(dst_w));
-    std::vector<int> fx_lut(static_cast<size_t>(dst_w));
+    const size_t dst_w_sz = static_cast<size_t>(dst_w);
+    thread_local std::vector<BilinearTapX> x_taps;
+    if (x_taps.size() != dst_w_sz) {
+        x_taps.resize(dst_w_sz);
+    }
     for (int ox = 0; ox < dst_w; ++ox) {
         const float sx = std::clamp(cx + (static_cast<float>(ox) + 0.5f) * scale_x - 0.5f, 0.0f, max_sx);
         const int x0 = static_cast<int>(sx);
         const int x1 = std::min(x0 + 1, src_w - 1);
         const int fx = std::clamp(static_cast<int>((sx - static_cast<float>(x0)) * 256.0f + 0.5f), 0, 256);
-        x0_lut[ox] = x0 * 3;
-        x1_lut[ox] = x1 * 3;
-        fx_lut[ox] = fx;
+        x_taps[static_cast<size_t>(ox)] = BilinearTapX{
+            static_cast<size_t>(x0) * 3,
+            static_cast<size_t>(x1) * 3,
+            fx,
+        };
     }
 
     const size_t src_stride = static_cast<size_t>(src_w) * 3;
-    const size_t dst_stride = static_cast<size_t>(dst_w) * 3;
+    const size_t dst_stride = dst_w_sz * 3;
 
     for (int oy = 0; oy < dst_h; ++oy) {
         const float sy = std::clamp(cy + (static_cast<float>(oy) + 0.5f) * scale_y - 0.5f, 0.0f, max_sy);
@@ -756,10 +819,9 @@ void crop_and_resize_rgb(const uint8_t* src_rgb, int src_w, int src_h,
         const uint8_t* row1 = src_rgb + static_cast<size_t>(y1) * src_stride;
         uint8_t* dst = dst_rgb + static_cast<size_t>(oy) * dst_stride;
 
-        for (int ox = 0; ox < dst_w; ++ox) {
-            const int o0 = x0_lut[ox];
-            const int o1 = x1_lut[ox];
-            const int fx = fx_lut[ox];
+        for (size_t ox = 0; ox < dst_w_sz; ++ox) {
+            const BilinearTapX& tap = x_taps[ox];
+            const int fx = tap.fx;
             const int ifx = 256 - fx;
 
             const int w00 = ifx * ify;
@@ -767,10 +829,10 @@ void crop_and_resize_rgb(const uint8_t* src_rgb, int src_w, int src_h,
             const int w01 = ifx * fy;
             const int w11 = fx * fy;
 
-            const uint8_t* p00 = row0 + o0;
-            const uint8_t* p10 = row0 + o1;
-            const uint8_t* p01 = row1 + o0;
-            const uint8_t* p11 = row1 + o1;
+            const uint8_t* p00 = row0 + tap.o0;
+            const uint8_t* p10 = row0 + tap.o1;
+            const uint8_t* p01 = row1 + tap.o0;
+            const uint8_t* p11 = row1 + tap.o1;
 
             dst[0] = static_cast<uint8_t>((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768) >> 16);
             dst[1] = static_cast<uint8_t>((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768) >> 16);

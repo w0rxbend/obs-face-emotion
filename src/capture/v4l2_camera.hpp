@@ -68,6 +68,9 @@ private:
         size_t length = 0;
     };
 
+    bool negotiate_format(const std::string& device_path, int req_width, int req_height, std::string& err);
+    void negotiate_fps(int req_fps);
+    bool map_capture_buffers(std::string& err);
     bool decode_mjpeg(const uint8_t* src, size_t len, FrameRGB& out, std::string& err);
     bool decode_yuyv(const uint8_t* src, size_t len, FrameRGB& out) const;
     bool requeue_buffer(uint32_t index, int* out_errno = nullptr);

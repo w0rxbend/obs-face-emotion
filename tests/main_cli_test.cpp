@@ -1,4 +1,5 @@
 #include "capture/jpeg_encoder.hpp"
+#include "test_macros.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -10,14 +11,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
-
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
 
 namespace {
 
@@ -294,6 +287,59 @@ int main(int argc, char** argv) {
 
             std::filesystem::remove_all(partial_dir, ec);
         }
+    }
+
+    // 8b. Regular-file validation (R04-05): directories named like .ncnn.param/.bin are ignored
+    {
+        const auto dir_models = tmp_dir / ("smartcam_b04_dir_models_" + tag);
+        std::filesystem::create_directories(dir_models / "palm_full.ncnn.param", ec);
+        CHECK(!ec);
+        std::filesystem::create_directories(dir_models / "palm_full.ncnn.bin", ec);
+        CHECK(!ec);
+        std::filesystem::create_directories(dir_models / "hand_full.ncnn.param", ec);
+        CHECK(!ec);
+        std::filesystem::create_directories(dir_models / "hand_full.ncnn.bin", ec);
+        CHECK(!ec);
+
+        const auto r_dir_hands = run_binary(bin, {
+            "--no-camera",
+            "--no-emotion",
+            "--reactions",
+            "--models-dir", dir_models.string(),
+            "--image", valid_jpg.string(),
+        });
+        CHECK(r_dir_hands.exit_code == 1);
+        CHECK(r_dir_hands.err.find("disabling reactions module") != std::string::npos);
+        CHECK(r_dir_hands.err.find("No active modules") != std::string::npos);
+
+        const auto models_src = std::filesystem::path(SMARTCAM_MODELS_DIR);
+        const auto rf_param = models_src / "RetinaFace_mobile320.ncnn.param";
+        const auto rf_bin = models_src / "RetinaFace_mobile320.ncnn.bin";
+        if (std::filesystem::exists(rf_param) && std::filesystem::exists(rf_bin)) {
+            std::filesystem::create_directories(dir_models / "scrfd_10g_kps.ncnn.param", ec);
+            CHECK(!ec);
+            std::filesystem::create_directories(dir_models / "scrfd_10g_kps.ncnn.bin", ec);
+            CHECK(!ec);
+            std::filesystem::copy_file(rf_param, dir_models / "RetinaFace_mobile320.ncnn.param",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            CHECK(!ec);
+            std::filesystem::copy_file(rf_bin, dir_models / "RetinaFace_mobile320.ncnn.bin",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            CHECK(!ec);
+
+            const auto r_dir_fb = run_binary(bin, {
+                "--cpu",
+                "--no-emotion",
+                "--no-reactions",
+                "--models-dir", dir_models.string(),
+                "--image", valid_jpg.string(),
+            });
+            CHECK(r_dir_fb.exit_code == 0);
+            CHECK(r_dir_fb.err.find("falling back to RetinaFace_mobile320") != std::string::npos);
+            CHECK(r_dir_fb.out.find("RetinaFace_mobile320") != std::string::npos);
+        }
+
+        std::filesystem::remove_all(dir_models, ec);
     }
 
     // 9. Lazy models_dir resolution (R04-05) + boundary-clamped runtime flags on --image

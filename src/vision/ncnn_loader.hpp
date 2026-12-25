@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "datareader.h"
@@ -29,6 +30,17 @@ struct NcnnBackendConfig {
 
 inline int clamp_ncnn_threads(int cpu_threads) {
     return std::clamp(cpu_threads, 1, 64);
+}
+
+// Validate RGB24 dimensions so row strides (width * 3) and total byte count
+// (width * height * 3) stay within signed 32-bit int limits assumed by ncnn pixel loaders.
+inline bool is_valid_rgb24_dims(int width, int height) {
+    constexpr int kMaxRgbDim = std::numeric_limits<int>::max() / 3;
+    if (width <= 0 || height <= 0 || width > kMaxRgbDim || height > kMaxRgbDim) {
+        return false;
+    }
+    return static_cast<int64_t>(width) * static_cast<int64_t>(height) * 3 <=
+           static_cast<int64_t>(std::numeric_limits<int>::max());
 }
 
 // Resolve Vulkan vs CPU configuration.
@@ -256,6 +268,48 @@ inline bool load_ncnn_with_fallback(bool request_vulkan,
     return false;
 }
 
+struct NcnnNetLoadConfig {
+    const char* component_label = "ncnn model";
+    std::string_view model_name;
+    bool use_vulkan = false;
+    int cpu_threads = 1;
+};
+
+// Load a single ncnn::Net with resolved backend, run inference/Vulkan warmup probes,
+// and fall back once to CPU if Vulkan loading or probing fails.
+template <typename LoadNetFn, typename ProbeFn>
+inline bool load_ncnn_net_with_probe(ncnn::Net& net,
+                                     const NcnnNetLoadConfig& load_cfg,
+                                     LoadNetFn&& load_net,
+                                     ProbeFn&& probe,
+                                     std::string& err) {
+    constexpr int kVulkanWarmupPasses = 3;
+    const char* label = load_cfg.component_label ? load_cfg.component_label : "ncnn model";
+    const std::string suffix =
+        load_cfg.model_name.empty() ? std::string() : (" for " + std::string(load_cfg.model_name));
+    return load_ncnn_with_fallback(
+        load_cfg.use_vulkan, load_cfg.cpu_threads,
+        [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
+            apply_ncnn_options(net, cfg);
+            if (!load_net(attempt_err)) {
+                return false;
+            }
+            const int probe_passes = net.opt.use_vulkan_compute ? kVulkanWarmupPasses : 1;
+            for (int pass = 0; pass < probe_passes; ++pass) {
+                if (!probe()) {
+                    attempt_err = std::string(label) +
+                                  (pass == 0 ? " inference probe failed"
+                                             : " Vulkan warmup probe failed") +
+                                  suffix;
+                    return false;
+                }
+            }
+            return true;
+        },
+        [&]() { net.clear(); },
+        err);
+}
+
 struct NcnnOutputSlot {
     const char* name = nullptr;
     ncnn::Mat* dst = nullptr;
@@ -399,11 +453,10 @@ inline ncnn::Mat ncnn_from_pixels_roi_resize_c3(const uint8_t* rgb,
                                                 int roih,
                                                 int dst_w,
                                                 int dst_h) {
-    if (!rgb || frame_w <= 0 || frame_h <= 0 ||
+    if (!rgb || !is_valid_rgb24_dims(frame_w, frame_h) ||
         roix < 0 || roiy < 0 || roiw <= 0 || roih <= 0 ||
         roix > frame_w - roiw || roiy > frame_h - roih ||
-        dst_w <= 0 || dst_h <= 0 ||
-        frame_w > std::numeric_limits<int>::max() / 3) {
+        dst_w <= 0 || dst_h <= 0) {
         return {};
     }
 

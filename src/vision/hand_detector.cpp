@@ -158,8 +158,8 @@ float compute_logit_threshold(float palm_thres) {
 bool is_valid_warp_inputs(const RgbImageView& src, const OrientedQuad& quad,
                           int dst_w, int dst_h) {
     return src.data != nullptr &&
+           is_valid_rgb24_dims(src.width, src.height) &&
            src.width >= 2 && src.height >= 2 &&
-           src.width <= std::numeric_limits<int>::max() / 3 &&
            dst_w > 0 && dst_h > 0 &&
            dst_w <= 8192 && dst_h <= 8192 &&
            std::isfinite(quad.p0x) && std::isfinite(quad.p0y) &&
@@ -223,11 +223,14 @@ ncnn::Mat warp_quad_rgb_to_planar_f32(const RgbImageView& src,
     const float max_x = std::max({c00_x, c10_x, c01_x, c11_x});
     const float min_y = std::min({c00_y, c10_y, c01_y, c11_y});
     const float max_y = std::max({c00_y, c10_y, c01_y, c11_y});
+    // Require a 1px interior safety margin so FMA contraction on row_x + dx * ux cannot
+    // push x0/y0 outside [0, width-2] / [0, height-2] and over-read the RGB buffer.
     const bool all_interior =
         corners_finite &&
+        src.width >= 3 && src.height >= 3 &&
         src.width <= (1 << 24) && src.height <= (1 << 24) &&
-        min_x >= 0.0f && max_x < max_sx &&
-        min_y >= 0.0f && max_y < max_sy;
+        min_x >= 1.0f && max_x < static_cast<float>(src.width - 2) &&
+        min_y >= 1.0f && max_y < static_cast<float>(src.height - 2);
 
     float* ch_r = dst.channel(0);
     float* ch_g = dst.channel(1);
@@ -365,7 +368,7 @@ std::vector<PalmRegion> nms_palm_regions(std::vector<PalmRegion> candidates, int
               [](const PalmRegion& a, const PalmRegion& b) { return a.score > b.score; });
 
     std::vector<PalmRegion> kept;
-    kept.reserve(static_cast<size_t>(max_hands));
+    kept.reserve(std::min<size_t>(static_cast<size_t>(max_hands), candidates.size()));
     for (const auto& c : candidates) {
         bool suppressed = false;
         for (const auto& k : kept) {
@@ -701,7 +704,8 @@ bool HandDetector::load_from_memory(const char* palm_param_mem, const unsigned c
 std::vector<HandLandmarks> HandDetector::detect_rgb(const uint8_t* rgb, int width, int height,
                                                     float palm_thres, int max_hands) const {
     std::vector<HandLandmarks> results;
-    if (!loaded_ || !rgb || width < 2 || height < 2 || max_hands <= 0 ||
+    if (!loaded_ || !rgb || !is_valid_rgb24_dims(width, height) ||
+        width < 2 || height < 2 || max_hands <= 0 ||
         !std::isfinite(palm_thres) || palm_thres > 1.0f) {
         return results;
     }

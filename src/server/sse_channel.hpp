@@ -1,0 +1,50 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ofe {
+
+// Thread-safe Server-Sent Events broadcast channel with bounded client slots,
+// non-blocking delivery, backpressure eviction, and RAII FD cleanup.
+class SseChannel {
+public:
+    SseChannel() = default;
+    ~SseChannel() { close_all(); }
+
+    SseChannel(const SseChannel&) = delete;
+    SseChannel& operator=(const SseChannel&) = delete;
+
+    void reset(std::string initial_json);
+    std::string snapshot() const;
+    void publish(std::string json);
+    bool attach(int client_fd, std::string_view origin, int wake_fd,
+                const std::atomic<bool>& running);
+    void prune_disconnected();
+    void close_all();
+    size_t client_count() const;
+
+private:
+    struct Client {
+        int fd = -1;
+        std::string pending;
+        size_t pending_offset = 0;
+        int stall_count = 0;
+        bool dirty = false;
+    };
+
+    static bool flush_pending_locked(Client& c);
+    static bool send_frame_locked(Client& c, const std::string& sse_msg);
+    void prune_disconnected_locked();
+
+    mutable std::mutex mu_;
+    std::string latest_json_;
+    std::vector<Client> clients_;
+    bool closed_ = false;
+};
+
+} // namespace ofe

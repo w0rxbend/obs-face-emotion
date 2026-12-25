@@ -3,7 +3,9 @@
 #include "features/format_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <span>
 #include <sstream>
 
 namespace ofe {
@@ -68,6 +70,32 @@ ReactionKind single_hand_reaction(HandPose p) {
         case HandPose::Peace: return ReactionKind::Balloons;
         default: return ReactionKind::None;
     }
+}
+
+ReactionKind detect_reaction_candidate_from_poses(const std::vector<HandLandmarks>& hands,
+                                                  std::span<const HandPose> poses) {
+    if (hands.empty() || poses.empty()) return ReactionKind::None;
+
+    if (hands.size() >= 2 && poses.size() >= 2) {
+        if (is_two_hand_heart(hands[0], hands[1])) {
+            return ReactionKind::Hearts;
+        }
+        const HandPose p0 = poses[0];
+        const HandPose p1 = poses[1];
+        if (p0 == HandPose::ThumbsUp && p1 == HandPose::ThumbsUp) return ReactionKind::Fireworks;
+        if (p0 == HandPose::ThumbsDown && p1 == HandPose::ThumbsDown) return ReactionKind::Rain;
+        if (p0 == HandPose::Peace && p1 == HandPose::Peace) return ReactionKind::Confetti;
+        if (p0 == HandPose::RockOn && p1 == HandPose::RockOn) return ReactionKind::Lasers;
+
+        // Deterministic, order-independent 1-hand fallback for mixed two-hand poses
+        const ReactionKind r0 = single_hand_reaction(p0);
+        const ReactionKind r1 = single_hand_reaction(p1);
+        if (r0 == ReactionKind::None) return r1;
+        if (r1 == ReactionKind::None) return r0;
+        return (static_cast<int>(r0) < static_cast<int>(r1)) ? r0 : r1;
+    }
+
+    return single_hand_reaction(poses[0]);
 }
 
 } // namespace
@@ -269,27 +297,12 @@ bool is_two_hand_heart(const HandLandmarks& a, const HandLandmarks& b) {
 
 ReactionKind detect_reaction_candidate(const std::vector<HandLandmarks>& hands) {
     if (hands.empty()) return ReactionKind::None;
-
-    if (hands.size() >= 2) {
-        if (is_two_hand_heart(hands[0], hands[1])) {
-            return ReactionKind::Hearts;
-        }
-        const HandPose p0 = classify_hand_pose(hands[0]);
-        const HandPose p1 = classify_hand_pose(hands[1]);
-        if (p0 == HandPose::ThumbsUp && p1 == HandPose::ThumbsUp) return ReactionKind::Fireworks;
-        if (p0 == HandPose::ThumbsDown && p1 == HandPose::ThumbsDown) return ReactionKind::Rain;
-        if (p0 == HandPose::Peace && p1 == HandPose::Peace) return ReactionKind::Confetti;
-        if (p0 == HandPose::RockOn && p1 == HandPose::RockOn) return ReactionKind::Lasers;
-
-        // Deterministic, order-independent 1-hand fallback for mixed two-hand poses
-        const ReactionKind r0 = single_hand_reaction(p0);
-        const ReactionKind r1 = single_hand_reaction(p1);
-        if (r0 == ReactionKind::None) return r1;
-        if (r1 == ReactionKind::None) return r0;
-        return (static_cast<int>(r0) < static_cast<int>(r1)) ? r0 : r1;
+    std::array<HandPose, 2> poses{};
+    const size_t n = std::min<size_t>(hands.size(), poses.size());
+    for (size_t i = 0; i < n; ++i) {
+        poses[i] = classify_hand_pose(hands[i]);
     }
-
-    return single_hand_reaction(classify_hand_pose(hands[0]));
+    return detect_reaction_candidate_from_poses(hands, std::span<const HandPose>(poses.data(), n));
 }
 
 ReactionTrigger::ReactionTrigger(const ReactionConfig& cfg) : cfg_(cfg) {
@@ -305,8 +318,15 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
     state_.enabled = true;
     state_.hands_detected = static_cast<int>(hands.size());
     state_.hand_poses.clear();
-    for (const auto& h : hands) {
-        state_.hand_poses.emplace_back(hand_pose_name(classify_hand_pose(h)));
+    state_.hand_poses.reserve(hands.size());
+    std::array<HandPose, 2> first_poses{};
+    const size_t top_n = std::min<size_t>(hands.size(), first_poses.size());
+    for (size_t i = 0; i < hands.size(); ++i) {
+        const HandPose pose = classify_hand_pose(hands[i]);
+        if (i < first_poses.size()) {
+            first_poses[i] = pose;
+        }
+        state_.hand_poses.emplace_back(hand_pose_name(pose));
     }
     state_.timestamp_ms = now_ms;
     ++state_.seq;
@@ -329,11 +349,20 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
         }
     }
 
+    if (has_last_ms_ && now_ms < last_ms_) {
+        // Out-of-order / backwards timestamp: never rewind pending_last_seen_ms_
+        // or wipe an active pending hold / mutate cooldown or release state.
+        return state_;
+    }
+    has_last_ms_ = true;
+    last_ms_ = now_ms;
+
     if (state_.active && now_ms >= active_until_ms_) {
         state_.active = false;
     }
 
-    const ReactionKind cand = detect_reaction_candidate(hands);
+    const ReactionKind cand =
+        detect_reaction_candidate_from_poses(hands, std::span<const HandPose>(first_poses.data(), top_n));
     if (cand == ReactionKind::None) {
         if (wait_release_) {
             if (!release_tracking_) {
@@ -379,11 +408,11 @@ ReactionState ReactionTrigger::update(const std::vector<HandLandmarks>& hands,
 
     bool confirmed_this_frame = true;
     if (cand == pending_) {
-        pending_last_seen_ms_ = now_ms;
+        pending_last_seen_ms_ = std::max(pending_last_seen_ms_, now_ms);
     } else if (is_two_hand_promotion(pending_, cand)) {
         // Seamlessly upgrade 1-hand hold to 2-hand reaction without firing the 1-hand version
         pending_ = cand;
-        pending_last_seen_ms_ = now_ms;
+        pending_last_seen_ms_ = std::max(pending_last_seen_ms_, now_ms);
     } else if (is_two_hand_demotion(pending_, cand) &&
                saturating_sub_i64(now_ms, pending_last_seen_ms_) <= cfg_.flicker_ms) {
         // Ignore brief 1-hand flicker while holding a 2-hand gesture,

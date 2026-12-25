@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server/obs_server.hpp"
+#include "test_macros.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -13,16 +14,6 @@
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
-
-#ifndef CHECK
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::cerr << "FAIL at " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
-            std::exit(1);                                                                     \
-        }                                                                                     \
-    } while (0)
-#endif
 
 namespace test_http {
 

@@ -185,7 +185,7 @@ bool parse_http_request_line(std::string_view raw, HttpRequestLine& out) {
     }
 
     if (full_target.empty()) return false;
-    if (full_target[0] != '/' && full_target != "*") return false;
+    if (!(full_target[0] == '/' || (full_target == "*" && method == "OPTIONS"))) return false;
     for (char c : full_target) {
         const unsigned char uc = static_cast<unsigned char>(c);
         if (uc <= 0x20 || uc >= 0x7F) return false;
@@ -285,7 +285,7 @@ bool is_loopback_origin(std::string_view origin) {
     std::string_view rest;
     bool matched = false;
     for (std::string_view prefix : kPrefixes) {
-        if (origin.size() >= prefix.size() && origin.substr(0, prefix.size()) == prefix) {
+        if (origin.size() >= prefix.size() && ascii_iequals(origin.substr(0, prefix.size()), prefix)) {
             rest = origin.substr(prefix.size());
             matched = true;
             break;
@@ -392,7 +392,7 @@ bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view 
 
     constexpr std::string_view kHttpPrefix = "http://";
     if (origin.value.size() <= kHttpPrefix.size() ||
-        origin.value.substr(0, kHttpPrefix.size()) != kHttpPrefix) {
+        !ascii_iequals(origin.value.substr(0, kHttpPrefix.size()), kHttpPrefix)) {
         return false;
     }
     const std::string_view origin_authority = origin.value.substr(kHttpPrefix.size());

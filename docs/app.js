@@ -83,7 +83,7 @@
       }
     } else {
       stopGimbalLoop();
-      clearGimbalPointer();
+      resetGimbalInteraction();
     }
 
     maskDemoActive = activeTab === "masks" && canRun;
@@ -97,9 +97,8 @@
       }
     } else {
       stopMaskDemoLoop();
-      clearMaskPointer(false);
+      resetMaskPhysics();
       releaseMaskRingBuf();
-      maskParticles.length = 0;
     }
   }
 
@@ -119,11 +118,11 @@
     });
     if (tabId !== "gimbal") {
       stopGimbalLoop();
-      clearGimbalPointer();
+      resetGimbalInteraction();
     }
     if (tabId !== "masks") {
       stopMaskDemoLoop();
-      clearMaskPointer(false);
+      resetMaskPhysics();
     }
     syncPlaygroundLoops();
   }
@@ -274,12 +273,15 @@
     });
   }
 
+  const GIMBAL_MANUAL_HOLD_MS = 2200;
   const sim = {
     // Simulated face in normalized sensor coords [0..1]
     faceX: 0.52,
     faceY: 0.45,
     faceH: 0.24,
     pointerInside: false,
+    manualHoldUntil: 0,
+    swayStartTs: null,
     // Gimbal spring state (crop center cx, cy and zoom z)
     cx: 0.5,
     cy: 0.46,
@@ -325,15 +327,25 @@
 
   if (recenterBtn) {
     recenterBtn.addEventListener("click", () => {
+      const now = performance.now();
       sim.faceX = 0.5;
       sim.faceY = 0.46;
+      sim.pointerInside = false;
+      sim.manualHoldUntil = now + GIMBAL_MANUAL_HOLD_MS;
+      sim.swayStartTs = null;
       sim.deadzoneUnlocked = true;
-      if (reducedMotion && gimbalActive) renderGimbal(performance.now(), true);
+      if (reducedMotion && gimbalActive) renderGimbal(now, true);
     });
   }
 
   function clearGimbalPointer() {
     sim.pointerInside = false;
+  }
+
+  function resetGimbalInteraction() {
+    clearGimbalPointer();
+    sim.manualHoldUntil = 0;
+    sim.swayStartTs = null;
   }
 
   if (sensorCanvas) {
@@ -345,6 +357,8 @@
       sim.faceX = nx;
       sim.faceY = ny;
       sim.pointerInside = true;
+      sim.manualHoldUntil = 0;
+      sim.swayStartTs = null;
       scheduleGimbalReducedRedraw();
     };
     sensorCanvas.addEventListener("pointermove", updateFromEvent);
@@ -352,7 +366,11 @@
     sensorCanvas.addEventListener("pointerleave", clearGimbalPointer);
     sensorCanvas.addEventListener("pointercancel", clearGimbalPointer);
     sensorCanvas.addEventListener("pointerup", (e) => {
-      if (e.pointerType !== "mouse") clearGimbalPointer();
+      if (e.pointerType !== "mouse") {
+        sim.pointerInside = false;
+        sim.manualHoldUntil = performance.now() + GIMBAL_MANUAL_HOLD_MS;
+        sim.swayStartTs = null;
+      }
     });
   }
 
@@ -422,9 +440,12 @@
     const dt = singleShot ? 0.016 : Math.min(0.05, Math.max(0.001, (now - gimbalLast) * 0.001));
     gimbalLast = now;
 
-    if (!sim.pointerInside && !reducedMotion) {
+    if (!sim.pointerInside && !reducedMotion && now >= sim.manualHoldUntil) {
+      if (sim.swayStartTs === null) {
+        sim.swayStartTs = now;
+      }
       // Gentle natural presenter sway when user isn't steering manually
-      const t = now * 0.00075;
+      const t = (now - sim.swayStartTs) * 0.00075;
       sim.faceX = 0.5 + Math.sin(t) * 0.22;
       sim.faceY = 0.46 + Math.sin(t * 1.7) * 0.08;
     }
@@ -868,22 +889,36 @@
     });
   }
 
+  function resetMaskPhysics() {
+    mp.ptrOn = false;
+    mp.rawVx = 0;
+    mp.rawVy = 0;
+    mp.rawE = 0;
+    mp.vx = 0;
+    mp.vy = 0;
+    mp.energy = 0;
+    mp.surge = 0;
+    mp.sloshX = 0;
+    mp.sloshY = 0;
+    mp.sloshVx = 0;
+    mp.sloshVy = 0;
+    mp.faceX = 0.5;
+    mp.faceY = 0.5;
+    maskParticles.length = 0;
+    if (lastMaskPct !== 0) {
+      lastMaskPct = 0;
+      if (maskEnergyVal) maskEnergyVal.textContent = "0%";
+      if (maskEnergyBar) maskEnergyBar.style.width = "0%";
+    }
+  }
+
   function clearMaskPointer(renderIfReduced = true) {
     mp.ptrOn = false;
     mp.rawVx = 0;
     mp.rawVy = 0;
     mp.rawE = 0;
     if (reducedMotion) {
-      mp.vx = 0;
-      mp.vy = 0;
-      mp.energy = 0;
-      mp.surge = 0;
-      mp.sloshX = 0;
-      mp.sloshY = 0;
-      mp.sloshVx = 0;
-      mp.sloshVy = 0;
-      mp.faceX = 0.5;
-      mp.faceY = 0.5;
+      resetMaskPhysics();
       if (renderIfReduced && maskDemoActive) renderMaskDemo(performance.now(), true);
     }
   }
@@ -1308,6 +1343,7 @@
   if (reducedMotionQuery) {
     onReducedMotionChange = (e) => {
       reducedMotion = e.matches;
+      resetMaskPhysics();
       syncPlaygroundLoops();
     };
     if (typeof reducedMotionQuery.addEventListener === "function") {
@@ -1330,7 +1366,7 @@
   }
 
   function onWindowBlur() {
-    clearGimbalPointer();
+    resetGimbalInteraction();
     clearMaskPointer(true);
   }
   window.addEventListener("blur", onWindowBlur);
@@ -1338,9 +1374,8 @@
   function pausePlaygroundForBfcache() {
     stopGimbalLoop();
     stopMaskDemoLoop();
-    clearGimbalPointer();
-    clearMaskPointer(false);
-    maskParticles.length = 0;
+    resetGimbalInteraction();
+    resetMaskPhysics();
     releaseMaskRingBuf();
     if (vfxEngine) {
       vfxEngine.pause();
@@ -1354,9 +1389,8 @@
     tornDown = true;
     stopGimbalLoop();
     stopMaskDemoLoop();
-    clearGimbalPointer();
-    clearMaskPointer(false);
-    maskParticles.length = 0;
+    resetGimbalInteraction();
+    resetMaskPhysics();
     releaseMaskRingBuf();
     if (vfxEngine) vfxEngine.destroy();
     if (io) { io.disconnect(); io = null; }
@@ -1448,7 +1482,8 @@
         { key: "palette", label: "palette", type: "select", choices: ["", "fire", "blue", "plasma", "emerald", "void"], def: "" },
         { key: "mirror", label: "mirror=1 (match selfie flip)", type: "bool", def: true },
         { key: "reactive", label: "reactive=1 (also emotion-reactive)", type: "bool", def: false },
-        { key: "preview", label: "preview=1 (mouse test + grid)", type: "bool", def: false }
+        { key: "preview", label: "preview=1 (mouse test + grid)", type: "bool", def: false },
+        { key: "debug", label: "debug=1 (motion telemetry HUD)", type: "bool", def: false }
       ]
     }
   };

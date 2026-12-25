@@ -39,7 +39,7 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
 
   const TAU = Math.PI * 2;
   const rand = (a, b) => a + Math.random() * (b - a);
-  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const clamp = (v, lo, hi) => (typeof v !== "number" || Number.isNaN(v) ? lo : v < lo ? lo : v > hi ? hi : v);
   const lerp = (a, b, t) => a + (b - a) * t;
   const smoothstep = (e0, e1, x) => {
     const t = clamp((x - e0) / (e1 - e0), 0, 1);
@@ -1520,6 +1520,8 @@ window.createSmartcamVfx = function createSmartcamVfx(canvas) {
     destroy() {
       destroyed = true;
       effects.length = 0;
+      glowCache.clear();
+      softHaloCache.clear();
       stopLoop();
       if (ro) ro.disconnect();
       window.removeEventListener("resize", resize);

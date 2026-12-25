@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include "net.h"
 
 namespace ofe {
@@ -12,39 +11,6 @@ struct EmotionClassifier::Impl {
     ncnn::Net net;
     float mean[3] = {127.5f, 127.5f, 127.5f};
     float norm[3] = {1.0f / 127.5f, 1.0f / 127.5f, 1.0f / 127.5f};
-
-    struct BackendParams {
-        const std::string& model_name;
-        bool use_vulkan = false;
-        int cpu_threads = 1;
-    };
-
-    template <typename LoadNetFn, typename ProbeFn>
-    bool load_with_backend(const BackendParams& params,
-                           LoadNetFn&& load_net,
-                           ProbeFn&& probe,
-                           std::string& err) {
-        return load_ncnn_with_fallback(
-            params.use_vulkan, params.cpu_threads,
-            [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-                apply_ncnn_options(net, cfg);
-                if (!load_net(attempt_err)) {
-                    return false;
-                }
-                const int probe_passes = net.opt.use_vulkan_compute ? 3 : 1;
-                for (int pass = 0; pass < probe_passes; ++pass) {
-                    if (!probe()) {
-                        attempt_err = (pass == 0 ? "Emotion classifier inference probe failed for "
-                                                 : "Emotion classifier Vulkan warmup probe failed for ") +
-                                      params.model_name;
-                        return false;
-                    }
-                }
-                return true;
-            },
-            [&]() { net.clear(); },
-            err);
-    }
 };
 
 EmotionClassifier::EmotionClassifier() : impl_(std::make_unique<Impl>()) {}
@@ -103,8 +69,9 @@ bool EmotionClassifier::load(EmotionModelKind kind, const std::string& param_pat
     backend_label_.clear();
     prepare_metadata(kind);
 
-    const bool ok = impl_->load_with_backend(
-        {model_name_, use_vulkan, cpu_threads},
+    const bool ok = load_ncnn_net_with_probe(
+        impl_->net,
+        {"Emotion classifier", model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_files(impl_->net, param_path, bin_path, "emotion", attempt_err);
         },
@@ -134,8 +101,9 @@ bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const EmbeddedMo
         return false;
     }
 
-    const bool ok = impl_->load_with_backend(
-        {model_name_, use_vulkan, cpu_threads},
+    const bool ok = load_ncnn_net_with_probe(
+        impl_->net,
+        {"Emotion classifier", model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_memory(impl_->net,
                                         reinterpret_cast<const char*>(model.param_data), model.param_size,
@@ -180,8 +148,7 @@ bool EmotionClassifier::load_from_memory(EmotionModelKind kind, const char* para
 EmotionPrediction EmotionClassifier::predict_roi_rgb(const uint8_t* rgb, int frame_w, int frame_h,
                                                      int x1, int y1, int x2, int y2) const {
     EmotionPrediction pred;
-    if (!loaded_ || !rgb || frame_w <= 0 || frame_h <= 0 ||
-        frame_w > std::numeric_limits<int>::max() / 3) {
+    if (!loaded_ || !rgb || !is_valid_rgb24_dims(frame_w, frame_h)) {
         return pred;
     }
 

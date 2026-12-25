@@ -1,12 +1,18 @@
 #include "server/obs_server.hpp"
+#include "server/socket_io.hpp"
+#include "server/sse_channel.hpp"
 #include "server/svg_file_writer.hpp"
 #include "test_http_helpers.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -50,6 +57,10 @@ int main() {
 
         CHECK(parse_http_request_line("OPTIONS * HTTP/1.1\r\n", rl));
         CHECK(rl.method == "OPTIONS" && rl.target == "*" && rl.query.empty() && rl.version == "HTTP/1.1");
+        CHECK(!parse_http_request_line("GET * HTTP/1.1\r\n", rl));
+        CHECK(!parse_http_request_line("POST * HTTP/1.1\r\n", rl));
+        CHECK(!parse_http_request_line("HEAD * HTTP/1.1\r\n", rl));
+        CHECK(!parse_http_request_line("DELETE * HTTP/1.1\r\n", rl));
 
         CHECK(parse_http_request_line("GET /mask?shape=blob&motion=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", rl));
         CHECK(rl.method == "GET" && rl.target == "/mask" && rl.query == "shape=blob&motion=1");
@@ -119,14 +130,19 @@ int main() {
         CHECK(!find_query_param("", "name").has_value());
         CHECK(!find_query_param("name=hearts", "").has_value());
 
-        // Loopback-only origin validation
+        // Loopback-only origin validation (case-insensitive RFC 3986 scheme & host)
         CHECK(is_loopback_origin("http://127.0.0.1"));
         CHECK(is_loopback_origin("http://127.0.0.1:1"));
         CHECK(is_loopback_origin("http://127.0.0.1:8787"));
+        CHECK(is_loopback_origin("HTTP://127.0.0.1:8787"));
         CHECK(is_loopback_origin("http://localhost"));
         CHECK(is_loopback_origin("http://localhost:8080"));
+        CHECK(is_loopback_origin("HtTp://LoCaLhOsT:8080"));
+        CHECK(is_loopback_origin("HTTP://LOCALHOST"));
         CHECK(is_loopback_origin("http://[::1]"));
         CHECK(is_loopback_origin("http://[::1]:65535"));
+        CHECK(is_loopback_origin("HTTP://[::1]:8787"));
+        CHECK(!is_loopback_origin("HTTPS://LOCALHOST:8787"));
         CHECK(!is_loopback_origin(""));
         CHECK(!is_loopback_origin("null"));
         CHECK(!is_loopback_origin("https://localhost:8787"));
@@ -250,17 +266,23 @@ int main() {
             lan_cfg.port = 8787;
             CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50:8787"}, "",
                                                 "192.168.1.50:8787", lan_cfg));
+            CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "HTTP://192.168.1.50:8787"}, "",
+                                                "192.168.1.50:8787", lan_cfg));
             CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50"}, "",
                                                 "192.168.1.50", lan_cfg));
             CHECK(!is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50:9999"}, "",
                                                  "192.168.1.50:8787", lan_cfg));
             CHECK(!is_allowed_origin_for_request(OriginHeader{true, false, "https://192.168.1.50:8787"}, "",
                                                  "192.168.1.50:8787", lan_cfg));
+            CHECK(!is_allowed_origin_for_request(OriginHeader{true, false, "HTTPS://192.168.1.50:8787"}, "",
+                                                 "192.168.1.50:8787", lan_cfg));
 
             ServerConfig any_cfg{};
             any_cfg.host = "0.0.0.0";
             any_cfg.port = 8787;
             CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50:8787"}, "",
+                                                "192.168.1.50:8787", any_cfg));
+            CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "HtTp://192.168.1.50:8787"}, "",
                                                 "192.168.1.50:8787", any_cfg));
             CHECK(is_allowed_origin_for_request(OriginHeader{true, false, "http://192.168.1.50:8787"}, "",
                                                 "192.168.1.50:8787", "0.0.0.0", 8787));
@@ -1130,6 +1152,11 @@ int main() {
         CHECK(react_html.find("c.globalAlpha = prevAlpha;") != std::string::npos);
         CHECK(react_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
         CHECK(react_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
+        CHECK(react_html.find("beforeunload") == std::string::npos);
+        CHECK(react_html.find("Number.isFinite(anchor.x) && Number.isFinite(anchor.y)") != std::string::npos);
+        CHECK(react_html.find("canvas.width = Math.max(1, Math.floor(W * DPR));") != std::string::npos);
+        CHECK(react_html.find("canvas.height = Math.max(1, Math.floor(H * DPR));") != std::string::npos);
+        CHECK(react_html.find("retryDelayMs = 500;\n      resize();\n      connect();") != std::string::npos);
 
         const std::string mask_html = http_request(port, "GET", "/mask");
         CHECK(mask_html.find("200 OK") != std::string::npos);
@@ -1163,6 +1190,10 @@ int main() {
               std::string::npos);
         CHECK(mask_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
         CHECK(mask_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
+        CHECK(mask_html.find("beforeunload") == std::string::npos);
+        CHECK(mask_html.find("parseFloat(") == std::string::npos);
+        CHECK(mask_html.find("const v = Number(s);") != std::string::npos);
+        CHECK(mask_html.find("emoDelayMs = 500;\n      resize();\n      connectSse();") != std::string::npos);
 
         for (const char* cam_path : {"/camera", "/frame", "/cam"}) {
             const std::string cam_html = http_request(port, "GET", cam_path);
@@ -1197,6 +1228,13 @@ int main() {
             CHECK(cam_html.find("const canvasPts = showBorder ? new Array(steps) : null;") != std::string::npos);
             CHECK(cam_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
             CHECK(cam_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
+            CHECK(cam_html.find("beforeunload") == std::string::npos);
+            CHECK(cam_html.find("parseFloat(") == std::string::npos);
+            CHECK(cam_html.find("const v = Number(s);") != std::string::npos);
+            CHECK(cam_html.find("clamp(parseNum(radiusParam, 24), 0, 4096)") != std::string::npos);
+            CHECK(cam_html.find("clamp(parseNum(radiusParam, 0), 0, 4096)") != std::string::npos);
+            CHECK(cam_html.find("startStream(true);\n      sseHadError = false;") != std::string::npos);
+            CHECK(cam_html.find("sseDelayMs = 500;\n      resizeFx();\n      startStream();") != std::string::npos);
         }
 
         const std::string emo_html = http_request(port, "GET", "/emotion");
@@ -1230,6 +1268,10 @@ int main() {
               std::string::npos);
         CHECK(emo_html.find("if (!ev || !ev.persisted) destroyed = true;") != std::string::npos);
         CHECK(emo_html.find("window.addEventListener(\"pageshow\"") != std::string::npos);
+        CHECK(emo_html.find("beforeunload") == std::string::npos);
+        CHECK(emo_html.find("let pendingSvgEmotion = \"\";") != std::string::npos);
+        CHECK(emo_html.find("if (pendingSvgEmotion === emo) return;") != std::string::npos);
+        CHECK(emo_html.find("currentEmotion === emo && renderedEmotion !== emo && root") != std::string::npos);
 
         srv.stop();
     }
@@ -1987,6 +2029,781 @@ int main() {
             }
 
             srv.stop();
+        }
+    }
+
+    // 11. B05 regression tests:
+    //     (a) ScopedFd and SseChannel::~SseChannel() RAII FD cleanup
+    //     (b) /snapshot.jpg unconditional 500ms freshness window even with active MJPEG client
+    //     (c) ObsServer::start() bind atomicity & publish_emotion() running_ guard
+    //     (d) No ACAO reflection on 400/403/cross-site OPTIONS, CORP on all POST API responses,
+    //         non-OPTIONS asterisk-form 400, and case-insensitive RFC 3986 loopback Origin
+    {
+        // (a) ScopedFd move/reset/release and SseChannel::~SseChannel() RAII cleanup
+        {
+            ScopedFd empty_fd;
+            CHECK(!empty_fd.valid() && empty_fd.get() == -1);
+
+            int pfd[2]{-1, -1};
+            CHECK(::pipe(pfd) == 0);
+            const int rfd = pfd[0];
+            const int wfd = pfd[1];
+            {
+                ScopedFd a(rfd);
+                CHECK(a.valid() && a.get() == rfd);
+                a.reset(rfd); // self-reset must not close
+                CHECK(::fcntl(rfd, F_GETFD) != -1);
+
+                ScopedFd b(std::move(a));
+                CHECK(!a.valid() && b.get() == rfd);
+
+                ScopedFd c(wfd);
+                c = std::move(b); // closes wfd, takes rfd
+                CHECK(::fcntl(wfd, F_GETFD) == -1 && errno == EBADF);
+                CHECK(c.get() == rfd && !b.valid());
+            }
+            CHECK(::fcntl(rfd, F_GETFD) == -1 && errno == EBADF);
+
+            // SseChannel::~SseChannel() closes attached client FDs without explicit close_all()
+            int sp[2]{-1, -1};
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            std::atomic<bool> running{true};
+            {
+                SseChannel ch;
+                ch.reset(R"({"ok":true})");
+                CHECK(ch.attach(sp[0], "", -1, running));
+                CHECK(ch.client_count() == 1);
+                const std::string init = recv_until_double_lf(sp[1]);
+                CHECK(init.find("data: {\"ok\":true}") != std::string::npos);
+            }
+            // Destructor must have closed sp[0] -> peer sees immediate EOF
+            timeval tv{1, 0};
+            ::setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            char eof_buf[32];
+            CHECK(::recv(sp[1], eof_buf, sizeof(eof_buf), 0) == 0);
+            ::close(sp[1]);
+        }
+
+        // (b) /snapshot.jpg unconditional 500ms freshness window even with active MJPEG client
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.camera_enabled = true;
+            const int port = start_test_server(srv, scfg, 19710);
+
+            int vfd = connect_local(port);
+            CHECK(vfd >= 0);
+            const std::string vreq = "GET /video HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            CHECK(::send(vfd, vreq.data(), vreq.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(vreq.size()));
+            for (int i = 0; i < 40 && srv.video_client_count() == 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(srv.video_client_count() == 1);
+
+            const std::vector<uint8_t> frame1 = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x11, 0xFF, 0xD9};
+            srv.publish_video(frame1);
+
+            // Fresh frame (<500ms) while MJPEG active -> 200 OK
+            const std::string fresh = http_request(port, "GET", "/snapshot.jpg");
+            CHECK(fresh.find("200 OK") != std::string::npos);
+
+            // Stall camera >500ms while MJPEG client stays connected -> /snapshot.jpg MUST NOT serve frozen frame
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            CHECK(srv.video_client_count() == 1);
+            const std::string stalled = http_request(port, "GET", "/snapshot.jpg");
+            CHECK(stalled.find("503 Service Unavailable") != std::string::npos);
+
+            // Concurrent sibling snapshot waiters on a stale frame both wake on a fresh publish
+            const std::vector<uint8_t> frame2 = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x22, 0xFF, 0xD9};
+            const std::string frame2_body(reinterpret_cast<const char*>(frame2.data()), frame2.size());
+            std::string snap_a;
+            std::string snap_b;
+            std::thread ta([&]() { snap_a = http_request(port, "GET", "/snapshot.jpg"); });
+            std::thread tb([&]() { snap_b = http_request(port, "GET", "/snapshot.jpg"); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            srv.publish_video(frame2);
+            ta.join();
+            tb.join();
+            CHECK(snap_a.find("200 OK") != std::string::npos && snap_a.find(frame2_body) != std::string::npos);
+            CHECK(snap_b.find("200 OK") != std::string::npos && snap_b.find(frame2_body) != std::string::npos);
+
+            srv.stop();
+            ::close(vfd);
+        }
+
+        // (c) ObsServer::start() bind atomicity & publish_emotion() running_ guard
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_bind_atom_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            const std::string failed_svg = base_dir + "/should_not_exist.svg";
+            const std::string live_svg = base_dir + "/live.svg";
+            std::error_code ec;
+
+            ObsServer blocker;
+            ServerConfig bcfg;
+            const int busy_port = start_test_server(blocker, bcfg, 19750);
+
+            ObsServer srv;
+            const std::string orig_url = srv.base_url();
+            std::string err;
+
+            // Invalid port / IP / occupied port must not mutate cfg_ or touch out_svg_path
+            ServerConfig bad_port{};
+            bad_port.port = 0;
+            bad_port.out_svg_path = failed_svg;
+            CHECK(!srv.start(bad_port, err) && !err.empty());
+            CHECK(srv.base_url() == orig_url);
+            CHECK(!std::filesystem::exists(failed_svg));
+
+            ServerConfig bad_ip{};
+            bad_ip.host = "999.999.999.999";
+            bad_ip.port = 19760;
+            bad_ip.out_svg_path = failed_svg;
+            CHECK(!srv.start(bad_ip, err) && !err.empty());
+            CHECK(srv.base_url() == orig_url);
+            CHECK(!std::filesystem::exists(failed_svg));
+
+            ServerConfig busy_cfg{};
+            busy_cfg.host = "127.0.0.1";
+            busy_cfg.port = busy_port;
+            busy_cfg.out_svg_path = failed_svg;
+            CHECK(!srv.start(busy_cfg, err) && !err.empty());
+            CHECK(srv.base_url() == orig_url);
+            CHECK(!std::filesystem::exists(failed_svg));
+
+            EmotionState happy{};
+            happy.enabled = true;
+            happy.visible = true;
+            happy.emotion = "Happiness";
+            srv.publish_emotion(happy);
+            CHECK(!std::filesystem::exists(failed_svg));
+
+            // Calling start() with invalid port on a running server must not tear down the live server
+            ServerConfig live_cfg{};
+            live_cfg.emotion_enabled = true;
+            live_cfg.out_svg_path = live_svg;
+            const int live_port = start_test_server(srv, live_cfg, 19770);
+            CHECK(std::filesystem::exists(live_svg));
+            CHECK(!srv.start(bad_port, err));
+            CHECK(http_request(live_port, "GET", "/health").find("200 OK") != std::string::npos);
+
+            // After stop(), publish_emotion() must NOT write to out_svg_path
+            srv.stop();
+            CHECK(::unlink(live_svg.c_str()) == 0);
+            EmotionState surprise{};
+            surprise.enabled = true;
+            surprise.visible = true;
+            surprise.emotion = "Surprise";
+            srv.publish_emotion(surprise);
+            CHECK(!std::filesystem::exists(live_svg));
+
+            blocker.stop();
+            std::filesystem::remove_all(base_dir, ec);
+        }
+
+        // (d) CORS reflection omission on 400/403/cross-site OPTIONS, CORP on all POST API responses,
+        //     non-OPTIONS asterisk-form 400, and case-insensitive RFC 3986 loopback Origin
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 19810);
+
+            // Cross-site request WITH loopback Origin must NOT reflect ACAO on 403 and MUST include CORP
+            const std::string spoof_hdr = "Origin: http://localhost:8787\r\nSec-Fetch-Site: cross-site\r\n";
+            for (const char* get_path : {"/video", "/snapshot.jpg", "/api/emotion/events", "/api/emotion/state"}) {
+                const std::string r = http_request(port, "GET", get_path, spoof_hdr);
+                CHECK(r.find("403 Forbidden") != std::string::npos);
+                CHECK(r.find("Access-Control-Allow-Origin:") == std::string::npos);
+                CHECK(r.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            }
+            for (const char* post_path : {"/api/calibrate", "/api/calibrate/reset",
+                                          "/api/framing/reset", "/api/reactions/trigger?name=hearts"}) {
+                const std::string r = http_request(port, "POST", post_path, spoof_hdr);
+                CHECK(r.find("403 Forbidden") != std::string::npos);
+                CHECK(r.find("Access-Control-Allow-Origin:") == std::string::npos);
+                CHECK(r.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            }
+
+            // Host-validation 400/403 must NOT reflect ACAO even when loopback Origin is sent
+            const std::string h400_missing = raw_http_request(
+                port, "GET /health HTTP/1.1\r\nOrigin: http://localhost:8787\r\nConnection: close\r\n\r\n");
+            CHECK(h400_missing.find("400 Bad Request") != std::string::npos);
+            CHECK(h400_missing.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+            const std::string h400_dup = raw_http_request(
+                port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n"
+                      "Origin: http://localhost:8787\r\nConnection: close\r\n\r\n");
+            CHECK(h400_dup.find("400 Bad Request") != std::string::npos);
+            CHECK(h400_dup.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+            const std::string h403_evil = raw_http_request(
+                port, "GET /health HTTP/1.1\r\nHost: evil.example\r\n"
+                      "Origin: http://localhost:8787\r\nConnection: close\r\n\r\n");
+            CHECK(h403_evil.find("403 Forbidden") != std::string::npos);
+            CHECK(h403_evil.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+            // OPTIONS with cross-site Sec-Fetch-Site must NOT reflect ACAO even for loopback Origin
+            const std::string opt_xsite = http_request(port, "OPTIONS", "/api/calibrate", spoof_hdr);
+            CHECK(opt_xsite.find("204 No Content") != std::string::npos);
+            CHECK(opt_xsite.find("Access-Control-Allow-Origin:") == std::string::npos);
+
+            const std::string opt_ok = http_request(
+                port, "OPTIONS", "/api/calibrate",
+                "Origin: http://127.0.0.1:8787\r\nSec-Fetch-Site: same-origin\r\n");
+            CHECK(opt_ok.find("204 No Content") != std::string::npos);
+            CHECK(opt_ok.find("Access-Control-Allow-Origin: http://127.0.0.1:8787\r\n") != std::string::npos);
+
+            // CORP on all POST API responses (200, 400, 405), while /health & /api/status remain CORP-free
+            for (const char* post_path : {"/api/calibrate", "/api/calibrate/reset",
+                                          "/api/framing/reset", "/api/reactions/trigger?name=hearts"}) {
+                const std::string r200 = http_request(port, "POST", post_path);
+                CHECK(r200.find("200 OK") != std::string::npos);
+                CHECK(r200.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+
+                const std::string r405 = http_request(port, "GET", post_path);
+                CHECK(r405.find("405 Method Not Allowed") != std::string::npos);
+                CHECK(r405.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            }
+            const std::string r400_react = http_request(port, "POST", "/api/reactions/trigger?name=nope");
+            CHECK(r400_react.find("400 Bad Request") != std::string::npos);
+            CHECK(r400_react.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+
+            CHECK(http_request(port, "GET", "/health").find("Cross-Origin-Resource-Policy:") == std::string::npos);
+            CHECK(http_request(port, "GET", "/api/status").find("Cross-Origin-Resource-Policy:") == std::string::npos);
+
+            // Non-OPTIONS asterisk-form targets return 400 Bad Request; OPTIONS * stays 204
+            CHECK(raw_http_request(port, "GET * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                      .find("400 Bad Request") != std::string::npos);
+            CHECK(raw_http_request(port, "POST * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                      .find("400 Bad Request") != std::string::npos);
+            CHECK(raw_http_request(port, "OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                      .find("204 No Content") != std::string::npos);
+
+            // Case-insensitive RFC 3986 loopback Origin accepted on POST and reflected
+            for (const char* upper_orig : {"HTTP://LOCALHOST:8787", "http://LOCALHOST", "HTTP://127.0.0.1"}) {
+                const std::string hdr = std::string("Origin: ") + upper_orig + "\r\n";
+                const std::string upper_origin = http_request(port, "POST", "/api/calibrate", hdr);
+                CHECK(upper_origin.find("200 OK") != std::string::npos);
+                CHECK(upper_origin.find(std::string("Access-Control-Allow-Origin: ") + upper_orig + "\r\n") !=
+                      std::string::npos);
+                CHECK(srv.take_calibrate_request());
+            }
+
+            srv.stop();
+
+            // CORP on 409 Conflict responses when features are disabled
+            ObsServer dis_srv;
+            ServerConfig dcfg;
+            dcfg.emotion_enabled = false;
+            dcfg.camera_enabled = false;
+            dcfg.reactions_enabled = false;
+            const int dis_port = start_test_server(dis_srv, dcfg, 19840);
+            for (const char* post_path : {"/api/calibrate", "/api/calibrate/reset",
+                                          "/api/framing/reset", "/api/reactions/trigger?name=hearts"}) {
+                const std::string r409 = http_request(dis_port, "POST", post_path);
+                CHECK(r409.find("409 Conflict") != std::string::npos);
+                CHECK(r409.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            }
+            dis_srv.stop();
+        }
+    }
+
+    // 12. R10-03 & B05/B06 regressions:
+    //     (a) Direct deterministic socketpair(AF_UNIX, SOCK_STREAM, 0, fds) unit tests for SseChannel
+    //     (b) Body-less HEAD error responses (400 malformed/missing/dup Host, 403 bad Host, 404, 503 --no-camera)
+    //     (c) Preserved route aliases (.html pages, live /camera.mjpg, live /api/state)
+    //     (d) Explicit EADDRINUSE start() failure preserving existing --out-svg file + clean stop()
+    //     (e) Bounded (~200 ms) multi-producer/multi-client concurrency stress test + clean stop()
+    {
+        // (a) Direct deterministic socketpair unit tests for SseChannel
+        {
+            auto make_constrained_pair = [](int sp[2], int& out_sndbuf) {
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+                int small_buf = 4096;
+                ::setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
+                ::setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+                socklen_t optlen = sizeof(out_sndbuf);
+                out_sndbuf = 4096;
+                ::getsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &out_sndbuf, &optlen);
+                timeval tv{1, 0};
+                ::setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            };
+
+            auto drain_nonblock = [](int fd, std::string& out) {
+                char buf[4096];
+                while (true) {
+                    const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+                    if (n > 0) {
+                        out.append(buf, static_cast<size_t>(n));
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            // (a1) kMaxSsePendingBytes (>64 KiB) overflow eviction on single oversized partial-write frame
+            {
+                int sp[2]{-1, -1};
+                int sndbuf = 0;
+                make_constrained_pair(sp, sndbuf);
+                std::atomic<bool> running{true};
+                SseChannel ch;
+                ch.reset(R"({"step":0})");
+                CHECK(ch.attach(sp[0], "", -1, running));
+                CHECK(ch.client_count() == 1);
+                CHECK(recv_until_double_lf(sp[1]).find("\"step\":0") != std::string::npos);
+
+                // Single 512 KiB publish guarantees partial write (sent > 0) with rem > 64 KiB -> immediate eviction
+                const std::string huge_json =
+                    std::string(R"({"blob":")") + std::string(512 * 1024, 'P') + "\"}";
+                ch.publish(huge_json);
+                CHECK(ch.client_count() == 0);
+
+                // Peer receives partial data followed by clean EOF (channel closed sp[0])
+                std::string partial;
+                char buf[8192];
+                ssize_t last_n = -1;
+                while ((last_n = ::recv(sp[1], buf, sizeof(buf), 0)) > 0) {
+                    partial.append(buf, static_cast<size_t>(last_n));
+                }
+                CHECK(last_n == 0);
+                CHECK(!partial.empty() && partial.size() < huge_json.size());
+                ::close(sp[1]);
+            }
+
+            // (a2) Partial-write pending_offset drain + dirty resync
+            {
+                int sp[2]{-1, -1};
+                int sndbuf = 0;
+                make_constrained_pair(sp, sndbuf);
+                std::atomic<bool> running{true};
+                SseChannel ch;
+                ch.reset(R"({"init":1})");
+                CHECK(ch.attach(sp[0], "", -1, running));
+                CHECK(ch.client_count() == 1);
+                CHECK(recv_until_double_lf(sp[1]).find("\"init\":1") != std::string::npos);
+
+                // Pick payload <= 48 KiB (< 64 KiB kMaxSsePendingBytes) large enough to force partial write into pending_
+                const size_t body_len = std::clamp<size_t>(static_cast<size_t>(sndbuf) + 4096, 8192, 48 * 1024);
+                size_t total_published = 0;
+                int avail = 0;
+                for (int i = 0; i < 8; ++i) {
+                    const std::string msg =
+                        std::string(R"({"k":)") + std::to_string(i) + R"(,"d":")" + std::string(body_len, 'M') + "\"}";
+                    total_published += msg.size() + 8; // "data: " + msg + "\n\n"
+                    ch.publish(msg);
+                    CHECK(ch.client_count() == 1);
+                    avail = 0;
+                    ::ioctl(sp[1], FIONREAD, &avail);
+                    if (static_cast<size_t>(avail) < total_published) {
+                        break; // partial write landed in c.pending with rem <= 64 KiB
+                    }
+                }
+                CHECK(static_cast<size_t>(avail) < total_published);
+
+                // Publish resync state while pending_ is non-empty -> sets dirty=true without dropping client
+                ch.publish(R"({"resync":"PARTIAL_RESYNC_OK"})");
+                CHECK(ch.client_count() == 1);
+
+                // Read 512 bytes and prune -> advances pending_offset partially without completing yet
+                std::string received;
+                char small_chunk[512];
+                const ssize_t r1 = ::recv(sp[1], small_chunk, sizeof(small_chunk), MSG_DONTWAIT);
+                CHECK(r1 > 0);
+                received.append(small_chunk, static_cast<size_t>(r1));
+                ch.prune_disconnected();
+                CHECK(ch.client_count() == 1);
+
+                // Iteratively drain + prune_disconnected() until pending_ finishes and dirty resync arrives
+                for (int step = 0; step < 64 && received.find("\"resync\":\"PARTIAL_RESYNC_OK\"") == std::string::npos;
+                     ++step) {
+                    drain_nonblock(sp[1], received);
+                    ch.prune_disconnected();
+                    drain_nonblock(sp[1], received);
+                }
+                CHECK(ch.client_count() == 1);
+                CHECK(received.find("\"resync\":\"PARTIAL_RESYNC_OK\"") != std::string::npos);
+                ch.close_all();
+                ::close(sp[1]);
+            }
+
+            // (a3) kMaxSseStalls (16) eviction on sustained EAGAIN with small frames
+            {
+                int sp[2]{-1, -1};
+                int sndbuf = 0;
+                make_constrained_pair(sp, sndbuf);
+                std::atomic<bool> running{true};
+                SseChannel ch;
+                ch.reset(R"({"s":0})");
+                CHECK(ch.attach(sp[0], "", -1, running));
+                CHECK(ch.client_count() == 1);
+                CHECK(recv_until_double_lf(sp[1]).find("\"s\":0") != std::string::npos);
+
+                // Do not read from sp[1]: fill buffer then trigger 16 consecutive EAGAIN stalls
+                const std::string pad(256, 'S');
+                int stalls_observed = 0;
+                int prev_avail = -1;
+                for (int i = 0; i < 1000 && ch.client_count() > 0; ++i) {
+                    ch.publish(std::string(R"({"n":)") + std::to_string(i) + R"(,"p":")" + pad + "\"}");
+                    int avail = 0;
+                    ::ioctl(sp[1], FIONREAD, &avail);
+                    if (avail == prev_avail) {
+                        ++stalls_observed;
+                    } else {
+                        prev_avail = avail;
+                    }
+                }
+                CHECK(ch.client_count() == 0);
+                CHECK(stalls_observed >= 1 && stalls_observed <= 20);
+
+                // Drain buffered data and verify clean EOF from eviction
+                char buf[4096];
+                ssize_t n = 0;
+                while ((n = ::recv(sp[1], buf, sizeof(buf), 0)) > 0) {
+                }
+                CHECK(n == 0);
+                ::close(sp[1]);
+            }
+
+            // (a4) Direct socketpair attach() delta delivery while initial snapshot send is paused
+            {
+                int sp[2]{-1, -1};
+                int sndbuf = 0;
+                make_constrained_pair(sp, sndbuf);
+                std::atomic<bool> running{true};
+                SseChannel ch;
+                ch.reset(std::string(R"({"init":")") + std::string(128 * 1024, 'I') + "\"}");
+
+                std::atomic<bool> attach_ok{false};
+                std::thread attacher([&]() {
+                    attach_ok.store(ch.attach(sp[0], "http://localhost:8787", -1, running));
+                });
+
+                int avail = 0;
+                for (int i = 0; i < 100 && avail == 0; ++i) {
+                    ::ioctl(sp[1], FIONREAD, &avail);
+                    if (avail == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                CHECK(avail > 0);
+                CHECK(ch.client_count() == 0);
+
+                ch.publish(R"({"delta":"SOCKETPAIR_DELTA_OK"})");
+
+                std::string stream;
+                char buf[16384];
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while (std::chrono::steady_clock::now() < deadline &&
+                       stream.find("\"delta\":\"SOCKETPAIR_DELTA_OK\"") == std::string::npos) {
+                    const ssize_t n = ::recv(sp[1], buf, sizeof(buf), MSG_DONTWAIT);
+                    if (n > 0) {
+                        stream.append(buf, static_cast<size_t>(n));
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                }
+                attacher.join();
+                CHECK(attach_ok.load());
+                CHECK(ch.client_count() == 1);
+                CHECK(stream.find("Access-Control-Allow-Origin: http://localhost:8787\r\n") != std::string::npos);
+                CHECK(stream.find("IIIIIIIIIIIIIIII") != std::string::npos);
+                CHECK(stream.find("data: {\"delta\":\"SOCKETPAIR_DELTA_OK\"}\n\n") != std::string::npos);
+
+                // (a5) Post-close_all() rejection & reset() recovery
+                ch.close_all();
+                CHECK(ch.client_count() == 0);
+                ::close(sp[1]);
+
+                int sp2[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp2) == 0);
+                CHECK(!ch.attach(sp2[0], "", -1, running));
+                CHECK(ch.client_count() == 0);
+                ::close(sp2[0]);
+                ::close(sp2[1]);
+
+                // reset() re-opens the channel for fresh clients
+                ch.reset(R"({"reopened":true})");
+                int sp3[2]{-1, -1};
+                CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp3) == 0);
+                CHECK(ch.attach(sp3[0], "", -1, running));
+                CHECK(ch.client_count() == 1);
+                CHECK(recv_until_double_lf(sp3[1]).find("\"reopened\":true") != std::string::npos);
+                ch.close_all();
+                ::close(sp3[1]);
+            }
+        }
+
+        // (b) Body-less HEAD error responses (400 malformed/missing/dup Host, 403 bad Host, 404, 503 --no-camera)
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 19860);
+
+            auto check_bodyless_head = [](const std::string& resp, const char* expected_status) {
+                CHECK(resp.find(expected_status) != std::string::npos);
+                const size_t sep = resp.find("\r\n\r\n");
+                CHECK(sep != std::string::npos && sep + 4 == resp.size());
+            };
+
+            check_bodyless_head(
+                raw_http_request(port, "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nBad : header\r\n\r\n"),
+                "400 Bad Request");
+            check_bodyless_head(
+                raw_http_request(port, "HEAD /health HTTP/1.1\r\nConnection: close\r\n\r\n"),
+                "400 Bad Request");
+            check_bodyless_head(
+                raw_http_request(port, "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n"
+                                       "Connection: close\r\n\r\n"),
+                "400 Bad Request");
+            check_bodyless_head(
+                raw_http_request(port, "HEAD /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"),
+                "403 Forbidden");
+            check_bodyless_head(
+                http_request(port, "HEAD", "/no-such-route"),
+                "404 Not Found");
+            srv.stop();
+
+            ObsServer nocam_srv;
+            ServerConfig ncfg;
+            ncfg.camera_enabled = false;
+            ncfg.emotion_enabled = true;
+            const int nocam_port = start_test_server(nocam_srv, ncfg, 19880);
+            check_bodyless_head(http_request(nocam_port, "HEAD", "/snapshot.jpg"), "503 Service Unavailable");
+            nocam_srv.stop();
+        }
+
+        // (c) Preserved route aliases (.html pages, live /camera.mjpg, live /api/state)
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.auto_frame_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 19900);
+
+            struct HtmlAlias {
+                const char* path;
+                const char* marker;
+            };
+            const HtmlAlias aliases[] = {
+                {"/emotion.html", "OBS Face Emotion Overlay"},
+                {"/index.html", "OBS Face Emotion Overlay"},
+                {"/camera.html", "OBS Auto-Framed Camera"},
+                {"/reactions.html", "OBS Gesture Reactions"},
+                {"/mask.html", "/api/framing/events"},
+            };
+            for (const auto& a : aliases) {
+                const std::string g = http_request(port, "GET", a.path);
+                CHECK(g.find("200 OK") != std::string::npos);
+                CHECK(g.find("text/html") != std::string::npos);
+                CHECK(g.find(a.marker) != std::string::npos);
+                CHECK(g.find("beforeunload") == std::string::npos);
+                if (std::string(a.path) == "/camera.html") {
+                    CHECK(g.find("/api/emotion/events") == std::string::npos);
+                }
+                const std::string h = http_request(port, "HEAD", a.path);
+                CHECK(h.find("200 OK") != std::string::npos);
+                const size_t sep = h.find("\r\n\r\n");
+                CHECK(sep != std::string::npos && sep + 4 == h.size());
+            }
+
+            // Live /api/state alias reflects published EmotionState with CORP
+            EmotionState emo{};
+            emo.enabled = true;
+            emo.visible = true;
+            emo.emotion = "Surprise";
+            emo.emoji = "😲";
+            emo.confidence = 0.94f;
+            srv.publish_emotion(emo);
+            const std::string live_state = http_request(port, "GET", "/api/state");
+            CHECK(live_state.find("200 OK") != std::string::npos);
+            CHECK(live_state.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            CHECK(live_state.find("\"emotion\":\"Surprise\"") != std::string::npos);
+
+            // Live /camera.mjpg alias streams multipart JPEG frames with CORP
+            int mfd = connect_local(port);
+            CHECK(mfd >= 0);
+            const std::string mreq = "GET /camera.mjpg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            CHECK(::send(mfd, mreq.data(), mreq.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(mreq.size()));
+            for (int i = 0; i < 40 && srv.video_client_count() == 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(srv.video_client_count() == 1);
+            const std::vector<uint8_t> mjpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x55, 0xFF, 0xD9};
+            srv.publish_video(mjpg);
+            const std::string expected_part =
+                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 9\r\n\r\n" +
+                std::string(reinterpret_cast<const char*>(mjpg.data()), mjpg.size()) + "\r\n";
+            std::string mrecv;
+            char mbuf[1024];
+            for (int i = 0; i < 16 && mrecv.find(expected_part) == std::string::npos; ++i) {
+                const ssize_t n = ::recv(mfd, mbuf, sizeof(mbuf), 0);
+                if (n <= 0) break;
+                mrecv.append(mbuf, static_cast<size_t>(n));
+            }
+            CHECK(mrecv.find("200 OK") != std::string::npos);
+            CHECK(mrecv.find("multipart/x-mixed-replace; boundary=frame") != std::string::npos);
+            CHECK(mrecv.find("Cross-Origin-Resource-Policy: same-site\r\n") != std::string::npos);
+            CHECK(mrecv.find(expected_part) != std::string::npos);
+            ::close(mfd);
+            srv.stop();
+        }
+
+        // (d) Explicit EADDRINUSE start() failure verifying false return, preserved existing --out-svg file, and clean stop()
+        {
+            char dir_tmpl[] = "/tmp/obs_smartcam_eaddrinuse_XXXXXX";
+            char* dir_cstr = ::mkdtemp(dir_tmpl);
+            CHECK(dir_cstr != nullptr);
+            const std::string base_dir(dir_cstr);
+            const std::string existing_svg = base_dir + "/existing.svg";
+            const std::string sentinel = R"(<svg id="preserved">EXISTING_CONTENT</svg>)";
+            {
+                std::ofstream ofs(existing_svg, std::ios::binary | std::ios::trunc);
+                ofs << sentinel;
+            }
+
+            ObsServer blocker;
+            ServerConfig bcfg;
+            const int occupied_port = start_test_server(blocker, bcfg, 19930);
+
+            ObsServer srv;
+            ServerConfig ecfg;
+            ecfg.host = "127.0.0.1";
+            ecfg.port = occupied_port;
+            ecfg.emotion_enabled = true;
+            ecfg.out_svg_path = existing_svg;
+            std::string err;
+            CHECK(!srv.start(ecfg, err));
+            CHECK(!err.empty() && err.find("bind(") != std::string::npos);
+            CHECK(read_file_all(existing_svg) == sentinel);
+            srv.stop();
+            CHECK(read_file_all(existing_svg) == sentinel);
+
+            blocker.stop();
+            std::error_code ec;
+            std::filesystem::remove_all(base_dir, ec);
+        }
+
+        // (e) Bounded (~200 ms) multi-producer / multi-client concurrency stress test + clean stop()
+        {
+            ObsServer srv;
+            ServerConfig scfg;
+            scfg.emotion_enabled = true;
+            scfg.camera_enabled = true;
+            scfg.auto_frame_enabled = true;
+            scfg.reactions_enabled = true;
+            const int port = start_test_server(srv, scfg, 19960);
+
+            std::atomic<bool> stop_stress{false};
+            const std::vector<uint8_t> frame_jpg = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x33, 0x44, 0xFF, 0xD9};
+
+            std::thread prod_state([&]() {
+                uint64_t seq = 0;
+                while (!stop_stress.load(std::memory_order_relaxed)) {
+                    EmotionState e{};
+                    e.enabled = true;
+                    e.visible = (seq % 2 == 0);
+                    e.emotion = "Happiness";
+                    e.emoji = "😄";
+                    e.confidence = 0.85f;
+                    e.seq = seq;
+                    srv.publish_emotion(e);
+
+                    FramingState f{};
+                    f.tracking = true;
+                    f.zoom = 1.0f + 0.01f * static_cast<float>(seq % 50);
+                    srv.publish_framing(f);
+
+                    ReactionState r{};
+                    r.enabled = true;
+                    r.active = (seq % 3 == 0);
+                    r.reaction = ReactionKind::Hearts;
+                    r.reaction_id = "hearts";
+                    r.trigger_id = seq;
+                    srv.publish_reaction(r);
+
+                    ++seq;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+
+            std::thread prod_video([&]() {
+                while (!stop_stress.load(std::memory_order_relaxed)) {
+                    srv.publish_video(frame_jpg);
+                    (void)srv.take_calibrate_request();
+                    (void)srv.take_calibrate_reset_request();
+                    (void)srv.take_framing_reset_request();
+                    (void)srv.take_manual_reaction_request();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                }
+            });
+
+            std::thread http_client([&]() {
+                const char* get_paths[] = {"/health", "/api/status", "/api/emotion/state",
+                                           "/api/framing/state", "/api/reactions/state", "/snapshot.jpg"};
+                size_t idx = 0;
+                while (!stop_stress.load(std::memory_order_relaxed)) {
+                    const std::string resp = http_request(port, "GET", get_paths[idx % 6]);
+                    CHECK(resp.find("200 OK") != std::string::npos ||
+                          resp.find("503 Service Unavailable") != std::string::npos);
+                    if (idx % 3 == 0) {
+                        const std::string pr = http_request(port, "POST", "/api/framing/reset");
+                        CHECK(pr.find("200 OK") != std::string::npos);
+                    }
+                    ++idx;
+                }
+            });
+
+            std::thread stream_client([&]() {
+                const char* sse_paths[] = {"/api/emotion/events", "/api/framing/events", "/api/reactions/events"};
+                size_t idx = 0;
+                while (!stop_stress.load(std::memory_order_relaxed)) {
+                    int sfd = connect_local(port, 1);
+                    if (sfd >= 0) {
+                        const std::string req =
+                            std::string("GET ") + sse_paths[idx % 3] + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                        if (::send(sfd, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size())) {
+                            char buf[1024];
+                            (void)::recv(sfd, buf, sizeof(buf), 0);
+                        }
+                        ::close(sfd);
+                    }
+                    int vfd = connect_local(port, 1);
+                    if (vfd >= 0) {
+                        const std::string vreq = "GET /video HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+                        if (::send(vfd, vreq.data(), vreq.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(vreq.size())) {
+                            char buf[1024];
+                            (void)::recv(vfd, buf, sizeof(buf), 0);
+                        }
+                        ::close(vfd);
+                    }
+                    ++idx;
+                }
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            stop_stress.store(true, std::memory_order_relaxed);
+            http_client.join();
+            stream_client.join();
+            prod_state.join();
+            prod_video.join();
+
+            const auto s0 = std::chrono::steady_clock::now();
+            srv.stop();
+            const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - s0)
+                                     .count();
+            CHECK(stop_ms < 1000);
+            CHECK(srv.video_client_count() == 0);
+            CHECK(srv.sse_client_count() == 0);
         }
     }
 

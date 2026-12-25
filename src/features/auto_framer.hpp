@@ -90,7 +90,25 @@ public:
     const AutoFrameConfig& config() const { return cfg_; }
 
 private:
+    struct FramingTarget {
+        float cx = 0.0f;
+        float cy = 0.0f;
+        float h = 0.0f;
+        bool holding = false;
+        bool bypass_deadzone = false;
+    };
+
     int select_face(const std::vector<FaceBox>& faces, int src_w, int src_h, int64_t now_ms) const;
+    FramingResult update_disabled(const std::vector<FaceBox>& faces, int tracked_idx,
+                                  float sw, float sh, float max_w, float max_h, int64_t now_ms);
+    FramingTarget compute_face_target(const std::vector<FaceBox>& faces, int tracked_idx,
+                                      float sw, float sh, float ar,
+                                      float min_crop_h, float max_crop_h,
+                                      int64_t now_ms, bool backwards_ts);
+    void step_gimbal(const FramingTarget& target, float sw, float max_h, float ar,
+                     float dt, int64_t now_ms, bool backwards_ts);
+    CropRect clamp_and_build_crop(float sw, float sh, float ar,
+                                  float min_crop_h, float max_crop_h);
     void update_motion(bool has_face, float nx, float ny, float nh, int64_t now_ms, FramingState& state);
 
     AutoFrameConfig cfg_;

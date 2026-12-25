@@ -782,9 +782,10 @@ int main() {
             CHECK(r2.candidate_id == "none" && std::isfinite(r2.hold_progress));
 
             // Start pending at INT64_MIN, demotion at INT64_MAX (saturates > flicker_ms)
-            auto r3 = st.update({tu1, tu2}, 1280, 720, kI64Min);
+            ReactionTrigger st_demote(scfg);
+            auto r3 = st_demote.update({tu1, tu2}, 1280, 720, kI64Min);
             CHECK(r3.candidate_id == "fireworks");
-            auto r4 = st.update({tu1}, 1280, 720, kI64Max);
+            auto r4 = st_demote.update({tu1}, 1280, 720, kI64Max);
             CHECK(r4.candidate_id == "thumbs_up" && std::isfinite(r4.hold_progress));
 
             // Start pending at INT64_MIN, hold completes at INT64_MAX -> fires without UB
@@ -792,9 +793,12 @@ int main() {
             st2.update({pc1}, 1280, 720, kI64Min);
             auto r5 = st2.update({pc1}, 1280, 720, kI64Max);
             CHECK(r5.active && r5.trigger_id == 1);
-            // Release tracking across INT64_MIN -> INT64_MAX without UB
-            st2.update({}, 1280, 720, kI64Min);
-            auto r6 = st2.update({}, 1280, 720, kI64Max);
+            // Release tracking across wide int64 span without UB
+            ReactionTrigger st3(scfg);
+            st3.update({pc1}, 1280, 720, kI64Min);
+            CHECK(st3.update({pc1}, 1280, 720, kI64Min + 600).active);
+            st3.update({}, 1280, 720, kI64Min + 700);
+            auto r6 = st3.update({}, 1280, 720, kI64Max);
             CHECK(std::isfinite(r6.hold_progress));
         }
 
@@ -1033,6 +1037,70 @@ int main() {
                 CHECK(std::isfinite(sf.anchor_y) && sf.anchor_y >= 0.05f && sf.anchor_y <= 0.95f);
                 const std::string jf = reaction_state_to_json(sf);
                 CHECK(jf.find("nan") == std::string::npos && jf.find("inf") == std::string::npos);
+            }
+
+            // (g) B02 monotonic last_ms_ guard: backwards timestamps never rewind pending_last_seen_ms_,
+            //     wipe an active pending hold, or mutate cooldown / release state
+            {
+                ReactionConfig mcfg;
+                mcfg.hold_ms = 600;
+                mcfg.flicker_ms = 200;
+                mcfg.cooldown_ms = 2000;
+                mcfg.duration_ms = 1500;
+                mcfg.release_ms = 300;
+                ReactionTrigger mt(mcfg);
+
+                // Start holding ThumbsUp at t=1000, advance to t=1400 (progress ~ 400/600)
+                CHECK(mt.update({tu1}, 1280, 720, 1000).candidate_id == "thumbs_up");
+                auto mh = mt.update({tu1}, 1280, 720, 1400);
+                CHECK(mh.candidate_id == "thumbs_up" && mh.hold_progress > 0.6f);
+
+                // Out-of-order backwards frames (same gesture, different gesture, and empty hands)
+                // MUST NOT rewind pending_last_seen_ms_ or wipe pending_
+                auto mb_same = mt.update({tu1}, 1280, 720, 900);
+                CHECK(mb_same.candidate_id == "thumbs_up" && mb_same.hold_progress > 0.6f);
+                auto mb_diff = mt.update({pc1}, 1280, 720, 950);
+                CHECK(mb_diff.candidate_id == "thumbs_up" && mb_diff.hold_progress > 0.6f);
+                auto mb_none = mt.update({}, 1280, 720, 980);
+                CHECK(mb_none.candidate_id == "thumbs_up" && mb_none.hold_progress > 0.6f);
+
+                // Brief dropout at t=1550 (150ms after 1400 <= flicker_ms 200):
+                // would have wiped pending_ if pending_last_seen_ms_ had been rewound to 900!
+                auto mdrop = mt.update({}, 1280, 720, 1550);
+                CHECK(mdrop.candidate_id == "thumbs_up");
+
+                // Resume at t=1620 -> fires cleanly (>= 1000 + 600)
+                auto mfire = mt.update({tu1}, 1280, 720, 1620);
+                CHECK(mfire.active && mfire.reaction == ReactionKind::ThumbsUp && mfire.trigger_id == 1);
+
+                // Start release tracking at t=1700, inject backwards non-empty gesture at t=1200 ->
+                // MUST NOT clear release_tracking_ or mutate cooldown/active state
+                mt.update({}, 1280, 720, 1700);
+                auto mb_rel = mt.update({tu1}, 1280, 720, 1200);
+                CHECK(mb_rel.active && mb_rel.trigger_id == 1);
+                // Release completes at t=2000 (1700 + 300ms) -> re-arms once cooldown (1620+2000=3620) passes
+                mt.update({}, 1280, 720, 2000);
+                // Backwards timestamp during cooldown must NOT bypass or shorten cooldown
+                auto mb_cd = mt.update({pc1}, 1280, 720, 500);
+                CHECK(mb_cd.hold_progress == 0.0f && mb_cd.trigger_id == 1);
+                // Still blocked during cooldown at t=3600
+                CHECK(mt.update({pc1}, 1280, 720, 3600).hold_progress == 0.0f);
+                // Starts holding immediately at t=3620 (proving release completed at t=2000 despite backwards t=1200)
+                CHECK(mt.update({pc1}, 1280, 720, 3620).candidate_id == "balloons");
+                auto mfire2 = mt.update({pc1}, 1280, 720, 4220);
+                CHECK(mfire2.active && mfire2.reaction == ReactionKind::Balloons && mfire2.trigger_id == 2);
+
+                // Backwards 1-hand demotion during 2-hand flicker window must NOT wipe 2-hand pending hold
+                ReactionTrigger mt2(mcfg);
+                CHECK(mt2.update({tu1, tu2}, 1280, 720, 5000).candidate_id == "fireworks");
+                CHECK(mt2.update({tu1, tu2}, 1280, 720, 5350).candidate_id == "fireworks");
+                auto mb_dem = mt2.update({tu1}, 1280, 720, 4800);
+                CHECK(!mb_dem.active && mb_dem.candidate_id == "fireworks");
+                // Brief 1-hand flicker at t=5500 (150ms after 5350 <= flicker_ms=200) still preserves Fireworks
+                auto mf_flick = mt2.update({tu1}, 1280, 720, 5500);
+                CHECK(!mf_flick.active && mf_flick.candidate_id == "fireworks");
+                auto mf_fire = mt2.update({tu1, tu2}, 1280, 720, 5650);
+                CHECK(mf_fire.active && mf_fire.reaction == ReactionKind::Fireworks && mf_fire.trigger_id == 1);
             }
         }
     }

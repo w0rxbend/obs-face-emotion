@@ -1,0 +1,163 @@
+#include "server/socket_io.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <poll.h>
+#include <sys/socket.h>
+
+namespace ofe {
+
+namespace {
+
+constexpr size_t kGracefulDrainMaxBytes = 16 * 1024;
+
+bool wait_for_writable_until(int fd, const SendContext& ctx) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= ctx.deadline) {
+        return false;
+    }
+    const int rem_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now).count());
+    const int wait_ms = (ctx.wake_fd >= 0) ? std::max(1, rem_ms) : std::min(std::max(1, rem_ms), 100);
+
+    pollfd pfds[2]{};
+    pfds[0].fd = fd;
+    pfds[0].events = POLLOUT;
+    nfds_t nfds = 1;
+    if (ctx.wake_fd >= 0) {
+        pfds[1].fd = ctx.wake_fd;
+        pfds[1].events = POLLIN;
+        nfds = 2;
+    }
+
+    const int pr = ::poll(pfds, nfds, wait_ms);
+    if (pr < 0) {
+        return errno == EINTR;
+    }
+    if (pr == 0) {
+        return true;
+    }
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+        return false;
+    }
+    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool send_iov_all_until(int fd, iovec* iov, size_t iov_count, const SendContext& ctx) {
+    size_t idx = 0;
+    while (idx < iov_count && iov[idx].iov_len == 0) {
+        ++idx;
+    }
+    while (idx < iov_count) {
+        if (!ctx.running.load(std::memory_order_acquire)) {
+            return false;
+        }
+        msghdr msg{};
+        msg.msg_iov = iov + idx;
+        msg.msg_iovlen = iov_count - idx;
+        const ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            size_t rem = static_cast<size_t>(n);
+            while (idx < iov_count && rem > 0) {
+                if (rem >= iov[idx].iov_len) {
+                    rem -= iov[idx].iov_len;
+                    ++idx;
+                } else {
+                    iov[idx].iov_base = static_cast<char*>(iov[idx].iov_base) + rem;
+                    iov[idx].iov_len -= rem;
+                    rem = 0;
+                }
+            }
+            while (idx < iov_count && iov[idx].iov_len == 0) {
+                ++idx;
+            }
+            continue;
+        }
+        if (n == 0) {
+            return false;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return false;
+        }
+        if (!wait_for_writable_until(fd, ctx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool send_all_until(int fd, std::string_view payload, const SendContext& ctx) {
+    if (payload.empty()) return true;
+    iovec iov{const_cast<char*>(payload.data()), payload.size()};
+    return send_iov_all_until(fd, &iov, 1, ctx);
+}
+
+bool send_all_cancellable(int fd, std::string_view payload,
+                          int wake_fd, const std::atomic<bool>& running,
+                          std::chrono::milliseconds timeout) {
+    const SendContext ctx{wake_fd, running, std::chrono::steady_clock::now() + timeout};
+    return send_all_until(fd, payload, ctx);
+}
+
+void graceful_close_http_socket(int fd, const std::atomic<bool>& running) {
+    if (fd < 0 || !running.load(std::memory_order_acquire)) {
+        return;
+    }
+    // RFC 9112 §9.6: signal EOF and drain unread request bytes (e.g. 431 / POST body)
+    // so closing the socket emits a clean FIN instead of TCP RST.
+    ::shutdown(fd, SHUT_WR);
+    char discard[1024];
+    size_t drained = 0;
+    while (drained < kGracefulDrainMaxBytes && running.load(std::memory_order_acquire)) {
+        const size_t to_read = std::min(sizeof(discard), kGracefulDrainMaxBytes - drained);
+        const ssize_t n = ::recv(fd, discard, to_read, MSG_DONTWAIT);
+        if (n > 0) {
+            drained += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+bool peer_disconnected(int fd) {
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR
+#ifdef POLLRDHUP
+                 | POLLRDHUP
+#endif
+        ;
+    int r = 0;
+    do {
+        r = ::poll(&pfd, 1, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r <= 0) return false;
+    short dead_mask = POLLHUP | POLLERR | POLLNVAL;
+#ifdef POLLRDHUP
+    dead_mask |= POLLRDHUP;
+#endif
+    if (pfd.revents & dead_mask) return true;
+    if (pfd.revents & POLLIN) {
+        char tmp = 0;
+        ssize_t n = 0;
+        do {
+            n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
+    }
+    return false;
+}
+
+} // namespace ofe

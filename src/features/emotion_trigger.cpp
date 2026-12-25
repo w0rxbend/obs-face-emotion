@@ -65,12 +65,14 @@ EmotionState EmotionTrigger::update(const EmotionPrediction& pred, const Normali
     };
 
     if (best_enabled >= 0 && best_prob >= cfg_.threshold) {
+        hold_until_ms_ = state_.visible
+                             ? std::max(hold_until_ms_, saturating_add_i64(now_ms, cfg_.hold_ms))
+                             : saturating_add_i64(now_ms, cfg_.hold_ms);
         state_.visible = true;
         state_.emotion_index = best_enabled;
         state_.emotion = kEmotionNames[best_enabled];
         state_.emoji = kEmotionEmojis[best_enabled];
         state_.confidence = best_prob;
-        hold_until_ms_ = saturating_add_i64(now_ms, cfg_.hold_ms);
     } else if (state_.visible) {
         const bool cur_valid = (state_.emotion_index >= 0 && state_.emotion_index < kNumEmotions);
         const float cur_prob = cur_valid ? ema_probs_[state_.emotion_index] : 0.0f;
@@ -314,7 +316,7 @@ void compute_emotion_roi(const FaceBox& f, bool is_scrfd, int frame_w, int frame
     float x2 = f.x2;
     float y2 = f.y2;
     if (is_scrfd) {
-        const float cx = (x1 + x2) * 0.5f;
+        const float cx = 0.5f * x1 + 0.5f * x2;
         const float w = std::max(1.0f, x2 - x1);
         const float h = std::max(1.0f, y2 - y1);
         y1 -= 0.03f * h;

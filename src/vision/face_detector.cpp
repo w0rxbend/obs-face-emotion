@@ -225,43 +225,9 @@ struct FaceDetector::Impl {
     std::array<ScrfdAnchor, 2> scrfd_anchors8{};
     std::array<ScrfdAnchor, 2> scrfd_anchors16{};
     std::array<ScrfdAnchor, 2> scrfd_anchors32{};
-
-    struct BackendParams {
-        const std::string& model_name;
-        bool use_vulkan = false;
-        int cpu_threads = 1;
-    };
-
-    template <typename LoadNetFn, typename ProbeFn>
-    bool load_with_backend(const BackendParams& params,
-                           LoadNetFn&& load_net,
-                           ProbeFn&& probe,
-                           std::string& err) {
-        return load_ncnn_with_fallback(
-            params.use_vulkan, params.cpu_threads,
-            [&](const NcnnBackendConfig& cfg, std::string& attempt_err) {
-                apply_ncnn_options(net, cfg);
-                if (!load_net(attempt_err)) {
-                    return false;
-                }
-                const int probe_passes = net.opt.use_vulkan_compute ? 3 : 1;
-                for (int pass = 0; pass < probe_passes; ++pass) {
-                    if (!probe()) {
-                        attempt_err = (pass == 0 ? "Face detector inference probe failed for "
-                                                 : "Face detector Vulkan warmup probe failed for ") +
-                                      params.model_name;
-                        return false;
-                    }
-                }
-                return true;
-            },
-            [&]() { net.clear(); },
-            err);
-    }
 };
 
 FaceDetector::FaceDetector() : impl_(std::make_unique<Impl>()) {
-    impl_->retina_priors = build_retina_priors();
     impl_->scrfd_anchors8 = build_scrfd_anchors(16);
     impl_->scrfd_anchors16 = build_scrfd_anchors(64);
     impl_->scrfd_anchors32 = build_scrfd_anchors(256);
@@ -282,6 +248,9 @@ void FaceDetector::prepare_metadata(FaceModelKind kind, int target_size) {
             break;
         case FaceModelKind::RetinaFace320:
             model_name_ = "RetinaFace_mobile320";
+            if (impl_->retina_priors.empty()) {
+                impl_->retina_priors = build_retina_priors();
+            }
             break;
     }
 }
@@ -365,8 +334,9 @@ bool FaceDetector::load(FaceModelKind kind, const std::string& param_path, const
     backend_label_.clear();
     prepare_metadata(kind, target_size);
 
-    const bool ok = impl_->load_with_backend(
-        {model_name_, use_vulkan, cpu_threads},
+    const bool ok = load_ncnn_net_with_probe(
+        impl_->net,
+        {"Face detector", model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_files(impl_->net, param_path, bin_path, "face detector", attempt_err);
         },
@@ -396,8 +366,9 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const EmbeddedModelData&
         return false;
     }
 
-    const bool ok = impl_->load_with_backend(
-        {model_name_, use_vulkan, cpu_threads},
+    const bool ok = load_ncnn_net_with_probe(
+        impl_->net,
+        {"Face detector", model_name_, use_vulkan, cpu_threads},
         [&](std::string& attempt_err) {
             return load_ncnn_net_memory(impl_->net,
                                         reinterpret_cast<const char*>(model.param_data), model.param_size,
@@ -441,7 +412,7 @@ bool FaceDetector::load_from_memory(FaceModelKind kind, const char* param_mem,
 
 std::vector<FaceBox> FaceDetector::detect_rgb(const uint8_t* rgb, int width, int height,
                                               float conf_thres, float nms_thres) const {
-    if (!loaded_ || !rgb || width <= 0 || height <= 0 ||
+    if (!loaded_ || !rgb || !is_valid_rgb24_dims(width, height) ||
         !std::isfinite(conf_thres) || !std::isfinite(nms_thres)) {
         return {};
     }
@@ -564,6 +535,8 @@ std::vector<FaceBox> FaceDetector::detect_retinaface(const uint8_t* rgb, int wid
     }
 
     const bool has_lm = (ncnn_flat_fp32_elements(landms) > 0 && landms.w >= 10);
+    const float max_x = static_cast<float>(width - 1);
+    const float max_y = static_cast<float>(height - 1);
     std::vector<FaceBox> candidates;
     const int n_priors = static_cast<int>(impl_->retina_priors.size());
     const int rows = std::min({n_priors, conf.h, loc.h});
@@ -587,10 +560,10 @@ std::vector<FaceBox> FaceDetector::detect_retinaface(const uint8_t* rgb, int wid
         }
 
         FaceBox box{};
-        box.x1 = std::clamp(((cx - bw * 0.5f) * kRetinaW - pad_x) / ar, 0.0f, static_cast<float>(width));
-        box.y1 = std::clamp(((cy - bh * 0.5f) * kRetinaH - pad_y) / ar, 0.0f, static_cast<float>(height));
-        box.x2 = std::clamp(((cx + bw * 0.5f) * kRetinaW - pad_x) / ar, 0.0f, static_cast<float>(width));
-        box.y2 = std::clamp(((cy + bh * 0.5f) * kRetinaH - pad_y) / ar, 0.0f, static_cast<float>(height));
+        box.x1 = std::clamp(((cx - bw * 0.5f) * kRetinaW - pad_x) / ar, 0.0f, max_x);
+        box.y1 = std::clamp(((cy - bh * 0.5f) * kRetinaH - pad_y) / ar, 0.0f, max_y);
+        box.x2 = std::clamp(((cx + bw * 0.5f) * kRetinaW - pad_x) / ar, 0.0f, max_x);
+        box.y2 = std::clamp(((cy + bh * 0.5f) * kRetinaH - pad_y) / ar, 0.0f, max_y);
         box.score = score;
 
         if (has_lm && i < landms.h) {
@@ -606,8 +579,8 @@ std::vector<FaceBox> FaceDetector::detect_retinaface(const uint8_t* rgb, int wid
                 }
                 const float lx = p.cx + mx * kRetinaVar0 * p.sx;
                 const float ly = p.cy + my * kRetinaVar0 * p.sy;
-                box.landmarks[k].x = std::clamp((lx * kRetinaW - pad_x) / ar, 0.0f, static_cast<float>(width));
-                box.landmarks[k].y = std::clamp((ly * kRetinaH - pad_y) / ar, 0.0f, static_cast<float>(height));
+                box.landmarks[k].x = std::clamp((lx * kRetinaW - pad_x) / ar, 0.0f, max_x);
+                box.landmarks[k].y = std::clamp((ly * kRetinaH - pad_y) / ar, 0.0f, max_y);
             }
             if (!lm_valid) continue;
         }
