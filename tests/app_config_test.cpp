@@ -147,6 +147,10 @@ int main() {
         // --enhance raises the capture size unless one was given, in either order
         AppConfig c_enh;
         CHECK(parse_args({"--enhance"}, c_enh, err));
+        AppConfig c_replay, c_replay_bad;
+        CHECK(parse_args({"--replay", "clip.mjpeg"}, c_replay, err) && c_replay.replay_path == "clip.mjpeg");
+        CHECK(!parse_args({"--replay", "clip.mjpeg", "--device", "0"}, c_replay_bad, err));
+        CHECK(!parse_args({"--replay"}, c_replay_bad, err));
         CHECK(c_enh.enhance && c_enh.width == 1920 && c_enh.height == 1080 && c_enh.req_frame_width == 0);
         AppConfig c_enh_size;
         CHECK(parse_args({"--width", "1280", "--height", "720", "--sharpness", "0.8"}, c_enh_size, err));

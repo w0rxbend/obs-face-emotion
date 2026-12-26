@@ -514,6 +514,7 @@ void test_embedded_web_overlay_and_svg_contracts() {
     CHECK(react_html.find("window.addEventListener(\"pageshow\"") != std::string_view::npos);
     CHECK(react_html.find("beforeunload") == std::string_view::npos);
     CHECK(react_html.find("Number.isFinite(anchor.x) && Number.isFinite(anchor.y)") != std::string_view::npos);
+    CHECK(react_html.find("framedMode && st.framed_anchor ? st.framed_anchor : st.anchor") != std::string_view::npos);
     CHECK(react_html.find("retryDelayMs = 500;\n      resize();\n      connect();") != std::string_view::npos);
 
     // Mask page embedded HTML contract (including R06-01/R06-02 regression)

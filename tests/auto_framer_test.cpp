@@ -5,6 +5,7 @@
 #include "features/frame_motion.hpp"
 #include "server/obs_server.hpp"
 #include "test_http_helpers.hpp"
+#include "shared_frame.hpp"
 #include "test_macros.hpp"
 
 #include <algorithm>
@@ -781,14 +782,14 @@ void test_async_video_worker_and_jpeg_edges() {
 
         std::vector<uint8_t> valid_rgb(64 * 48 * 3, 160);
         std::vector<uint8_t> undersized_rgb(64 * 48 * 3 - 1, 90);
-        worker.submit(valid_rgb, 64, 48, CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{0, 0, 64, 48});
 
         CHECK(worker.start(&srv, 64, 48, 85));
         CHECK(worker.is_running());
-        worker.submit(undersized_rgb, 64, 48, CropRect{0, 0, 64, 48});
-        worker.submit(valid_rgb, 0, 48, CropRect{0, 0, 64, 48});
-        worker.submit(valid_rgb, 64, -4, CropRect{0, 0, 64, 48});
-        worker.submit(valid_rgb, 64, 48, CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(undersized_rgb, 64, 48), CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(valid_rgb, 0, 48), CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(valid_rgb, 64, -4), CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{0, 0, 64, 48});
         bool snap_ok = false;
         for (int i = 0; i < 40; ++i) {
             const std::string resp = http_request(port, "GET", "/snapshot.jpg");
@@ -804,8 +805,8 @@ void test_async_video_worker_and_jpeg_edges() {
 
         for (int iter = 0; iter < 30; ++iter) {
             CHECK(worker.start(&srv, 32, 24, 80));
-            worker.submit(undersized_rgb, 64, 48, CropRect{0, 0, 64, 48});
-            worker.submit(valid_rgb, 64, 48, CropRect{0, 0, 64, 48});
+            worker.submit(shared_frame(undersized_rgb, 64, 48), CropRect{0, 0, 64, 48});
+            worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{0, 0, 64, 48});
             worker.stop();
             CHECK(!worker.is_running());
         }
@@ -819,7 +820,7 @@ void test_async_video_worker_and_jpeg_edges() {
             auto producer_fn = [&]() {
                 started_producers.fetch_add(1, std::memory_order_release);
                 while (!stop_producers.load(std::memory_order_acquire)) {
-                    worker.submit(valid_rgb, 64, 48, CropRect{0, 0, 64, 48});
+                    worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{0, 0, 64, 48});
                 }
             };
             std::thread p1(producer_fn);
@@ -847,19 +848,19 @@ void test_async_video_worker_and_jpeg_edges() {
             std::thread prod_id([&]() {
                 ready.fetch_add(1, std::memory_order_release);
                 while (!done.load(std::memory_order_acquire)) {
-                    worker.submit(valid_rgb, 64, 48, CropRect{0.0f, 0.0f, 64.0f, 48.0f});
+                    worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{0.0f, 0.0f, 64.0f, 48.0f});
                 }
             });
             std::thread prod_crop([&]() {
                 ready.fetch_add(1, std::memory_order_release);
                 while (!done.load(std::memory_order_acquire)) {
-                    worker.submit(valid_rgb, 64, 48, CropRect{8.0f, 6.0f, 48.0f, 36.0f});
+                    worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{8.0f, 6.0f, 48.0f, 36.0f});
                 }
             });
             std::thread prod_small([&]() {
                 ready.fetch_add(1, std::memory_order_release);
                 while (!done.load(std::memory_order_acquire)) {
-                    worker.submit(small_rgb, 32, 24, CropRect{0.0f, 0.0f, 32.0f, 24.0f});
+                    worker.submit(shared_frame(small_rgb, 32, 24), CropRect{0.0f, 0.0f, 32.0f, 24.0f});
                 }
             });
 
@@ -886,7 +887,7 @@ void test_async_video_worker_and_jpeg_edges() {
 
             // Verify worker still cleanly starts and publishes after the stress run
             CHECK(worker.start(&srv, 64, 48, 85));
-            worker.submit(valid_rgb, 64, 48, CropRect{0.0f, 0.0f, 64.0f, 48.0f});
+            worker.submit(shared_frame(valid_rgb, 64, 48), CropRect{0.0f, 0.0f, 64.0f, 48.0f});
             bool post_stress_ok = false;
             for (int i = 0; i < 40; ++i) {
                 const std::string resp = http_request(port, "GET", "/snapshot.jpg");
@@ -1533,6 +1534,32 @@ void test_bilinear_crop_and_reset_clamps() {
                 CHECK(std::abs(static_cast<int>(p[0]) - exp_r) <= 1);
                 CHECK(std::abs(static_cast<int>(p[1]) - exp_g) <= 1);
                 CHECK(p[2] == 99);
+            }
+        }
+    }
+
+    // The fast paths of crop_and_resize_rgb give exactly the bytes of the plain bilinear formula
+    {
+        constexpr int kSw = 37, kSh = 23;
+        std::vector<uint8_t> src(kSw * kSh * 3); // exact size, so that ASan sees any read past the end
+        for (size_t i = 0; i < src.size(); ++i) src[i] = i % 5 == 0 ? 255 : static_cast<uint8_t>(i * 73 + i / 111 * 29);
+        const auto tap = [](float start, float size, int out, int out_size, int in_size) {
+            const float at = std::clamp(start + (static_cast<float>(out) + 0.5f) * (size / static_cast<float>(out_size)) - 0.5f, 0.0f,
+                                        static_cast<float>(in_size - 1));
+            const int a = static_cast<int>(at);
+            return std::array<int, 3>{a, std::min(a + 1, in_size - 1), static_cast<int>((at - static_cast<float>(a)) * 256.0f + 0.5f)};
+        };
+        for (const CropRect& crop : {CropRect{0.0f, 0.0f, 37.0f, 23.0f}, CropRect{7.3f, 2.6f, 29.7f, 20.4f}, CropRect{3.0f, 4.0f, 5.5f, 3.1f}}) {
+            for (const auto& [dw, dh] : {std::pair{37, 22}, {24, 15}, {90, 61}, {6, 5}, {1, 1}}) {
+                std::vector<uint8_t> out(static_cast<size_t>(dw * dh * 3));
+                crop_and_resize_rgb(src.data(), kSw, kSh, crop, out.data(), dw, dh);
+                for (int i = 0; i < dw * dh * 3; ++i) {
+                    const auto [x0, x1, fx] = tap(crop.x, crop.w, i / 3 % dw, dw, kSw);
+                    const auto [y0, y1, fy] = tap(crop.y, crop.h, i / 3 / dw, dh, kSh);
+                    const auto at = [&, c = i % 3](int x, int y) { return int{src[static_cast<size_t>((y * kSw + x) * 3 + c)]}; };
+                    const int top = at(x0, y0) * (256 - fx) + at(x1, y0) * fx, bottom = at(x0, y1) * (256 - fx) + at(x1, y1) * fx;
+                    CHECK(out[static_cast<size_t>(i)] == (top * (256 - fy) + bottom * fy + 32768) >> 16);
+                }
             }
         }
     }

@@ -23,7 +23,7 @@ class OverlayRenderer {
 public:
     explicit OverlayRenderer(const OverlayConfig& cfg);
 
-    // Publish the latest state. Positions are mapped from sensor to framed coordinates here.
+    // Publish the latest state.
     void update(const EmotionState& emotion, const ReactionState& reaction,
                 const FramingState& framing, int64_t now_ms);
 

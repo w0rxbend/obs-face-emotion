@@ -4,3 +4,6 @@ third_party/ncnn/
 *.jpg
 *.png
 !models/test.jpg
+# GPL-3.0 (scripts/fetch-rvm.sh): must never be committed here
+rvm_mobilenetv3.ncnn.*
+__pycache__/

@@ -371,6 +371,9 @@ FlagParseStatus parse_capture_flag(const std::string& flag, CliArgCursor& cursor
     if (flag == "--image") {
         return from_parse_ok(cursor.need_non_empty_val(flag, cfg.image_path));
     }
+    if (flag == "--replay") {
+        return from_parse_ok(cursor.need_non_empty_val(flag, cfg.replay_path));
+    }
     if (flag == "--width") {
         cfg.capture_size_set = true;
         return from_parse_ok(cursor.parse_int(flag, cfg.width));
@@ -576,13 +579,15 @@ void print_cli_help(const char* argv0) {
               << "                                scrfd_2.5g_kps (fast), or retinaface_320 (ultra-light)\n"
               << "      --face-size <px>          SCRFD detector input long-edge size (default: 480; 640 for distant faces)\n"
               << "      --face-conf <0..1>        Face detector confidence threshold (default: 0.45)\n"
-              << "      --image <file.jpg>        Run once on a JPEG image instead of a camera\n\n"
+              << "      --image <file.jpg>        Print the detections in one JPEG image and exit; there is no video, so\n"
+              << "                                options that change the picture have no effect\n\n"
               << "Face-Tracking & Auto-Framing (/camera, /video):\n"
               << "      --frame-aspect <w:h>      Target crop aspect: auto, 16:9, 4:3, 1:1, 9:16 (default: auto)\n"
               << "      --enhance / --no-enhance  Sharper picture: capture at 1080p, output up to 720p (--width/--height and\n"
               << "                                --frame-size override this) and sharpen on the GPU (default: off)\n"
               << "      --sharpness <0..1>        Sharpening strength (default: 0.5; implies --enhance)\n"
-              << "      --remove-background       Show only you, on a green background (for OBS's Chroma Key filter)\n"
+              << "      --remove-background / --no-remove-background\n"
+              << "                                Show only you, on a green background, for OBS's Chroma Key filter (default: off)\n"
               << "      --background <what>       green, blur, #rrggbb or a JPEG file (implies --remove-background)\n"
               << "      --frame-size <WxH>        Output stream resolution, e.g. 1280x720 or 720x720 (default: auto)\n"
               << "      --frame-fill <0.12..0.85> Desired face height ratio in frame (default: 0.34)\n"
@@ -619,6 +624,8 @@ void print_cli_help(const char* argv0) {
               << "      --cpu                     Force CPU inference (disable Vulkan GPU)\n"
               << "      --threads <n>             CPU thread count (default: 8)\n"
               << "      --max-frames <n>          Stop after N frames (0 = unlimited)\n"
+              << "      --replay <file.mjpeg>     Developer option: play this MJPEG file in a loop at --fps instead of a\n"
+              << "                                camera, for repeatable tests; its picture size is used as is\n"
               << "  -q, --quiet                   Suppress live console status line\n"
               << "  -v, --version                 Show version and exit\n"
               << "  -h, --help                    Show this help\n";
@@ -688,6 +695,10 @@ bool parse_cli_args(int argc, char** argv, AppConfig& cfg, std::string& err) {
 bool validate_app_config(AppConfig& cfg, std::string& err) {
     if (!cfg.enable_emotion && !cfg.video_output_enabled() && !cfg.enable_reactions) {
         err = "Cannot disable all modules (--no-emotion --no-camera --no-reactions)";
+        return false;
+    }
+    if (!cfg.replay_path.empty() && (!cfg.device.empty() || !cfg.image_path.empty())) {
+        err = "--replay cannot be combined with --device or --image";
         return false;
     }
     if (cfg.virtual_cam_name.size() > 31) { // driver limit, see kMaxVirtualCameraName

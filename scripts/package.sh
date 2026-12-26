@@ -315,12 +315,16 @@ Quick Start:
   4) Add in OBS Studio (use any combination simultaneously):
        Sources -> '+' -> Browser
        Auto-framed camera: http://127.0.0.1:8787/camera?mirror=1
-       Gesture reactions : http://127.0.0.1:8787/reactions?mirror=1
+       Gesture reactions : http://127.0.0.1:8787/reactions?framed=1&mirror=1
        Emotion overlay   : http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1
        Fluid circle mask : http://127.0.0.1:8787/mask
 
   Disable any module (unselected embedded models are never paged into RAM):
        ./obs-smartcam --device 0 --no-emotion --no-reactions
+
+  Show only you, on green (add a Chroma Key filter in OBS) or in front of a blurred room:
+       ./obs-smartcam --device 0 --remove-background
+       ./obs-smartcam --device 0 --background blur
 
   Docs & Interactive Demo:
        https://worxbend.github.io/obs-smartcam/

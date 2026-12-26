@@ -3,6 +3,7 @@
 #include "capture/video_worker.hpp"
 #include "features/emotion_trigger.hpp"
 #include "server/obs_server.hpp"
+#include "shared_frame.hpp"
 #include "test_http_helpers.hpp"
 #include "vision/emotion.hpp"
 #include "vision/face_detector.hpp"
@@ -97,6 +98,64 @@ int main() {
         CHECK(decoded_after_reset.data[0] > 180 &&
               decoded_after_reset.data[1] < 80 &&
               decoded_after_reset.data[2] < 80);
+    }
+
+    // 1b. Replay input: splitting, camera-like pace, dropping when late, looping
+    {
+        std::vector<std::vector<uint8_t>> pictures(5);
+        std::vector<uint8_t> clip = {0x00, 0xFF}; // junk before the first picture is skipped
+        JpegEncoder enc;
+        std::string err;
+        for (size_t i = 0; i < pictures.size(); ++i) {
+            CHECK(enc.encode_rgb(std::vector<uint8_t>(64 * 48 * 3, static_cast<uint8_t>(i * 50)).data(), 64, 48, 85, pictures[i], err));
+            if (i == 1) { // a comment segment holding an end marker, like a thumbnail does
+                const uint8_t comment[] = {0xFF, 0xFE, 0x00, 0x04, 0xFF, 0xD9};
+                pictures[i].insert(pictures[i].begin() + 2, comment, comment + sizeof(comment));
+            }
+            clip.insert(clip.end(), pictures[i].begin(), pictures[i].end());
+        }
+        clip.insert(clip.end(), pictures[0].begin(), pictures[0].end() - 2); // cut-off last picture
+        const auto parts = split_jpeg_stream(clip);
+        CHECK(parts.size() == pictures.size());
+        for (size_t i = 0; i < parts.size(); ++i) CHECK(parts[i].second == pictures[i].size());
+        CHECK(split_jpeg_stream({}).empty());
+
+        const std::string path = (std::filesystem::temp_directory_path() / ("smartcam_replay_" + std::to_string(::getpid()) + ".mjpeg")).string();
+        const auto write = [&](const std::vector<uint8_t>& bytes) {
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        V4L2Camera cam;
+        FrameRGB frame;
+        CHECK(!cam.open_replay(path + ".missing", 20, err) && !cam.replay());
+        write({1, 2, 3});
+        CHECK(!cam.open_replay(path, 20, err) && !cam.grab_rgb(frame, 0, err));
+        write(clip);
+        CHECK(cam.open_replay(path, 20, err));
+        CHECK(cam.width() == 64 && cam.height() == 48 && cam.fps() == 20 && cam.replay()->frame_count() == 5);
+
+        using Clock = MjpegReplay::Clock;
+        const auto start = cam.replay()->start();
+        const auto since_start_ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+        // Never early, and the picture shown is one that is due (busy machines may skip some).
+        const auto check_frame = [&](int64_t at_least) {
+            const double before = since_start_ms();
+            CHECK(cam.grab_rgb(frame, 1000, err));
+            CHECK(since_start_ms() >= static_cast<double>(at_least) * 50.0);
+            const int shown = (frame.data[0] + 25) / 50;
+            const int64_t oldest = std::max(at_least, static_cast<int64_t>(before / 50.0));
+            const int64_t newest = static_cast<int64_t>(since_start_ms() / 50.0);
+            bool due = false;
+            for (int64_t n = oldest; n <= newest; ++n) due = due || n % 5 == shown;
+            CHECK(due);
+        };
+        for (int64_t n = 0; n < 7; ++n) check_frame(n); // loops after 5
+        std::this_thread::sleep_for(std::chrono::milliseconds(230));
+        check_frame(static_cast<int64_t>(since_start_ms() / 50.0)); // the newest, not the next
+        cam.close();
+        CHECK(!cam.replay() && !cam.grab_rgb(frame, 0, err));
+        CHECK(cam.open_replay(path, 1, err) && cam.grab_rgb(frame, 0, err));
+        CHECK(!cam.grab_rgb(frame, 10, err)); // the next picture is due only after a second
+        std::filesystem::remove(path);
     }
 
     // 2. V4L2Camera open/close validation, decode_yuyv_frame stride/truncation, and load_jpeg_file safety
@@ -329,6 +388,9 @@ int main() {
             FrameRGB pat_out;
             CHECK(decode_mjpeg_frame(nullptr, pat_padded.data(), pat_padded.size(), 64, 64, pat_out, err));
             CHECK(pat_out.width == 64 && pat_out.height == 64);
+            FrameRGB pat_clean;
+            CHECK(decode_mjpeg_frame(nullptr, pat_jpg.data(), pat_jpg.size(), 64, 64, pat_clean, err));
+            CHECK(pat_out.data == pat_clean.data);
 
             const FrameRGB pat_before = pat_out;
 
@@ -584,19 +646,19 @@ int main() {
 
         // Submit while stopped is a safe no-op
         std::vector<uint8_t> rgb(64 * 48 * 3, 180);
-        worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(rgb, 64, 48), CropRect{0, 0, 64, 48});
 
         // Start validly, submit undersized, invalid, and oversized (> kMaxFrameDim) frames
         // (all must be rejected cleanly without publishing), then submit a valid frame.
         CHECK(worker.start(&server, 64, 48, 85));
         CHECK(worker.is_running());
         std::vector<uint8_t> undersized(10, 0);
-        worker.submit(undersized, 64, 48, CropRect{0, 0, 64, 48});
-        worker.submit(rgb, 0, 48, CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(undersized, 64, 48), CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(rgb, 0, 48), CropRect{0, 0, 64, 48});
         std::vector<uint8_t> oversized_line(static_cast<size_t>(AsyncVideoWorker::kMaxFrameDim + 1) * 3, 200);
-        worker.submit(oversized_line, AsyncVideoWorker::kMaxFrameDim + 1, 1,
+        worker.submit(shared_frame(oversized_line, AsyncVideoWorker::kMaxFrameDim + 1, 1),
                       CropRect{0, 0, AsyncVideoWorker::kMaxFrameDim + 1, 1});
-        worker.submit(oversized_line, 1, AsyncVideoWorker::kMaxFrameDim + 1,
+        worker.submit(shared_frame(oversized_line, 1, AsyncVideoWorker::kMaxFrameDim + 1),
                       CropRect{0, 0, 1, AsyncVideoWorker::kMaxFrameDim + 1});
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
         {
@@ -604,7 +666,7 @@ int main() {
             CHECK(pre_resp.find("200 OK") == std::string::npos);
             CHECK(worker.encode_error_count() == 0);
         }
-        worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+        worker.submit(shared_frame(rgb, 64, 48), CropRect{0, 0, 64, 48});
 
         // Wait briefly for snapshot to become available via HTTP
         bool got_snap = false;
@@ -659,7 +721,7 @@ int main() {
 
             // Exact identity full-frame fast path (sw == out_w && sh == out_h, crop == {0, 0, sw, sh})
             // produces valid JPEG markers (SOI/EOI) and accurate decoded pixels
-            worker.submit(two_tone, 64, 48, CropRect{0.0f, 0.0f, 64.0f, 48.0f});
+            worker.submit(shared_frame(two_tone, 64, 48), CropRect{0.0f, 0.0f, 64.0f, 48.0f});
             bool matched_exact_identity = false;
             for (int i = 0; i < 40; ++i) {
                 const std::string resp = http_request(port, "GET", "/snapshot.jpg");
@@ -689,7 +751,7 @@ int main() {
             CHECK(matched_exact_identity);
 
             // Identity full-frame within 1e-3f epsilon
-            worker.submit(two_tone, 64, 48, CropRect{0.0004f, -0.0004f, 63.9996f, 48.0004f});
+            worker.submit(shared_frame(two_tone, 64, 48), CropRect{0.0004f, -0.0004f, 63.9996f, 48.0004f});
             FrameRGB id_frame;
             bool matched_identity = false;
             for (int i = 0; i < 40; ++i) {
@@ -707,7 +769,7 @@ int main() {
             CHECK(matched_identity);
 
             // Non-identity right-half crop (blue across entire output frame)
-            worker.submit(two_tone, 64, 48, CropRect{32.0f, 0.0f, 32.0f, 48.0f});
+            worker.submit(shared_frame(two_tone, 64, 48), CropRect{32.0f, 0.0f, 32.0f, 48.0f});
             FrameRGB crop_frame;
             bool matched_crop = false;
             for (int i = 0; i < 40; ++i) {
@@ -725,7 +787,7 @@ int main() {
             CHECK(matched_crop);
 
             // Non-finite crop safely falls through crop_and_resize_rgb clamp to full frame
-            worker.submit(two_tone, 64, 48,
+            worker.submit(shared_frame(two_tone, 64, 48),
                           CropRect{std::numeric_limits<float>::quiet_NaN(), 0.0f, 64.0f, 48.0f});
             FrameRGB nan_frame;
             bool matched_nan_fallback = false;
@@ -757,7 +819,7 @@ int main() {
                 solid[p + 1] = 20;
                 solid[p + 2] = red ? 20 : 235;
             }
-            worker.submit(solid, 32, 24, CropRect{0.0f, 0.0f, 32.0f, 24.0f});
+            worker.submit(shared_frame(solid, 32, 24), CropRect{0.0f, 0.0f, 32.0f, 24.0f});
             bool delivered = false;
             for (int poll = 0; poll < 40; ++poll) {
                 const std::string resp = http_request(port, "GET", "/snapshot.jpg");
@@ -788,7 +850,7 @@ int main() {
 
         for (int iter = 0; iter < 40; ++iter) {
             CHECK(worker.start(&server, 32, 24, 80));
-            worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+            worker.submit(shared_frame(rgb, 64, 48), CropRect{0, 0, 64, 48});
             worker.stop();
             CHECK(!worker.is_running());
         }
@@ -799,12 +861,12 @@ int main() {
             std::atomic<bool> keep_submitting{true};
             std::thread s1([&] {
                 while (keep_submitting.load(std::memory_order_relaxed)) {
-                    worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+                    worker.submit(shared_frame(rgb, 64, 48), CropRect{0, 0, 64, 48});
                 }
             });
             std::thread s2([&] {
                 while (keep_submitting.load(std::memory_order_relaxed)) {
-                    worker.submit(rgb, 64, 48, CropRect{8, 8, 48, 32});
+                    worker.submit(shared_frame(rgb, 64, 48), CropRect{8, 8, 48, 32});
                 }
             });
             std::this_thread::sleep_for(std::chrono::milliseconds(30));

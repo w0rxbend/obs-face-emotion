@@ -444,6 +444,21 @@ void test_cooldown_duration_flicker_and_json_output() {
     CHECK(json.find("\"candidate\":\"thumbs_up\"") != std::string::npos);
     CHECK(json.find("\"progress\":") != std::string::npos);
     CHECK(json.find("\"anchor\":{\"x\":") != std::string::npos);
+
+    // framed_anchor is the hand's place in the auto-framed picture; without a crop it equals anchor
+    ReactionState at;
+    at.hands_detected = 1;
+    at.anchor_x = 0.75f;
+    at.anchor_y = 0.25f;
+    CHECK(reaction_state_to_json(at).find("\"anchor\":{\"x\":0.7500,\"y\":0.2500},\"framed_anchor\":{\"x\":0.7500,\"y\":0.2500}") != std::string::npos);
+    at.crop = {true, 0.625f, 0.5f, 0.5f, 0.5f};
+    CHECK(reaction_state_to_json(at).find("\"anchor\":{\"x\":0.7500,\"y\":0.2500},\"framed_anchor\":{\"x\":0.7500,\"y\":0.0000}") != std::string::npos);
+    at.crop = {true, 0.5f, 0.375f, 0.5f, 0.5f};
+    CHECK(reaction_state_to_json(at).find("\"framed_anchor\":{\"x\":1.0000,\"y\":0.2500}") != std::string::npos);
+    ReactionTrigger framed_trigger;
+    framed_trigger.set_crop(at.crop);
+    const ReactionState no_hand = framed_trigger.trigger_manual(ReactionKind::ThumbsUp, 100);
+    CHECK(no_hand.crop.y == 0.375f && framed_anchor(no_hand) == std::pair(0.5f, 0.5f)); // nowhere to show it but the middle
     CHECK(json.find("\"ts\":7100") != std::string::npos);
     CHECK(json.find("\"seq\":") != std::string::npos);
 

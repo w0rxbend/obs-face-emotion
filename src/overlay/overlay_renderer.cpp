@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 namespace ofe {
 
@@ -30,10 +31,7 @@ void OverlayRenderer::update(const EmotionState& emotion, const ReactionState& r
             fx.kind = reaction.reaction;
             fx.start_ms = now_ms;
             fx.seed = static_cast<uint32_t>(reaction.trigger_id) * 7919u + static_cast<uint32_t>(now_ms);
-            const float w = std::max(framing.w, 0.01f);
-            const float h = std::max(framing.h, 0.01f);
-            fx.anchor_x = std::clamp((reaction.anchor_x - framing.x) / w, 0.0f, 1.0f);
-            fx.anchor_y = std::clamp((reaction.anchor_y - framing.y) / h, 0.0f, 1.0f);
+            std::tie(fx.anchor_x, fx.anchor_y) = framed_anchor(reaction);
             if (effects_.size() >= kMaxEffects) effects_.erase(effects_.begin());
             effects_.push_back(fx);
         }

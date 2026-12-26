@@ -80,6 +80,22 @@ bool is_tj_eoi_padding_warning(tjhandle handle, std::string& msg_out) {
            contains_icase(msg_out, "extraneous bytes before marker 0xd9");
 }
 
+// True for the usual camera picture: one scan with all colors and no restart markers. The decoder has
+// written every row of it before it looks for the next marker.
+bool is_single_scan_jpeg(const uint8_t* src, size_t len) {
+    int colors = 0;
+    for (size_t at = 2; at + 10 <= len && src[at] == 0xFF;) {
+        const uint8_t marker = src[at + 1];
+        const uint8_t* body = src + at + 4;
+        if (marker == 0xDA) return colors != 0 && body[0] == colors;
+        if (marker == 0xC0 || marker == 0xC1) colors = body[5];
+        if (marker == 0xDD && (body[0] | body[1]) != 0) return false; // restart markers
+        if (marker < 0xC0 || marker == 0xC2 || marker == 0xFF) return false; // progressive or unusual
+        at += 2 + (static_cast<size_t>(src[at + 2]) << 8 | src[at + 3]);
+    }
+    return false;
+}
+
 inline bool is_jpeg_pixfmt(uint32_t pixfmt) {
     return pixfmt == V4L2_PIX_FMT_MJPEG || pixfmt == V4L2_PIX_FMT_JPEG;
 }
@@ -181,14 +197,17 @@ bool decode_mjpeg_into_scratch(void* tj_handle, const uint8_t* src, size_t len,
             err = "JPEG decode error: " + tj_msg;
             return false;
         }
-        // Zero-fill scratch before retry to prevent stale-frame pixel carry-over.
-        std::fill(scratch.begin(), scratch.end(), uint8_t{0});
-        if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
-                          scratch.data(), jw, 0, jh, TJPF_RGB, decode_flags) != 0) {
-            std::string retry_msg;
-            if (!is_tj_eoi_padding_warning(active_tj, retry_msg)) {
-                err = "JPEG decode error: " + retry_msg;
-                return false;
+        // Some cameras pad every frame, so do not decode twice when the picture is already complete.
+        if (!is_single_scan_jpeg(src, len)) {
+            // Zero-fill scratch before retry to prevent stale-frame pixel carry-over.
+            std::fill(scratch.begin(), scratch.end(), uint8_t{0});
+            if (tjDecompress2(active_tj, src, static_cast<unsigned long>(len),
+                              scratch.data(), jw, 0, jh, TJPF_RGB, decode_flags) != 0) {
+                std::string retry_msg;
+                if (!is_tj_eoi_padding_warning(active_tj, retry_msg)) {
+                    err = "JPEG decode error: " + retry_msg;
+                    return false;
+                }
             }
         }
     }
@@ -653,7 +672,28 @@ bool V4L2Camera::open(const std::string& device_path, int req_width, int req_hei
     return true;
 }
 
+bool V4L2Camera::open_replay(const std::string& path, int fps, std::string& err) {
+    close();
+    auto replay = std::make_unique<MjpegReplay>();
+    FrameRGB first;
+    if (!replay->open(path, fps, err) || !decode_mjpeg_frame(nullptr, replay->first().data(), replay->first().size(), 0, 0, first, err)) {
+        return false;
+    }
+    tj_handle_ = tjInitDecompress();
+    if (!tj_handle_) {
+        err = "tjInitDecompress failed";
+        return false;
+    }
+    width_ = first.width;
+    height_ = first.height;
+    fps_ = fps;
+    pixfmt_str_ = "MJPG replay";
+    replay_ = std::move(replay);
+    return true;
+}
+
 void V4L2Camera::close() {
+    replay_.reset();
     if (tj_handle_) {
         tjDestroy(tj_handle_);
         tj_handle_ = nullptr;
@@ -812,6 +852,14 @@ bool V4L2Camera::drain_latest_buffer(v4l2_buffer& out_latest, std::string& err) 
 }
 
 bool V4L2Camera::grab_rgb(FrameRGB& out, int timeout_ms, std::string& err) {
+    if (replay_) {
+        const std::span<const uint8_t> jpeg = replay_->next(timeout_ms);
+        if (jpeg.empty()) {
+            err = "Camera poll timeout";
+            return false;
+        }
+        return decode_mjpeg(jpeg.data(), jpeg.size(), out, err);
+    }
     if (fd_ < 0 || !streaming_) {
         err = "Camera not open";
         return false;

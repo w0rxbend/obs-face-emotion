@@ -333,7 +333,7 @@ void test_http_framing_methods_security_and_snapshot() {
                             "frame-ancestors 'self'\r\n") != std::string::npos);
         CHECK(all_page.find("X-Frame-Options: SAMEORIGIN\r\n") != std::string::npos);
         CHECK(all_page.find("<script") == std::string::npos);
-        for (const char* embedded : {"\"/camera?", "\"/emotion?", "\"/reactions?"}) {
+        for (const char* embedded : {"\"/camera?", "\"/emotion?", "\"/reactions?framed=1"}) {
             CHECK(all_page.find(embedded) != std::string::npos);
         }
         for (const char* state_path : {"/api/framing/state", "/api/reactions/state",

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <exception>
 #include <new>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <utility>
@@ -200,6 +201,7 @@ void MjpegChannel::close_all() {
 }
 
 void MjpegChannel::client_loop(Client* client) {
+    ::pthread_setname_np(::pthread_self(), "http-video"); // shown by top -H and scripts/bench.py
     // Single-owner FD close: only shut down here; close() happens exclusively via ~ScopedFd()
     // after worker.join() in reap_finished() or close_all().
     struct ScopeExit {

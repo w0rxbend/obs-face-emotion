@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <span>
 #include <utility>
 
 namespace ofe {
@@ -32,20 +33,31 @@ size_t rgb_bytes(int width, int height) {
     return static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
 }
 
+void fill_color(const std::array<uint8_t, 3>& color, std::span<uint8_t> rgb) {
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = color[i % 3];
+}
+
 constexpr int kBlurCell = 8;
 constexpr size_t kChannels = 4; // red, green, blue, weight
 
-// Box blur along one axis: `count` samples, `step` floats apart, repeated for `lines` lines.
+// Box blur along one axis: `count` cells, `step` floats apart, repeated for `lines` lines.
 void box_blur(const std::vector<float>& in, std::vector<float>& out, int count, size_t step, int lines, size_t line_step, int radius) {
+    const auto cells = static_cast<float>(2 * radius + 1);
     for (int line = 0; line < lines; ++line) {
-        for (size_t c = 0; c < kChannels; ++c) {
-            const size_t base = static_cast<size_t>(line) * line_step + c;
-            const auto at = [&](int i) { return in[base + static_cast<size_t>(std::clamp(i, 0, count - 1)) * step]; };
-            float sum = 0.0f;
-            for (int i = -radius; i <= radius; ++i) sum += at(i);
-            for (int i = 0; i < count; ++i) {
-                out[base + static_cast<size_t>(i) * step] = sum / static_cast<float>(2 * radius + 1);
-                sum += at(i + radius + 1) - at(i - radius);
+        const size_t base = static_cast<size_t>(line) * line_step;
+        const auto at = [&](int i) { return &in[base + static_cast<size_t>(std::clamp(i, 0, count - 1)) * step]; };
+        std::array<float, kChannels> sum{};
+        for (int i = -radius; i <= radius; ++i) {
+            const float* cell = at(i);
+            for (size_t c = 0; c < kChannels; ++c) sum[c] += cell[c];
+        }
+        for (int i = 0; i < count; ++i) {
+            const float* next = at(i + radius + 1);
+            const float* old = at(i - radius);
+            float* cell = &out[base + static_cast<size_t>(i) * step];
+            for (size_t c = 0; c < kChannels; ++c) {
+                cell[c] = sum[c] / cells;
+                sum[c] += next[c] - old[c];
             }
         }
     }
@@ -156,25 +168,50 @@ void BackgroundPainter::paint(const uint8_t* src, int width, int height, const P
         prepare_image(width, height);
     }
 
+    std::vector<uint8_t> plain_row;
+    if (plain) {
+        plain_row.resize(rgb_bytes(width, 1));
+        fill_color(style_.color, plain_row);
+    }
+    const auto mask_w = static_cast<size_t>(mask.width);
     std::vector<Tap> taps(static_cast<size_t>(width));
-    for (int x = 0; x < width; ++x) taps[static_cast<size_t>(x)] = tap_at(x, width, mask.width);
+    std::vector<int> first_x(mask_w, width); // first output column that starts at or after a mask column
+    for (int x = width - 1; x >= 0; --x) {
+        const Tap& tap = taps[static_cast<size_t>(x)] = tap_at(x, width, mask.width);
+        first_x[tap.a] = x;
+    }
+    for (size_t i = mask_w - 1; i > 0; --i) first_x[i - 1] = std::min(first_x[i - 1], first_x[i]);
+
     for (int y = 0; y < height; ++y) {
         const Tap v = tap_at(y, height, mask.height);
-        const uint8_t* top = &mask.data[v.a * static_cast<size_t>(mask.width)];
-        const uint8_t* bottom = &mask.data[v.b * static_cast<size_t>(mask.width)];
+        const uint8_t* top = &mask.data[v.a * mask_w];
+        const uint8_t* bottom = &mask.data[v.b * mask_w];
         const size_t start = static_cast<size_t>(y) * static_cast<size_t>(width) * 3;
         const uint8_t* s = src + start;
-        const uint8_t* b = plain ? style_.color.data() : backdrop_.data() + start;
+        const uint8_t* b = plain ? plain_row.data() : backdrop_.data() + start;
         uint8_t* d = dst + start;
-        for (const Tap& h : taps) {
+        for (int x = 0; x < width;) {
+            const Tap& h = taps[static_cast<size_t>(x)];
+            const uint8_t level = top[h.a];
+            const auto same = [&](size_t i) { return top[i] == level && bottom[i] == level; };
+            if ((level == 0 || level == 255) && same(h.a) && same(h.b)) {
+                // Most of the picture is only person or only background: copy it up to the next change.
+                size_t last = h.b;
+                while (last + 1 < mask_w && same(last + 1)) ++last;
+                const int end = last + 1 == mask_w ? width : first_x[last];
+                const size_t at = static_cast<size_t>(x) * 3;
+                std::copy_n((level == 0 ? b : s) + at, static_cast<size_t>(end - x) * 3, d + at);
+                x = end;
+                continue;
+            }
             const int upper = top[h.a] * (256 - h.f) + top[h.b] * h.f;
             const int lower = bottom[h.a] * (256 - h.f) + bottom[h.b] * h.f;
             const int mixed = (upper * (256 - v.f) + lower * v.f) >> 8; // 0..65280
             const auto a = static_cast<uint32_t>(mixed + (mixed >> 8));  // 0..65535
-            for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>((s[c] * a + b[c] * (65535 - a) + 32768) >> 16);
-            s += 3;
-            d += 3;
-            if (!plain) b += 3;
+            for (size_t i = static_cast<size_t>(x) * 3, end = i + 3; i < end; ++i) {
+                d[i] = static_cast<uint8_t>((s[i] * a + b[i] * (65535 - a) + 32768) >> 16);
+            }
+            ++x;
         }
     }
 }
@@ -186,7 +223,7 @@ void BackgroundPainter::paint_empty(int width, int height, uint8_t* dst) {
         std::copy_n(backdrop_.data(), bytes, dst);
         return;
     }
-    for (size_t i = 0; i < bytes; i += 3) std::copy_n(style_.color.data(), 3, dst + i);
+    fill_color(style_.color, {dst, bytes});
 }
 
 } // namespace ofe

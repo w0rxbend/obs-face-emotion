@@ -326,6 +326,10 @@ inline bool load_ncnn_net_with_probe(std::initializer_list<ncnn::Net*> nets,
                     return false;
                 }
             }
+            if (expected_vk) {
+                // The CPU only pads and converts small tensors now: waking helper threads costs more than it saves.
+                for (ncnn::Net* net : nets) net->opt.num_threads = 1;
+            }
             return true;
         },
         clear_all,

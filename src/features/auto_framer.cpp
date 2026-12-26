@@ -8,6 +8,10 @@
 #include <cstring>
 #include <sstream>
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
 namespace ofe {
 
 namespace {
@@ -20,6 +24,68 @@ struct BilinearTapX {
     size_t o1;
     int fx;
 };
+
+// Horizontal pass of crop_and_resize_rgb. `last_o1` is the offset of the last pixel in the row.
+void scale_row(const uint8_t* src, size_t last_o1, const std::vector<BilinearTapX>& taps, uint16_t* out) {
+    size_t i = 0;
+#ifdef __SSE2__
+    const __m128i zero = _mm_setzero_si128();
+    const auto read4 = [](const void* at) {
+        int32_t v;
+        std::memcpy(&v, at, sizeof(v));
+        return _mm_cvtsi32_si128(v);
+    };
+    // Two pixels, each with the byte after it, widened to 16 bits.
+    const auto load = [&](size_t a, size_t b) {
+        return _mm_unpacklo_epi8(_mm_unpacklo_epi32(read4(src + a), read4(src + b)), zero);
+    };
+    // Reads and writes a fourth value per pixel, so stop before the last pixel of either row.
+    for (; i + 2 < taps.size() && taps[i + 1].o1 < last_o1; i += 2, out += 6) {
+        const BilinearTapX& p = taps[i];
+        const BilinearTapX& q = taps[i + 1];
+        const __m128i fx = _mm_shuffle_epi32(_mm_shufflelo_epi16(_mm_cvtsi32_si128(p.fx | q.fx << 16), 0x50), 0x50);
+        const __m128i left = load(p.o0, q.o0);
+        // left * 256 + (right - left) * fx: the same sum with one multiplication; wrapping cancels out.
+        const __m128i sum = _mm_add_epi16(_mm_slli_epi16(left, 8), _mm_mullo_epi16(_mm_sub_epi16(load(p.o1, q.o1), left), fx));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out), sum);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 3), _mm_srli_si128(sum, 8));
+    }
+#else
+    (void)last_o1;
+#endif
+    for (; i < taps.size(); ++i) {
+        const BilinearTapX& tap = taps[i];
+        for (size_t c = 0; c < 3; ++c) {
+            *out++ = static_cast<uint16_t>(src[tap.o0 + c] * (256 - tap.fx) + src[tap.o1 + c] * tap.fx);
+        }
+    }
+}
+
+// Vertical pass: mixes two scaled rows; `fy` (0..256) is the weight of `bottom`.
+void mix_rows(const uint16_t* top, const uint16_t* bottom, uint32_t fy, uint8_t* dst, size_t count) {
+    const uint32_t ify = 256 - fy;
+    size_t i = 0;
+#ifdef __SSE2__
+    // SSE2 has no fast 32-bit multiplication, but the two halves of a 16-bit one.
+    const __m128i wt = _mm_set1_epi16(static_cast<short>(ify)), wb = _mm_set1_epi16(static_cast<short>(fy));
+    const __m128i half = _mm_set1_epi32(32768);
+    const auto mix8 = [&](size_t at) {
+        const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(top + at));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bottom + at));
+        const __m128i t_lo = _mm_mullo_epi16(t, wt), t_hi = _mm_mulhi_epu16(t, wt);
+        const __m128i b_lo = _mm_mullo_epi16(b, wb), b_hi = _mm_mulhi_epu16(b, wb);
+        const __m128i lo = _mm_add_epi32(_mm_unpacklo_epi16(t_lo, t_hi), _mm_unpacklo_epi16(b_lo, b_hi));
+        const __m128i hi = _mm_add_epi32(_mm_unpackhi_epi16(t_lo, t_hi), _mm_unpackhi_epi16(b_lo, b_hi));
+        return _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(lo, half), 16), _mm_srli_epi32(_mm_add_epi32(hi, half), 16));
+    };
+    for (; i + 16 <= count; i += 16) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi16(mix8(i), mix8(i + 8)));
+    }
+#endif
+    for (; i < count; ++i) {
+        dst[i] = static_cast<uint8_t>((top[i] * ify + bottom[i] * fy + 32768u) >> 16);
+    }
+}
 
 float one_euro_alpha(float cutoff_hz, float dt) {
     if (!(dt > 0.0f) || !(cutoff_hz > 0.0f)) return 1.0f;
@@ -825,14 +891,7 @@ void crop_and_resize_rgb(const uint8_t* src_rgb, int src_w, int src_h,
             if (cached_y[slot] == y) return slot;
         }
         const size_t slot = (cached_y[0] == keep_y) ? 1 : 0;
-        const uint8_t* src = src_rgb + static_cast<size_t>(y) * src_stride;
-        uint16_t* out = rows[slot].data();
-        for (const BilinearTapX& tap : x_taps) {
-            const int ifx = 256 - tap.fx;
-            for (size_t c = 0; c < 3; ++c) {
-                *out++ = static_cast<uint16_t>(src[tap.o0 + c] * ifx + src[tap.o1 + c] * tap.fx);
-            }
-        }
+        scale_row(src_rgb + static_cast<size_t>(y) * src_stride, src_stride - 3, x_taps, rows[slot].data());
         cached_y[slot] = y;
         return slot;
     };
@@ -843,14 +902,10 @@ void crop_and_resize_rgb(const uint8_t* src_rgb, int src_w, int src_h,
         const int y1 = std::min(y0 + 1, src_h - 1);
         const uint32_t fy = static_cast<uint32_t>(
             std::clamp(static_cast<int>((sy - static_cast<float>(y0)) * 256.0f + 0.5f), 0, 256));
-        const uint32_t ify = 256 - fy;
 
         const uint16_t* top = rows[scaled_row(y0, y1)].data();
         const uint16_t* bottom = rows[scaled_row(y1, y0)].data();
-        uint8_t* dst = dst_rgb + static_cast<size_t>(oy) * dst_stride;
-        for (size_t i = 0; i < dst_stride; ++i) {
-            dst[i] = static_cast<uint8_t>((top[i] * ify + bottom[i] * fy + 32768u) >> 16);
-        }
+        mix_rows(top, bottom, fy, dst_rgb + static_cast<size_t>(oy) * dst_stride, dst_stride);
     }
 }
 

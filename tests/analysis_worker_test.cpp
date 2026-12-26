@@ -1,4 +1,6 @@
 #include "vision/analysis_worker.hpp"
+#include "capture/frame_pool.hpp"
+#include "shared_frame.hpp"
 #include "test_macros.hpp"
 
 #include <atomic>
@@ -19,13 +21,31 @@ bool wait_for(Pred pred) {
     return false;
 }
 
-FrameRGB make_frame(uint8_t v) {
-    return FrameRGB{4, 4, std::vector<uint8_t>(48, v)};
+std::shared_ptr<const FrameRGB> make_frame(uint8_t v) {
+    return shared_frame(std::vector<uint8_t>(48, v), 4, 4);
 }
 
 } // namespace
 
 int main() {
+    // A frame is reused once nobody holds it, and not before.
+    {
+        std::shared_ptr<const FrameRGB> kept;
+        {
+            FramePool pool;
+            std::shared_ptr<FrameRGB> first = pool.get();
+            const FrameRGB* address = first.get();
+            kept = first;
+            first.reset();
+            CHECK(pool.get().get() != address);
+            kept.reset();
+            const auto a = pool.get(), b = pool.get();
+            CHECK(a.get() == address || b.get() == address);
+            kept = a;
+        }
+        kept.reset(); // outlives the pool
+    }
+
     std::atomic<bool> gate{false};
     std::atomic<bool> fail{false};
     std::atomic<int> runs{0};
@@ -41,9 +61,9 @@ int main() {
 
     // Busy: not ready, caller never blocks, and a second submit cannot replace the frame in use.
     CHECK(w.ready(0));
-    FrameRGB frame = make_frame(7);
+    std::shared_ptr<const FrameRGB> frame = make_frame(7);
     w.submit(frame, {std::nullopt, true}, 0);
-    frame.data.assign(48, 9); // the worker has its own copy
+    frame = make_frame(9); // the worker keeps the first one alive
     CHECK(!w.ready(1000) && !w.take_result());
     w.submit(frame, {}, 1000);
     gate = true;

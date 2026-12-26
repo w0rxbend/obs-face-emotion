@@ -1,7 +1,10 @@
 #pragma once
 
+#include "capture/mjpeg_replay.hpp"
+
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,6 +55,8 @@ public:
     V4L2Camera& operator=(const V4L2Camera&) = delete;
 
     bool open(const std::string& device_path, int req_width, int req_height, int req_fps, std::string& err);
+    // Use a looping MJPEG file instead of a device (developer option --replay).
+    bool open_replay(const std::string& path, int fps, std::string& err);
     void close();
 
     // Grab the latest frame (blocking up to timeout_ms) and decode to RGB24.
@@ -63,6 +68,7 @@ public:
     size_t bytesperline() const { return bytesperline_; }
     bool disconnected() const { return disconnected_; }
     std::string pixel_format() const { return pixfmt_str_; }
+    const MjpegReplay* replay() const { return replay_.get(); }
 
 private:
     struct MmapBuffer {
@@ -115,6 +121,7 @@ private:
     std::vector<MmapBuffer> buffers_;
     void* tj_handle_ = nullptr;
     std::vector<uint8_t> decode_scratch_;
+    std::unique_ptr<MjpegReplay> replay_;
 };
 
 } // namespace ofe

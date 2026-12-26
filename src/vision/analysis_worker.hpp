@@ -8,8 +8,10 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -70,14 +72,12 @@ public:
         return !busy_ && !result_ && (!has_submitted_ || now_ms - last_submit_ms_ >= kMinIntervalMs);
     }
 
-    // Copies the frame. Call only when ready().
-    void submit(const FrameRGB& frame, const AnalysisRequest& request, int64_t now_ms) {
+    // The frame is shared, not copied: nobody may change it afterwards. Call only when ready().
+    void submit(std::shared_ptr<const FrameRGB> frame, const AnalysisRequest& request, int64_t now_ms) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (busy_) return;
-            frame_.width = frame.width;
-            frame_.height = frame.height;
-            frame_.data.assign(frame.data.begin(), frame.data.end());
+            frame_ = std::move(frame);
             request_ = request;
             result_.reset();
             discard_ = false;
@@ -102,6 +102,7 @@ public:
 
 private:
     void loop() {
+        ::pthread_setname_np(::pthread_self(), "analysis"); // shown by top -H and scripts/bench.py
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
             cv_.wait(lk, [&] { return stopping_ || busy_; });
@@ -110,12 +111,13 @@ private:
             lk.unlock();
             std::optional<AnalysisResult> result;
             try {
-                result = analyze_(frame_, request_);
+                result = analyze_(*frame_, request_);
             } catch (const std::exception& e) {
                 if (!std::exchange(warned_, true)) {
                     std::fprintf(stderr, "\nWarning: emotion/hand analysis failed (%s); skipping frame\n", e.what());
                 }
             }
+            frame_.reset();
             lk.lock();
             if (!discard_) result_ = std::move(result);
             busy_ = false;
@@ -127,7 +129,7 @@ private:
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    FrameRGB frame_;
+    std::shared_ptr<const FrameRGB> frame_;
     AnalysisRequest request_;
     std::optional<AnalysisResult> result_;
     int64_t last_submit_ms_ = 0;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <utility>
 
 namespace ofe {
@@ -65,6 +66,23 @@ struct Scratch {
     std::vector<std::pair<int, int>> touched;
 };
 
+// Mixes one color into `count` pixels. Four pixels at a time let the compiler use vector instructions.
+void blend_span(uint8_t* px, int count, const float (&color)[4], float a) {
+    const auto mix = [a](uint8_t old, float to) {
+        return static_cast<uint8_t>(static_cast<float>(old) + (to - static_cast<float>(old)) * a + 0.5f);
+    };
+    if (count >= 8) {
+        float colors[12];
+        for (size_t i = 0; i < 12; ++i) colors[i] = color[i % 3];
+        for (; count >= 4; count -= 4, px += 12) {
+            for (size_t i = 0; i < 12; ++i) px[i] = mix(px[i], colors[i]);
+        }
+    }
+    for (; count > 0; --count, px += 3) {
+        for (size_t c = 0; c < 3; ++c) px[c] = mix(px[c], color[c]);
+    }
+}
+
 void fill_shape(const Canvas& canvas, const ArtShape& s, Scratch& scratch) {
     const auto& [rgb, width, height, scale, ox, oy] = canvas;
     auto& [acc, touched] = scratch;
@@ -102,15 +120,17 @@ void fill_shape(const Canvas& canvas, const ArtShape& s, Scratch& scratch) {
         float* row = acc.data() + static_cast<size_t>(y) * stride;
         uint8_t* px = rgb + (static_cast<size_t>(y0 + y) * static_cast<size_t>(width) + static_cast<size_t>(x0 + first)) * 3;
         float sum = 0.0f;
-        for (int x = first; x <= last; ++x, px += 3) {
+        for (int x = first; x <= last;) {
             sum += row[x];
             row[x] = 0.0f;
-            if (x >= bw) continue;
+            // Coverage only changes at edges, so everything up to the next one is blended together.
+            int end = x + 1;
+            while (end <= last && row[end] == 0.0f) ++end;
+            const int count = std::min(end, bw) - x;
             const float a = std::min(1.0f, std::abs(sum)) * color[3] / 255.0f;
-            if (a < 0.002f) continue;
-            for (int c = 0; c < 3; ++c) {
-                px[c] = static_cast<uint8_t>(static_cast<float>(px[c]) + (color[c] - static_cast<float>(px[c])) * a + 0.5f);
-            }
+            if (count > 0 && a >= 0.002f) blend_span(px, count, color, a);
+            px += static_cast<ptrdiff_t>(end - x) * 3;
+            x = end;
         }
     }
 }

@@ -2,6 +2,7 @@
 #include "capture/virtual_camera.hpp"
 #include "overlay/overlay_renderer.hpp"
 #include "test_http_helpers.hpp"
+#include "shared_frame.hpp"
 #include "test_macros.hpp"
 
 #include <algorithm>
@@ -214,7 +215,7 @@ void test_worker_feeds_virtual_camera_and_web() {
         };
 
         // Fed without any web client.
-        worker.submit(rgb, 64, 48, crop);
+        worker.submit(shared_frame(rgb, 64, 48), crop);
         CHECK(wait_for([&] { return writes() >= 1; }));
 
         if (web) {
@@ -232,7 +233,7 @@ void test_worker_feeds_virtual_camera_and_web() {
                 done = true;
             });
             while (!done) {
-                worker.submit(rgb, 64, 48, crop);
+                worker.submit(shared_frame(rgb, 64, 48), crop);
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             client.join();
@@ -269,7 +270,7 @@ void test_worker_animates_between_camera_frames() {
     };
 
     // No overlay: exactly one write per camera frame.
-    worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+    worker.submit(shared_frame(rgb, 64, 48), CropRect{0, 0, 64, 48});
     CHECK(writes_after(250) == 1);
 
     // Overlay on screen: the same frame is redrawn, then repeats stop once the camera has stalled.
@@ -278,7 +279,7 @@ void test_worker_animates_between_camera_frames() {
     react.reaction = ReactionKind::Hearts;
     react.trigger_id = 1;
     overlay.update({}, react, {}, clock_ms());
-    worker.submit(rgb, 64, 48, CropRect{0, 0, 64, 48});
+    worker.submit(shared_frame(rgb, 64, 48), CropRect{0, 0, 64, 48});
     CHECK(writes_after(300) >= 4);
     const int stalled = writes_after(700);
     CHECK(writes_after(200) == stalled);
@@ -306,7 +307,7 @@ void test_worker_filter_reaches_the_output() {
             st.last.clear();
         }
         const std::vector<uint8_t> black(static_cast<size_t>(64 * scale) * static_cast<size_t>(48 * scale) * 3, 0);
-        worker.submit(black, 64 * scale, 48 * scale,
+        worker.submit(shared_frame(black, 64 * scale, 48 * scale),
                       CropRect{0, 0, static_cast<float>(64 * scale), static_cast<float>(48 * scale)});
         bool white = false;
         for (int i = 0; i < 300 && !white; ++i) {

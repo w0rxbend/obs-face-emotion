@@ -212,8 +212,9 @@ bool load_background_remover(const ofe::AppConfig& cfg, const ResolveModelsDir& 
         if (remover->load_rvm(param, bin, cfg.use_vulkan, cfg.threads, rvm_err)) break;
         std::cerr << "Warning: " << rvm_err << "; using PP-HumanSeg\n";
     }
-    if (!found) {
-        std::cout << "Tip: for cleaner edges in --remove-background, install Robust Video Matting (GPL-3.0) with scripts/fetch-rvm.sh\n";
+    if (!found && !cfg.quiet) {
+        std::cout << "Tip: for cleaner edges in --remove-background, install Robust Video Matting (GPL-3.0):\n"
+                     "     curl -fsSL https://raw.githubusercontent.com/worxbend/obs-smartcam/main/scripts/fetch-rvm.sh | bash\n";
     }
     out = std::move(remover);
     return true;
@@ -312,6 +313,10 @@ void print_loaded_models(const LoadedModels& models) {
     }
     if (models.hand_detector) {
         std::cout << (printed_any ? " + " : "") << models.hand_detector->backend_label();
+        printed_any = true;
+    }
+    if (models.background_remover) {
+        std::cout << (printed_any ? " + " : "") << models.background_remover->backend_label();
         printed_any = true;
     }
     if (!printed_any) {
@@ -508,6 +513,8 @@ int main(int argc, char** argv) {
                 std::cerr << "Error: " << err << "\n";
                 return 1;
             }
+        } else if (!cfg.replay_path.empty()) {
+            device_path = cfg.replay_path;
         } else {
             if (!select_live_device(cfg, device_path, err)) {
                 if (stop_requested()) {

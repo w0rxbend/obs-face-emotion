@@ -533,7 +533,16 @@ ReactionState ReactionTrigger::trigger_manual(ReactionKind kind, int64_t now_ms)
     return state_;
 }
 
+std::pair<float, float> framed_anchor(const ReactionState& st) {
+    if (st.hands_detected == 0) return {0.5f, 0.5f};
+    const auto framed = [&](float at, float center, float size) {
+        return clamp_finite(st.crop.valid ? (at - center) / std::max(size, 0.01f) + 0.5f : at, 0.0f, 1.0f, 0.5f);
+    };
+    return {framed(st.anchor_x, st.crop.x, st.crop.w), framed(st.anchor_y, st.crop.y, st.crop.h)};
+}
+
 std::string reaction_state_to_json(const ReactionState& st) {
+    const auto [framed_x, framed_y] = framed_anchor(st);
     std::ostringstream os = make_json_stream();
     os << "{"
        << "\"enabled\":" << (st.enabled ? "true" : "false") << ","
@@ -557,6 +566,8 @@ std::string reaction_state_to_json(const ReactionState& st) {
     os << ",\"progress\":" << sanitize_finite(st.hold_progress, 0.0f) << ","
        << "\"anchor\":{\"x\":" << sanitize_finite(st.anchor_x, 0.5f)
        << ",\"y\":" << sanitize_finite(st.anchor_y, 0.5f) << "},"
+       << "\"framed_anchor\":{\"x\":" << framed_x
+       << ",\"y\":" << framed_y << "},"
        << "\"ts\":" << st.timestamp_ms << ","
        << "\"seq\":" << st.seq
        << "}";

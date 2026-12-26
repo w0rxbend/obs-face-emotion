@@ -1,11 +1,13 @@
 #pragma once
 
+#include "features/geometry.hpp"
 #include "features/vision_types.hpp"
 
 #include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ofe {
@@ -56,6 +58,7 @@ struct ReactionState {
     float hold_progress = 0.0f; // [0, 1] while holding before trigger
     float anchor_x = 0.5f;      // normalized [0, 1] center X of gesture hands
     float anchor_y = 0.5f;      // normalized [0, 1] center Y of gesture hands
+    NormalizedBox crop{};       // what /camera shows of the full camera frame; not valid: all of it
     int64_t timestamp_ms = 0;
     uint64_t seq = 0;
 };
@@ -89,6 +92,8 @@ public:
     // Returns true only on an active true -> false transition.
     bool expire_active(int64_t now_ms);
 
+    void set_crop(const NormalizedBox& crop) { state_.crop = crop; }
+
     const ReactionState& state() const { return state_; }
     const ReactionConfig& config() const { return cfg_; }
 
@@ -112,6 +117,10 @@ private:
     bool has_last_ms_ = false;
     int64_t last_ms_ = 0;
 };
+
+// Where to draw a reaction in the /camera picture: at the hand, or in the middle if none is in view
+// (reactions started over HTTP).
+std::pair<float, float> framed_anchor(const ReactionState& st);
 
 std::string reaction_state_to_json(const ReactionState& st);
 

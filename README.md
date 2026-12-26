@@ -3,7 +3,7 @@
 # obs-smartcam
 
 **Headless Linux AI Webcam Studio for OBS Studio**  
-*Gimbal-smooth auto-framing · Flat animated gesture reactions and emotion emojis · Fluid masks*
+*Gimbal-smooth auto-framing · Flat animated gesture reactions and emotion emojis · Fluid masks · Background removal*
 
 [![Live Site](https://img.shields.io/badge/site-Interactive%20Demo-0ea5e9?style=flat-square)](https://worxbend.github.io/obs-smartcam/)
 [![Release](https://img.shields.io/github/v/release/worxbend/obs-smartcam?style=flat-square&color=38bdf8)](https://github.com/worxbend/obs-smartcam/releases/latest)
@@ -27,6 +27,8 @@ On Linux, opening a V4L2 webcam from an AI tool normally locks OBS Studio out of
 |---|---|---|---|
 | **Gimbal Auto-Framing** | `/camera`, `/video` | **SCRFD_10G_KPS** 5-point landmark face tracking + 1-Euro filter + 2nd-order critically-damped gimbal spring + async TurboJPEG MJPEG streaming. Zero mouth-movement zoom pump, circle/rounded/fluid shapes, mirror mode, debug minimap. | `--camera` / `--no-camera`<br>`--auto-frame` / `--no-auto-frame` |
 | **Gesture Reactions** | `/reactions` | **MediaPipe Hands** (BlazePalm + 21-point 3D landmarks for up to 2 hands) driving **8 flat animated effects** (hearts, balloons, confetti, fireworks, meteor shower, music, thumbs up and down). | `--reactions` / `--no-reactions` |
+| **Background Removal** | `/camera`, `/video`, virtual camera | Shows only you, on green for OBS's **Chroma Key** filter, or in front of a blurred room, a plain color or your own picture. Runs on the Vulkan GPU. If it ever fails, your room stays hidden. | `--remove-background` / `--no-remove-background` (off by default)<br>`--background blur` |
+| **Sharper Picture** | `/camera`, `/video`, virtual camera | Captures at 1080p, so zooming in keeps real detail, and sharpens on the GPU. | `--enhance` / `--no-enhance` (off by default) |
 | **Virtual Camera** | V4L2 device | Sends the auto-framed video to a `v4l2loopback` device, so Zoom, Meet, Discord and OBS see it as a normal webcam. Best-effort: if the device is missing or busy, everything else keeps running and it reconnects by itself. | `--virtual-cam` / `--no-virtual-cam` (off by default) |
 | **Animated Emotion Overlays** | `/emotion` *(alias `/`)* | **EmotiEffLib** 8-class facial expression classifier with neutral baseline calibration, hysteresis + hold smoothing, and **flat rounded-square faces** that blink, look around and morph between 40+ expressions at random. | `--emotion` / `--no-emotion` |
 | **Fluid, Flame & Fireball Masks** | `/mask`, `/camera` | Movement-reactive **Fluid Organic**, **Flame**, and **360° Comet Fireball** masks driven at 30 FPS by real-time face velocity + body motion — sloshing liquid ripples, wind-sheared flames, trailing meteor sparks, and 5 color palettes (`fire`, `blue`, `plasma`, `emerald`, `void`). | Always available |
@@ -79,7 +81,7 @@ obs-smartcam --device 0 --quiet
 ```
 
 <details>
-<summary><strong>More launch modes (camera-only, 1:1 square, no-emotion, calibration)</strong></summary>
+<summary><strong>More launch modes (camera-only, 1:1 square, no-emotion, calibration, background removal)</strong></summary>
 
 ```bash
 # Auto-framing camera ONLY (skip loading emotion & hand models)
@@ -90,6 +92,12 @@ obs-smartcam --device 0 --no-emotion
 
 # Emotion overlay ONLY with resting-face calibration
 obs-smartcam --device 0 --no-camera --no-reactions --calibrate --emotions Happiness,Surprise,Anger
+
+# Only you on a green background (add a Chroma Key filter to the camera source in OBS)
+obs-smartcam --device 0 --remove-background
+
+# Keep the room, but blurred, and a sharper picture
+obs-smartcam --device 0 --background blur --enhance
 ```
 
 </details>
@@ -99,7 +107,7 @@ obs-smartcam --device 0 --no-camera --no-reactions --calibrate --emotions Happin
 In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **Sources → `+` → Browser** for each layer you want, stacked in this order (top to bottom):
 
 1. **Gesture Reactions** *(top overlay, transparent)*
-   - **URL:** `http://127.0.0.1:8787/reactions?mirror=1`
+   - **URL:** `http://127.0.0.1:8787/reactions?framed=1&mirror=1`
    - **Width / Height:** `1280` × `720` *(match your canvas)*
 2. **Emotion Emoji** *(middle overlay, transparent — floats beside your tracked face)*
    - **URL:** `http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1`
@@ -107,6 +115,7 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 3. **Auto-Framed Webcam** *(bottom camera layer)*
    - **URL:** `http://127.0.0.1:8787/camera?mirror=1`
    - **Width / Height:** `1280` × `720` *(or `600` × `600` with `?shape=circle` or `?shape=fluid`)*
+   - With `--remove-background`: right-click the source → **Filters → `+` → Chroma Key**, key color **Green**
 
 > Leave **Custom CSS** empty so OBS preserves full alpha transparency. All pages automatically pause when hidden in OBS and reconnect seamlessly if you restart `obs-smartcam`.
 
@@ -117,7 +126,7 @@ In **OBS Studio** (works identically in native OBS and **OBS Flatpak**), add **S
 | Layer | Browser Source URL | Recommended Size | Useful Query Options |
 |---|---|---|---|
 | **Auto-Framed Webcam** | `http://127.0.0.1:8787/camera?mirror=1` | `1280×720` or `600×600` | `?shape=circle` · `?shape=rounded&radius=28` · `?shape=fluid` · `?shape=flame` · `?shape=fireball` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?border=0\|1` · `?debug=1` |
-| **Gesture Reactions VFX** | `http://127.0.0.1:8787/reactions?mirror=1` | `1280×720` *(match canvas)* | `?debug=1` *(shows hands, detected poses, hold bar; keys `1`–`8` preview all 8 VFX)* |
+| **Gesture Reactions VFX** | `http://127.0.0.1:8787/reactions?framed=1&mirror=1` | `1280×720` *(match canvas)* | `?framed=1` *(thumbs appear at your hand in the auto-framed `/camera`)* · `?debug=1` *(shows hands, detected poses, hold bar; keys `1`–`8` preview all 8 VFX)* |
 | **Emotion Emoji Overlay** | `http://127.0.0.1:8787/emotion?track=1&framed=1&mirror=1` | `1280×720` *(over `/camera`)* or `400×400` *(fixed badge)* | `?label=1` · `?style=unicode` · `?debug=1` *(keys `1`–`8` preview, `0` hide, `c` calibrate)* |
 | **Fluid, Flame & Fireball Mask** | `http://127.0.0.1:8787/mask?style=fireball&mode=ring&mirror=1` | `600×600` | `?style=fluid\|flame\|fireball` · `?mode=mask\|ring\|fire` · `?palette=fire\|blue\|plasma\|emerald\|void` · `?motion=0\|1` · `?reactive=1` · `?intensity=1.0` · `?preview=1` |
 | **Everything together** | `http://127.0.0.1:8787/all` | any | Camera, emotion and reactions stacked, for checking in a normal browser tab |
@@ -162,6 +171,8 @@ flowchart LR
     FACE --> EMO["vision/ + features/\nEmotionClassifier + Trigger"]
     HAND --> REACT["features/\nReactionTrigger (8 Gestures)"]
     AF --> WORKER["capture/\nAsyncVideoWorker\n(Bilinear Crop + TurboJPEG)"]
+    WORKER <-- "optional" --> FX["vision/\nBackgroundRemover, then FrameSharpener"]
+    WORKER --> VCAM["Virtual camera (optional)\nwith src/overlay/ drawing"]
     WORKER --> SRV["server/\nObsServer (:8787)"]
     AF --> SRV
     EMO --> SRV
@@ -173,8 +184,9 @@ flowchart LR
 ```
 
 - `src/capture/` — single V4L2 camera owner (`v4l2_camera`), reusable TurboJPEG compressor (`jpeg_encoder`), and single-slot latest-frame `AsyncVideoWorker` thread so encoding never stalls capture. `AnalysisWorker` (`src/vision/`) likewise runs emotion and hand inference off the capture thread.
-- `src/vision/` — unified `FaceDetector` (`scrfd_10g_kps`, `scrfd_2.5g_kps`, `RetinaFace_mobile320`), `HandDetector` (MediaPipe BlazePalm + upright pure-C++ bilinear affine warp + 21-point landmarks), and optional `EmotionClassifier`.
+- `src/vision/` — unified `FaceDetector` (`scrfd_10g_kps`, `scrfd_2.5g_kps`, `RetinaFace_mobile320`), `HandDetector` (MediaPipe BlazePalm + upright pure-C++ bilinear affine warp + 21-point landmarks), and optional `EmotionClassifier`, `BackgroundRemover` (PP-HumanSeg or Robust Video Matting) and `FrameSharpener`.
 - `src/features/` — pure-C++ zero-dependency feature logic (`AutoFramer`, `EmotionTrigger` / `NeutralCalibrator`, `ReactionTrigger`) compiled into `obs_smartcam_core` for fast millisecond unit testing.
+- `src/overlay/` — native drawing of the reactions and emotion faces for the virtual camera, with the same shapes as the browser pages.
 - `src/server/` — `ObsServer` with isolated SSE channels, threaded MJPEG broadcaster (0% encoding overhead when idle), REST control API, and split inline web assets under `src/server/web/`.
 
 ---
@@ -230,7 +242,8 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `--face-model <name>` | `scrfd_10g_kps` | `scrfd_10g_kps` (best accuracy & 5-pt landmarks), `scrfd_2.5g_kps` (fast), or `retinaface_320` |
 | `--face-size <px>` | `480` | SCRFD input long-edge size (`640` for distant faces) |
 | `--face-conf <0..1>` | `0.45` | Face detector confidence threshold |
-| `--image <file.jpg>` | — | Run once on a JPEG image for offline verification |
+| `--image <file.jpg>` | — | Print the detections in one JPEG image and exit. There is no video, so options that change the picture have no effect |
+| `--replay <file.mjpeg>` | — | For developers: play an MJPEG file in a loop at `--fps` instead of a camera. Its picture size is used as is |
 
 ### Auto-Framing & Camera Stream (`/camera`, `/video`)
 | Flag | Default | Description |
@@ -238,7 +251,7 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 | `--frame-aspect <w:h>` | `auto` | Target crop aspect ratio (`auto`, `16:9`, `4:3`, `1:1`, `9:16`, or float) |
 | `--enhance` / `--no-enhance` | off | Sharper picture: capture at 1080p so zooming in keeps real detail, output up to 720p, and sharpen on the Vulkan GPU (CPU if there is none). `--width`/`--height` and `--frame-size` override the sizes |
 | `--sharpness <0..1>` | `0.5` | Sharpening strength (implies `--enhance`) |
-| `--remove-background` | off | Show only you, on a green background, in the web feed and the virtual camera. In OBS, add a **Chroma Key** filter to make it transparent |
+| `--remove-background` / `--no-remove-background` | off | Show only you, on a green background, in the web feed and the virtual camera. In OBS, add a **Chroma Key** filter to make it transparent |
 | `--background <what>` | `green` | What to show behind you: `green`, `blur`, a color like `#1e1e2e`, or a JPEG file (implies `--remove-background`) |
 | `--frame-size <WxH>` | `auto` | Output stream resolution (e.g. `1280x720`, `720x720`) |
 | `--frame-fill <0.12..0.85>` | `0.34` | Desired face height fraction in framed output |
@@ -254,10 +267,11 @@ Integrate with **Stream Deck**, OBS scripts, or shell hotkeys:
 download because it is licensed under GPL-3.0, unlike this project:
 
 ```bash
-./scripts/fetch-rvm.sh   # into ~/.local/share/obs-smartcam/models
+# Into ~/.local/share/obs-smartcam/models. In a source checkout: ./scripts/fetch-rvm.sh
+curl -fsSL https://raw.githubusercontent.com/worxbend/obs-smartcam/main/scripts/fetch-rvm.sh | bash
 ```
 
-If background removal ever fails while running, only the new background is shown, never your room.
+If background removal fails while running, only the new background is shown, never your room. If the GPU keeps failing, it continues on the CPU.
 
 ### Hand Gesture Reactions (`/reactions`)
 | Flag | Default | Description |
@@ -357,6 +371,10 @@ ctest --test-dir build --output-on-failure
 # Package self-contained binary, .tar.gz, .deb, and SHA256SUMS into dist/
 ./scripts/package.sh
 ```
+
+### Measure performance
+
+`scripts/bench.py` measures the CPU and GPU cost of each feature, alone and combined, without a camera. See **[docs/PERFORMANCE.md](docs/PERFORMANCE.md)** for results, how to run it, and what to turn off first on a slow computer.
 
 ---
 

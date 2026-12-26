@@ -35,6 +35,7 @@ struct AppConfig {
     // Capture / input
     std::string device;
     std::string image_path;
+    std::string replay_path; // MJPEG file played in a loop instead of a camera, for benchmarks
     int width = 1280;
     int height = 720;
     bool capture_size_set = false; // --width or --height was given

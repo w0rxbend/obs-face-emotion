@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture/jpeg_encoder.hpp"
+#include "capture/v4l2_camera.hpp"
 #include "capture/virtual_camera.hpp"
 #include "features/auto_framer.hpp"
 #include "server/obs_server.hpp"
@@ -15,8 +16,10 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
+#include <pthread.h>
 #include <string>
 #include <thread>
 #include <utility>
@@ -62,32 +65,21 @@ public:
             return false;
         }
         {
-            std::lock_guard<std::mutex> slk(submit_mu_);
             std::lock_guard<std::mutex> lk(mu_);
             server_ = server;
             out_w_ = out_w;
             out_h_ = out_h;
             quality_ = jpeg_quality;
             virtual_cam_ = virtual_cam;
-            staging_rgb_.clear();
             framed_rgb_.clear();
             encode_error_count_.store(0, std::memory_order_relaxed);
             last_err_log_ns_.store(kErrLogUnsetNs, std::memory_order_relaxed);
-            pending_rgb_.clear();
-            pending_w_ = 0;
-            pending_h_ = 0;
+            pending_frame_.reset();
             pending_crop_ = CropRect{};
-            has_pending_ = false;
             try {
                 worker_ = std::thread(&AsyncVideoWorker::loop, this);
             } catch (...) {
                 running_.store(false, std::memory_order_release);
-                has_pending_ = false;
-                pending_w_ = 0;
-                pending_h_ = 0;
-                pending_crop_ = CropRect{};
-                std::vector<uint8_t>{}.swap(staging_rgb_);
-                std::vector<uint8_t>{}.swap(pending_rgb_);
                 std::vector<uint8_t>{}.swap(framed_rgb_);
                 server_ = nullptr;
                 out_w_ = 0;
@@ -103,20 +95,11 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             running_.store(false, std::memory_order_release);
-            has_pending_ = false;
-            pending_rgb_.clear();
-            pending_w_ = 0;
-            pending_h_ = 0;
+            pending_frame_.reset();
         }
         cv_.notify_all();
         if (worker_.joinable()) {
             worker_.join();
-        }
-        {
-            std::lock_guard<std::mutex> slk(submit_mu_);
-            std::vector<uint8_t>{}.swap(staging_rgb_);
-            std::lock_guard<std::mutex> lk(mu_);
-            std::vector<uint8_t>{}.swap(pending_rgb_);
         }
         std::vector<uint8_t>{}.swap(framed_rgb_);
         encoder_.reset();
@@ -129,37 +112,22 @@ public:
     uint64_t encode_error_count() const { return encode_error_count_.load(std::memory_order_relaxed); }
 
     // Submit the latest RGB frame + crop rect; overwrites any unconsumed previous slot immediately.
-    // Thread-safe: `submit_mu_` serializes `staging_rgb_` and the enqueue handoff (strict lock order
-    // `submit_mu_ -> mu_`, never acquired by `worker_`).
-    void submit(const std::vector<uint8_t>& rgb, int src_w, int src_h, const CropRect& crop) {
-        if (!running_.load(std::memory_order_acquire)) return;
+    // The frame is shared, not copied: nobody may change it afterwards. Thread-safe.
+    void submit(std::shared_ptr<const FrameRGB> frame, const CropRect& crop) {
+        if (!frame || !running_.load(std::memory_order_acquire)) return;
+        const int src_w = frame->width, src_h = frame->height;
         if (src_w <= 0 || src_h <= 0 ||
             src_w > kMaxFrameDim || src_h > kMaxFrameDim) return;
         const size_t uw = static_cast<size_t>(src_w);
         const size_t uh = static_cast<size_t>(src_h);
         if (uw > std::numeric_limits<size_t>::max() / 3 / uh) return;
-        const size_t required_bytes = uw * uh * 3;
-        if (rgb.size() < required_bytes) return;
+        if (frame->data.size() < uw * uh * 3) return;
 
-        // Copy into staging buffer under submit_mu_ (outside mu_), then swap O(1) under mu_.
         {
-            std::lock_guard<std::mutex> slk(submit_mu_);
-            if (!running_.load(std::memory_order_acquire)) return;
-            try {
-                staging_rgb_.assign(rgb.data(), rgb.data() + required_bytes);
-            } catch (const std::bad_alloc&) {
-                record_encode_error("out of memory while staging video frame");
-                return;
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (!running_.load(std::memory_order_relaxed)) return;
-                pending_rgb_.swap(staging_rgb_);
-                pending_w_ = src_w;
-                pending_h_ = src_h;
-                pending_crop_ = crop;
-                has_pending_ = true;
-            }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_.load(std::memory_order_relaxed)) return;
+            pending_frame_.swap(frame);
+            pending_crop_ = crop;
         }
         cv_.notify_one();
     }
@@ -211,16 +179,16 @@ private:
     }
 
     void loop() {
-        std::vector<uint8_t> work_rgb;
-        const uint8_t* last_src = nullptr; // latest output image, in one of the buffers below or work_rgb
+        ::pthread_setname_np(::pthread_self(), "video"); // shown by top -H and scripts/bench.py
+        std::shared_ptr<const FrameRGB> work;
+        const uint8_t* last_src = nullptr; // latest output image, in one of the buffers below or in work
         int64_t last_frame_ms = 0;
         int64_t last_write_ms = 0;
         for (;;) {
-            int sw = 0, sh = 0;
             CropRect crop{};
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                const auto wake = [&] { return !running_.load(std::memory_order_acquire) || has_pending_; };
+                const auto wake = [&] { return !running_.load(std::memory_order_acquire) || pending_frame_; };
                 // Webcams often drop to ~15 FPS in dim light. While an overlay is on screen, redraw it
                 // over the latest frame so animations stay smooth; stop if the camera stalls.
                 const int64_t now = now_ms();
@@ -237,29 +205,22 @@ private:
                 }
                 if (!running_.load(std::memory_order_acquire)) break;
                 last_src = nullptr;
-                work_rgb.swap(pending_rgb_);
-                sw = pending_w_;
-                sh = pending_h_;
+                work = std::exchange(pending_frame_, nullptr); // submit() has checked its size
                 crop = pending_crop_;
-                has_pending_ = false;
             }
-            if (sw <= 0 || sh <= 0 || sw > kMaxFrameDim || sh > kMaxFrameDim) continue;
-            const size_t usw = static_cast<size_t>(sw);
-            const size_t ush = static_cast<size_t>(sh);
-            if (usw > std::numeric_limits<size_t>::max() / 3 / ush) continue;
-            if (work_rgb.size() < usw * ush * 3) continue;
+            const int sw = work->width, sh = work->height;
 
             try {
                 const uint8_t* encode_src = nullptr;
                 if (is_identity_full_frame(sw, sh, crop)) {
-                    encode_src = work_rgb.data();
+                    encode_src = work->data.data();
                 } else {
                     const size_t framed_bytes =
                         static_cast<size_t>(out_w_) * static_cast<size_t>(out_h_) * 3;
                     if (framed_rgb_.size() != framed_bytes) {
                         framed_rgb_.resize(framed_bytes);
                     }
-                    crop_and_resize_rgb(work_rgb.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
+                    crop_and_resize_rgb(work->data.data(), sw, sh, crop, framed_rgb_.data(), out_w_, out_h_);
                     encode_src = framed_rgb_.data();
                 }
                 if (filter_) {
@@ -304,15 +265,9 @@ private:
     std::atomic<uint64_t> encode_error_count_{0};
     std::atomic<int64_t> last_err_log_ns_{kErrLogUnsetNs};
 
-    // Strict lock order: submit_mu_ -> mu_ (worker_ never acquires submit_mu_).
-    std::mutex submit_mu_;
     std::mutex mu_;
     std::condition_variable cv_;
-    bool has_pending_ = false;
-    std::vector<uint8_t> staging_rgb_;
-    std::vector<uint8_t> pending_rgb_;
-    int pending_w_ = 0;
-    int pending_h_ = 0;
+    std::shared_ptr<const FrameRGB> pending_frame_;
     CropRect pending_crop_{};
 
     FrameFilter filter_;

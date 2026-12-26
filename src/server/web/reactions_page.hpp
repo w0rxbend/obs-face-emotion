@@ -5,7 +5,7 @@
 namespace ofe {
 
 // Hand gesture reactions page (/reactions): flat animated shapes on a transparent canvas, idle when
-// nothing plays. The art comes from /emoji/art.json. Supports ?mirror=1, ?debug=1.
+// nothing plays. The art comes from /emoji/art.json. Supports ?framed=1 (over /camera), ?mirror=1, ?debug=1.
 inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
 <html lang="en">
 <head>
@@ -71,6 +71,7 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
   const params = new URLSearchParams(window.location.search);
   const debugMode = params.get("debug") === "1";
   const mirrorMode = params.get("mirror") === "1";
+  const framedMode = params.get("framed") === "1"; // the hand's place in the auto-framed picture
 
   const canvas = document.getElementById("fx");
   const ctx = canvas.getContext("2d", { alpha: true });
@@ -710,17 +711,18 @@ inline constexpr std::string_view kReactionsPageHtml = R"HTML(<!doctype html>
     if (st.enabled === false) return;
     if (typeof st.trigger_id !== "number" || !Number.isFinite(st.trigger_id)) return;
     const tid = st.trigger_id;
+    const anchor = framedMode && st.framed_anchor ? st.framed_anchor : st.anchor;
     if (lastTriggerId === -1 || tid < lastTriggerId) {
       lastTriggerId = tid;
       if (st.active && st.reaction && st.reaction !== "none") {
-        triggerEffect(st.reaction, st.anchor);
+        triggerEffect(st.reaction, anchor);
       }
       return;
     }
     if (tid > lastTriggerId) {
       lastTriggerId = tid;
       if (st.active && st.reaction && st.reaction !== "none") {
-        triggerEffect(st.reaction, st.anchor);
+        triggerEffect(st.reaction, anchor);
       }
     }
   }

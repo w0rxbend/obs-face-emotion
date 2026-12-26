@@ -1353,6 +1353,22 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(isolated_cwd, ec);
     }
 
+    // 10. --replay runs the live pipeline from a file (a single JPEG is a one-picture clip)
+    {
+        const std::string port = std::to_string(20000 + ::getpid() % 20000);
+        const auto r_replay = run_binary(bin, {"--replay", valid_jpg.string(), "--fps", "100", "--max-frames", "5",
+                                               "--no-emotion", "--no-reactions", "--no-auto-frame", "--port", port});
+        CHECK(r_replay.exit_code == 0);
+        CHECK(r_replay.out.find("Replay        : 1 frames") != std::string::npos);
+        const auto r_background = run_binary(bin, {"--replay", valid_jpg.string(), "--fps", "100", "--max-frames", "5", "--quiet", "--remove-background",
+                                                   "--models-dir", SMARTCAM_MODELS_DIR, "--no-emotion", "--no-reactions", "--no-auto-frame", "--port", port});
+        CHECK(r_background.exit_code == 0);
+        CHECK(r_background.out.find("camera passthrough") == std::string::npos);
+        CHECK(r_background.out.find("Tip:") == std::string::npos);
+        const auto r_missing = run_binary(bin, {"--replay", "/nonexistent/clip.mjpeg", "--no-emotion", "--no-reactions", "--no-auto-frame"});
+        CHECK(r_missing.exit_code == 1 && r_missing.err.find("Cannot open replay file") != std::string::npos);
+    }
+
     std::filesystem::remove(valid_jpg, ec);
     std::filesystem::remove_all(empty_models, ec);
 

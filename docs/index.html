@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>obs-smartcam — Headless Linux AI Webcam Studio for OBS</title>
-  <meta name="description" content="Open your Linux V4L2 webcam once, run local Vulkan GPU AI inference, and serve gimbal auto-framing, animated hand gesture reactions and emotions, and fluid masks directly into OBS Studio." />
+  <meta name="description" content="Open your Linux V4L2 webcam once, run local Vulkan GPU AI inference, and serve gimbal auto-framing, animated hand gesture reactions and emotions, fluid masks, and background removal directly into OBS Studio." />
   <meta property="og:title" content="obs-smartcam — Headless Linux AI Webcam Studio for OBS" />
-  <meta property="og:description" content="Gimbal-smooth auto-framing, 8 animated hand gesture reactions, animated emotion faces, and fluid masks in one portable C++20 binary." />
+  <meta property="og:description" content="Gimbal-smooth auto-framing, 8 animated hand gesture reactions, animated emotion faces, fluid masks, and background removal in one portable C++20 binary." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://worxbend.github.io/obs-smartcam/" />
   <link rel="icon" type="image/svg+xml" href="./assets/emojis/Happiness.svg" />
@@ -46,7 +46,7 @@
     <section class="hero">
       <div class="container">
         <div class="pill-row">
-          <span class="pill"><span class="dot" style="background: var(--cyan)"></span>100% Self-Contained Binary · 7 Embedded AI Models</span>
+          <span class="pill"><span class="dot" style="background: var(--cyan)"></span>100% Self-Contained Binary · 8 Embedded AI Models</span>
           <span class="pill"><span class="dot" style="background: var(--rose)"></span>Linux amd64 &amp; arm64 · Vulkan GPU + CPU</span>
           <span class="pill"><span class="dot" style="background: var(--emerald)"></span>Zero Non-glibc Deps · Works in OBS Flatpak</span>
         </div>
@@ -388,6 +388,38 @@
               <span class="tag">Motion-Reactive</span>
             </div>
           </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="feature-icon">🪄</div>
+              <span class="route-badge">camera option</span>
+            </div>
+            <h3>Background Removal</h3>
+            <p>
+              Shows only you: on green for the <strong>Chroma Key</strong> filter in OBS, or in front of a blurred room, any color or your own JPEG. The built-in <strong>PP-HumanSeg</strong> runs on the GPU; for cleaner hair and edges, add the optional <a href="https://github.com/worxbend/obs-smartcam#-cli-reference">Robust Video Matting</a> model. If it ever fails, your room stays hidden.
+            </p>
+            <div class="feature-tags">
+              <span class="tag">--remove-background</span>
+              <span class="tag">--background blur</span>
+              <span class="tag">--background "#1e1e2e"</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="feature-icon">📹</div>
+              <span class="route-badge">camera option</span>
+            </div>
+            <h3>Virtual Camera &amp; Sharper Picture</h3>
+            <p>
+              Use the same picture as a normal webcam in Zoom, Meet or Discord through <strong>v4l2loopback</strong>, with reactions and emotions drawn in if you like. The <strong>enhance</strong> option captures at 1080p, so zooming in keeps real detail, and sharpens on the GPU.
+            </p>
+            <div class="feature-tags">
+              <span class="tag">--virtual-cam</span>
+              <span class="tag">--virtual-cam-reactions</span>
+              <span class="tag">--enhance</span>
+            </div>
+          </article>
         </div>
       </div>
     </section>
@@ -507,7 +539,7 @@
             </div>
             <div class="arch-note">
               <code>src/vision/</code>
-              <p>SCRFD / RetinaFace, MediaPipe BlazePalm + affine warp landmarks, and EmotiEffLib.</p>
+              <p>SCRFD / RetinaFace, MediaPipe BlazePalm + affine warp landmarks, EmotiEffLib, and PP-HumanSeg.</p>
             </div>
             <div class="arch-note">
               <code>src/features/</code>
@@ -604,6 +636,7 @@
               <button type="button" class="preset-tab" aria-pressed="false" data-preset="reactions">Cam + Reactions</button>
               <button type="button" class="preset-tab" aria-pressed="false" data-preset="square">1:1 Square</button>
               <button type="button" class="preset-tab" aria-pressed="false" data-preset="emotion">Emotion Only</button>
+              <button type="button" class="preset-tab" aria-pressed="false" data-preset="background">No Background</button>
             </div>
             <div class="code-block">
               <pre id="cli-preset-code" tabindex="0">./obs-smartcam --device 0 --quiet</pre>
@@ -655,7 +688,7 @@
   <footer class="footer">
     <div class="container footer-inner">
       <div>
-        <strong>obs-smartcam</strong> · MIT License · Built with C++20, ncnn Vulkan, libjpeg-turbo, SCRFD, MediaPipe Hands &amp; EmotiEffLib.
+        <strong>obs-smartcam</strong> · MIT License · Built with C++20, ncnn Vulkan, libjpeg-turbo, SCRFD, MediaPipe Hands, EmotiEffLib &amp; PP-HumanSeg.
       </div>
       <div class="footer-links">
         <a href="https://github.com/worxbend/obs-smartcam" target="_blank" rel="noopener noreferrer">GitHub Repo</a>

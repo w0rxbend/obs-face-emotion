@@ -1488,6 +1488,7 @@
       mode: "60 FPS Canvas VFX SSE",
       tip: "Tip: Add ?debug=1 and press keys 1–8 in OBS Interact mode to preview all 8 VFX.",
       options: [
+        { key: "framed", label: "framed=1 (align with /camera)", type: "bool", def: true },
         { key: "mirror", label: "mirror=1 (match mirrored cam)", type: "bool", def: true },
         { key: "debug", label: "debug=1 (hold bar + poses)", type: "bool", def: false }
       ]
@@ -1682,7 +1683,7 @@
     },
     camera: {
       cmd: "./obs-smartcam --device 0 --no-emotion --no-reactions",
-      note: "Ultra-light auto-framing webcam only — skips loading both MediaPipe hand models and the emotion classifier."
+      note: "Lighter: auto-framing webcam only, without the MediaPipe hand models and the emotion classifier."
     },
     reactions: {
       cmd: "./obs-smartcam --device 0 --no-emotion",
@@ -1695,6 +1696,10 @@
     emotion: {
       cmd: "./obs-smartcam --device 0 --no-camera --no-reactions --calibrate --emotions Happiness,Surprise,Anger",
       note: "Emotion overlay only with startup neutral-face calibration (skips MJPEG encoding & hand models)."
+    },
+    background: {
+      cmd: "./obs-smartcam --device 0 --remove-background",
+      note: "Shows only you on green: add a Chroma Key filter to the camera source in OBS. Use --background blur to keep a blurred room instead."
     }
   };
 

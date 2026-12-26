@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,11 @@ bool to_float(ncnn::Mat& m) {
     return is_unpacked_fp32_mat(m);
 }
 
+using Clock = std::chrono::steady_clock;
+
+// Nobody watched, or the camera was gone: what the model remembers may be another scene.
+bool paused_since(Clock::time_point last_run) { return Clock::now() - last_run > std::chrono::seconds(1); }
+
 uint8_t to_byte(float v) { return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); }
 
 } // namespace
@@ -38,8 +45,10 @@ struct BackgroundRemover::HumanSeg {
     static constexpr int kSize = 192;
     ncnn::Net net;
     std::vector<float> smooth;
+    Clock::time_point last_run{}; // when it ended, so that slow inference is no pause
 
     bool run(const uint8_t* rgb, int width, int height, PersonMask& mask) {
+        if (paused_since(last_run)) smooth.clear();
         const ncnn::Mat in = to_input(rgb, width, height, kSize, kSize, 127.5f, 1.0f / 127.5f);
         ncnn::Mat out;
         const NcnnOutputSlot slot{"out0", &out, true};
@@ -68,6 +77,7 @@ struct BackgroundRemover::HumanSeg {
         for (int y = kSize - 3; y < kSize; ++y) {
             std::copy_n(&mask.data[static_cast<size_t>(kSize - 4) * kSize], kSize, &mask.data[static_cast<size_t>(y) * kSize]);
         }
+        last_run = Clock::now();
         return true;
     }
 };
@@ -83,6 +93,7 @@ struct BackgroundRemover::Rvm {
     ncnn::Net net;
     int width = 0, height = 0;
     bool remembers = false; // the states below hold the previous frame
+    Clock::time_point last_run{}; // when it ended
     std::array<ncnn::Mat, kStates> cpu_states;
 #if NCNN_VULKAN
     std::unique_ptr<VkAllocatorsGuard> allocs; // must outlive the states
@@ -160,7 +171,7 @@ struct BackgroundRemover::Rvm {
     }
 
     bool run(const uint8_t* rgb, int w, int h, PersonMask& mask) {
-        if (w != width || h != height) forget();
+        if (w != width || h != height || paused_since(last_run)) forget();
         width = w;
         height = h;
         const double scale = std::min(static_cast<double>(kW) / w, static_cast<double>(kH) / h);
@@ -180,14 +191,16 @@ struct BackgroundRemover::Rvm {
         uint8_t* out = mask.data.data();
         for (int y = 0; y < fit_h; ++y) {
             const float* row = alpha.channel(0).row(top + y) + left;
-            for (int x = 0; x < fit_w; ++x) {
-                if (!std::isfinite(row[x])) {
-                    forget();
-                    return false;
-                }
-                *out++ = to_byte(row[x]);
+            bool finite = true; // no early exit, so that the compiler can vectorize the loop
+            for (int x = 0; x < fit_w; ++x) finite &= std::abs(row[x]) <= std::numeric_limits<float>::max();
+            if (!finite) {
+                forget();
+                return false;
             }
+            for (int x = 0; x < fit_w; ++x) out[x] = to_byte(row[x]);
+            out += fit_w;
         }
+        last_run = Clock::now();
         return true;
     }
 };
@@ -227,6 +240,11 @@ bool BackgroundRemover::load_human_seg(const std::string& param_path, const std:
         return false;
     }
     human_seg_ = std::move(model);
+    human_seg_failures_ = 0;
+    load_human_seg_on_cpu_ = nullptr;
+    if (human_seg_->net.opt.use_vulkan_compute) {
+        load_human_seg_on_cpu_ = [this, param_path, bin_path, cpu_threads](std::string& e) { return load_human_seg(param_path, bin_path, false, cpu_threads, e); };
+    }
     return true;
 }
 
@@ -242,6 +260,11 @@ bool BackgroundRemover::load_human_seg(const EmbeddedModelData& data, bool use_v
         return false;
     }
     human_seg_ = std::move(model);
+    human_seg_failures_ = 0;
+    load_human_seg_on_cpu_ = nullptr;
+    if (human_seg_->net.opt.use_vulkan_compute) {
+        load_human_seg_on_cpu_ = [this, data, cpu_threads](std::string& e) { return load_human_seg(data, false, cpu_threads, e); };
+    }
     return true;
 }
 
@@ -256,14 +279,42 @@ bool BackgroundRemover::load_rvm(const std::string& param_path, const std::strin
     return true;
 }
 
+template <typename Model>
+bool BackgroundRemover::run(Model& model, const uint8_t* src, int width, int height, PersonMask& mask) {
+    if (fail_runs_ > 0) {
+        --fail_runs_;
+        return false;
+    }
+    return model.run(src, width, height, mask);
+}
+
 bool BackgroundRemover::find_person(const uint8_t* src, int width, int height, PersonMask& mask) {
     if (!src || !is_valid_rgb24_dims(width, height)) return false;
     if (rvm_) {
-        if (rvm_->run(src, width, height, mask)) return true;
-        std::fprintf(stderr, "\nWarning: Robust Video Matting failed; %s\n", human_seg_ ? "continuing with PP-HumanSeg" : "no other model is loaded");
-        rvm_.reset();
+        if (run(*rvm_, src, width, height, mask)) {
+            rvm_failures_ = 0;
+            return true;
+        }
+        if (++rvm_failures_ >= kMaxFailures) {
+            std::fprintf(stderr, "\nWarning: Robust Video Matting failed; %s\n", human_seg_ ? "continuing with PP-HumanSeg" : "no other model is loaded");
+            rvm_.reset();
+        }
     }
-    return human_seg_ && human_seg_->run(src, width, height, mask);
+    if (!human_seg_) return false;
+    if (run(*human_seg_, src, width, height, mask)) {
+        human_seg_failures_ = 0;
+        return true;
+    }
+    if (++human_seg_failures_ < kMaxFailures || !load_human_seg_on_cpu_) return false;
+    // Tried once. Moved out first, because loading replaces the function.
+    const auto load_on_cpu = std::exchange(load_human_seg_on_cpu_, nullptr);
+    std::string err;
+    if (!load_on_cpu(err)) {
+        std::fprintf(stderr, "\nWarning: %s\n", err.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "\nWarning: background removal failed on the GPU; continuing on the CPU\n");
+    return run(*human_seg_, src, width, height, mask);
 }
 
 void BackgroundRemover::apply(const uint8_t* src, int width, int height, uint8_t* dst) {
@@ -271,10 +322,11 @@ void BackgroundRemover::apply(const uint8_t* src, int width, int height, uint8_t
         painter_.paint(src, width, height, mask_, dst);
         return;
     }
-    if (!warned_) {
+    const auto now = Clock::now();
+    if (now - last_failure_ > std::chrono::seconds(10)) { // say it once, not for every frame
         std::fprintf(stderr, "\nWarning: background removal failed; showing only the background to keep your room private\n");
-        warned_ = true;
     }
+    last_failure_ = now;
     painter_.paint_empty(width, height, dst);
 }
 

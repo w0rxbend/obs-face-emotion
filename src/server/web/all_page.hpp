@@ -21,7 +21,7 @@ inline constexpr std::string_view kAllPageHtml = R"HTML(<!doctype html>
 <main>
   <iframe title="Camera" src="/camera?mirror=1"></iframe>
   <iframe title="Emotion" src="/emotion?track=1&amp;framed=1&amp;mirror=1"></iframe>
-  <iframe title="Reactions" src="/reactions?mirror=1"></iframe>
+  <iframe title="Reactions" src="/reactions?framed=1&amp;mirror=1"></iframe>
 </main>
 </body>
 </html>

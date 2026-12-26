@@ -10,6 +10,8 @@
 #include "vision/ncnn_loader.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -107,6 +110,40 @@ int main() {
         CHECK(px(60, 9)[1] == 77 && px(3, 9)[1] == 0);
     }
 
+    // Copying whole runs of person or background gives exactly the bytes of the plain formula
+    {
+        constexpr int kW = 61, kH = 34;
+        std::vector<uint8_t> src(kW * kH * 3), dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 73 + i / 183 * 29);
+        BackgroundStyle style;
+        style.color = {10, 200, 30};
+        BackgroundPainter painter(style);
+        const auto tap = [](int out, int out_size, int in_size) {
+            const float at = std::clamp((static_cast<float>(out) + 0.5f) * static_cast<float>(in_size) / static_cast<float>(out_size) - 0.5f,
+                                        0.0f, static_cast<float>(in_size - 1));
+            const int a = static_cast<int>(at);
+            return std::array<int, 3>{a, std::min(a + 1, in_size - 1), static_cast<int>((at - static_cast<float>(a)) * 256.0f + 0.5f)};
+        };
+        for (const auto& [mw, mh] : {std::pair{16, 9}, {61, 34}, {100, 70}, {5, 1}, {1, 5}}) {
+            PersonMask mask{mw, mh, {}};
+            for (int i = 0; i < mw * mh; ++i) { // runs of 0, 255 and values in between
+                const int kind = (i / 4 + i / mw) % 5;
+                mask.data.push_back(static_cast<uint8_t>(kind < 2 ? 0 : kind < 4 ? 255 : i * 37));
+            }
+            painter.paint(src.data(), kW, kH, mask, dst.data());
+            for (int i = 0; i < kW * kH * 3; ++i) {
+                const auto [x0, x1, fx] = tap(i / 3 % kW, kW, mw);
+                const auto [y0, y1, fy] = tap(i / 3 / kW, kH, mh);
+                const auto at = [&, w = mw](int x, int y) { return int{mask.data[static_cast<size_t>(y * w + x)]}; };
+                const int upper = at(x0, y0) * (256 - fx) + at(x1, y0) * fx, lower = at(x0, y1) * (256 - fx) + at(x1, y1) * fx;
+                const int mixed = (upper * (256 - fy) + lower * fy) >> 8;
+                const auto a = static_cast<uint32_t>(mixed + (mixed >> 8));
+                const size_t at_byte = static_cast<size_t>(i);
+                CHECK(dst[at_byte] == (src[at_byte] * a + style.color[at_byte % 3] * (65535 - a) + 32768) >> 16);
+            }
+        }
+    }
+
     // Background removal keeps the person of the test photo, and shows nothing of the room without a model
     {
         const std::filesystem::path dir(SMARTCAM_MODELS_DIR);
@@ -126,6 +163,40 @@ int main() {
         CHECK(std::equal(&dst[face], &dst[face] + 3, &photo.data[face]));
         CHECK(dst[wall] == 0 && dst[wall + 1] == 177 && dst[wall + 2] == 64);
         std::cout << "Background removal: " << remover.backend_label() << "\n";
+
+        // One failed frame shows no room and changes nothing else; a GPU that keeps failing is replaced by the CPU
+        const auto wall_hidden = [&] { return dst[wall] == 0 && dst[wall + 1] == 177 && dst[wall + 2] == 64; };
+        const auto face_shown = [&] { return std::equal(&dst[face], &dst[face] + 3, &photo.data[face]); };
+        const std::string backend = remover.backend_label();
+        const bool on_gpu = backend.find("Vulkan") != std::string::npos;
+        remover.fail_next_runs(1);
+        remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+        CHECK(wall_hidden() && !face_shown());
+        remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+        CHECK(wall_hidden() && face_shown() && remover.backend_label() == backend);
+        remover.fail_next_runs(BackgroundRemover::kMaxFailures);
+        for (int i = 1; i < BackgroundRemover::kMaxFailures; ++i) {
+            remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+            CHECK(wall_hidden() && !face_shown() && remover.backend_label() == backend);
+        }
+        remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+        CHECK(wall_hidden() && face_shown() == on_gpu);
+        CHECK(remover.backend_label().find("CPU") != std::string::npos);
+        remover.apply(photo.data.data(), photo.width, photo.height, dst.data());
+        CHECK(wall_hidden() && face_shown());
+
+        // After a pause the mask depends only on the new picture
+        std::vector<uint8_t> dark = photo.data; // similar enough for smoothing to show
+        for (uint8_t& v : dark) v /= 3;
+        PersonMask fresh, after_pause, no_pause;
+        BackgroundRemover other{BackgroundStyle{}};
+        CHECK(other.load_human_seg((dir / "pphumanseg.ncnn.param").string(), (dir / "pphumanseg.ncnn.bin").string(), false, 2, err));
+        CHECK(other.find_person(dark.data(), photo.width, photo.height, fresh));
+        CHECK(other.find_person(photo.data.data(), photo.width, photo.height, no_pause));
+        CHECK(other.find_person(dark.data(), photo.width, photo.height, no_pause) && no_pause.data != fresh.data);
+        CHECK(other.find_person(photo.data.data(), photo.width, photo.height, after_pause));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        CHECK(other.find_person(dark.data(), photo.width, photo.height, after_pause) && after_pause.data == fresh.data);
     }
 
     // 0. Sharpening: flat areas stay put, edges gain contrast, and GPU and CPU agree

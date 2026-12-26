@@ -67,6 +67,15 @@ void test_fill() {
     std::vector<uint8_t> clipped(4 * 2 * 3, 0);
     fill_shapes(clipped.data(), 4, 2, {{0xff0000ff, {{-900, -900}, {900, -900}, {900, 900}, {-900, 900}}}}, 1.0, 0.0, 0.0);
     CHECK(clipped[0] == 0 && clipped[2] == 255 && clipped[23] == 255);
+    // Long rows are blended several pixels at a time and must look the same as short ones.
+    const auto bar = [](int w) {
+        std::vector<uint8_t> out = frame(w, 1);
+        fill_shapes(out.data(), w, 1, {{0x63c81e78, {{0, 0}, {w - 0.5, 0}, {w - 0.5, 1}, {0, 1}}}}, 1.0, 0.0, 0.0);
+        return out;
+    };
+    const std::vector<uint8_t> narrow = bar(2), wide = bar(103);
+    for (size_t x = 0; x < 102; ++x) CHECK(std::equal(&narrow[0], &narrow[3], &wide[x * 3]));
+    CHECK(narrow[0] != 90 && std::equal(&narrow[3], &narrow[3] + 3, &wide[size_t{102} * 3]));
 }
 
 void test_faces() {
@@ -155,6 +164,12 @@ void test_emotion(const std::string& dir) {
         CHECK(!std::equal(rgb.begin() + static_cast<long>(center), rgb.begin() + static_cast<long>(center) + 3,
                           frame(1, 1).begin()));
         CHECK(rgb[(size_t{350} * 640 + 20) * 3] == 90);
+        constexpr int kFrames = 20;
+        auto large = frame(1280, 720);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int f = 0; f < kFrames; ++f) r.draw(large.data(), 1280, 720, 1000 * (i + 1) + f * 33);
+        std::cout << "emotion " << kEmotionNames[static_cast<size_t>(i)] << ": "
+                  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kFrames << " ms/frame\n";
         dump(dir, std::string("emotion_") + kEmotionNames[static_cast<size_t>(i)], rgb, 640, 360);
     }
     st.visible = false;
